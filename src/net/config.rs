@@ -93,21 +93,45 @@ impl Default for ClusterConfig {
 
 impl ClusterConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(self.version == CONFIG_VERSION, "unsupported config version {}", self.version);
-        ensure!(!self.cluster_id.trim().is_empty(), "cluster_id must not be empty");
-        ensure!(!self.nodes.is_empty(), "cluster must declare at least one node");
-        ensure!(!self.models.is_empty(), "cluster must declare at least one model");
+        ensure!(
+            self.version == CONFIG_VERSION,
+            "unsupported config version {}",
+            self.version
+        );
+        ensure!(
+            !self.cluster_id.trim().is_empty(),
+            "cluster_id must not be empty"
+        );
+        ensure!(
+            !self.nodes.is_empty(),
+            "cluster must declare at least one node"
+        );
+        ensure!(
+            !self.models.is_empty(),
+            "cluster must declare at least one model"
+        );
 
         let mut node_ids = BTreeSet::new();
         for node in &self.nodes {
-            node.validate().with_context(|| format!("node {}", node.node_id))?;
-            ensure!(node_ids.insert(node.node_id.as_str()), "duplicate node_id {}", node.node_id);
+            node.validate()
+                .with_context(|| format!("node {}", node.node_id))?;
+            ensure!(
+                node_ids.insert(node.node_id.as_str()),
+                "duplicate node_id {}",
+                node.node_id
+            );
         }
 
         let mut model_ids = BTreeSet::new();
         for model in &self.models {
-            model.validate().with_context(|| format!("model {}", model.model_id))?;
-            ensure!(model_ids.insert(model.model_id.as_str()), "duplicate model_id {}", model.model_id);
+            model
+                .validate()
+                .with_context(|| format!("model {}", model.model_id))?;
+            ensure!(
+                model_ids.insert(model.model_id.as_str()),
+                "duplicate model_id {}",
+                model.model_id
+            );
         }
 
         self.scheduler.validate()?;
@@ -121,6 +145,27 @@ impl ClusterConfig {
 
     pub fn model(&self, model_id: &str) -> Option<&ModelSpec> {
         self.models.iter().find(|m| m.model_id == model_id)
+    }
+
+    /// Load a cluster config from a JSON file and validate static membership.
+    pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading network config {}", path.display()))?;
+        let cfg = Self::from_json_bytes(&bytes)
+            .with_context(|| format!("parsing network config {}", path.display()))?;
+        cfg.validate()
+            .with_context(|| format!("invalid network config {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Parse and validate a cluster config from JSON bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        serde_json::from_slice(bytes).context("cluster config must be valid JSON")
+    }
+
+    /// Parse and validate a cluster config from a JSON string.
+    pub fn from_json_str(s: &str) -> anyhow::Result<Self> {
+        Self::from_json_bytes(s.as_bytes())
     }
 }
 
@@ -166,8 +211,15 @@ impl NodeConfig {
         self.memory.validate()?;
         let mut model_ids = BTreeSet::new();
         for lm in &self.local_models {
-            ensure!(!lm.model_id.trim().is_empty(), "local model_id must not be empty");
-            ensure!(model_ids.insert(lm.model_id.as_str()), "duplicate local model_id {}", lm.model_id);
+            ensure!(
+                !lm.model_id.trim().is_empty(),
+                "local model_id must not be empty"
+            );
+            ensure!(
+                model_ids.insert(lm.model_id.as_str()),
+                "duplicate local model_id {}",
+                lm.model_id
+            );
         }
         Ok(())
     }
@@ -238,15 +290,27 @@ impl Default for NodeCapabilities {
 impl NodeCapabilities {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(h) = self.cpu_throughput_hint {
-            ensure!(h.is_finite() && h > 0.0, "cpu_throughput_hint must be finite and > 0");
+            ensure!(
+                h.is_finite() && h > 0.0,
+                "cpu_throughput_hint must be finite and > 0"
+            );
         }
         if let Some(h) = self.gpu_throughput_hint {
-            ensure!(h.is_finite() && h > 0.0, "gpu_throughput_hint must be finite and > 0");
+            ensure!(
+                h.is_finite() && h > 0.0,
+                "gpu_throughput_hint must be finite and > 0"
+            );
         }
         if self.has_gpu {
-            ensure!(self.gpu_executor, "has_gpu node should advertise gpu_executor");
+            ensure!(
+                self.gpu_executor,
+                "has_gpu node should advertise gpu_executor"
+            );
         }
-        ensure!(self.cpu_executor || self.gpu_executor, "node must support at least one executor");
+        ensure!(
+            self.cpu_executor || self.gpu_executor,
+            "node must support at least one executor"
+        );
         Ok(())
     }
 }
@@ -282,10 +346,16 @@ impl Default for MemoryBudget {
 impl MemoryBudget {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let (Some(budget), Some(alloc)) = (self.budget_bytes, self.allocatable_bytes) {
-            ensure!(alloc <= budget, "allocatable_bytes {alloc} exceeds budget_bytes {budget}");
+            ensure!(
+                alloc <= budget,
+                "allocatable_bytes {alloc} exceeds budget_bytes {budget}"
+            );
         }
         if let Some(budget) = self.budget_bytes {
-            ensure!(self.reserve_bytes <= budget, "reserve_bytes exceeds budget_bytes");
+            ensure!(
+                self.reserve_bytes <= budget,
+                "reserve_bytes exceeds budget_bytes"
+            );
         }
         Ok(())
     }
@@ -306,7 +376,11 @@ pub struct LocalModelPath {
 
 impl Default for LocalModelPath {
     fn default() -> Self {
-        Self { model_id: String::new(), path: PathBuf::new(), fingerprint: None }
+        Self {
+            model_id: String::new(),
+            path: PathBuf::new(),
+            fingerprint: None,
+        }
     }
 }
 
@@ -350,7 +424,10 @@ impl Default for ModelSpec {
 
 impl ModelSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(!self.model_id.trim().is_empty(), "model_id must not be empty");
+        ensure!(
+            !self.model_id.trim().is_empty(),
+            "model_id must not be empty"
+        );
         ensure!(!self.arch.trim().is_empty(), "arch must not be empty");
         ensure!(self.n_layer > 0, "n_layer must be > 0");
         ensure!(self.n_embd > 0, "n_embd must be > 0");
@@ -404,8 +481,14 @@ impl Default for SchedulerConfig {
 impl SchedulerConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.interval_ms > 0, "scheduler interval_ms must be > 0");
-        ensure!(self.memory_pressure_high.is_finite(), "memory_pressure_high must be finite");
-        ensure!(self.memory_pressure_low.is_finite(), "memory_pressure_low must be finite");
+        ensure!(
+            self.memory_pressure_high.is_finite(),
+            "memory_pressure_high must be finite"
+        );
+        ensure!(
+            self.memory_pressure_low.is_finite(),
+            "memory_pressure_low must be finite"
+        );
         ensure!(
             self.memory_pressure_low > 0.0
                 && self.memory_pressure_high <= 1.0
@@ -413,7 +496,10 @@ impl SchedulerConfig {
             "memory pressure watermarks must satisfy 0 < low <= high <= 1"
         );
         if let Some(r) = self.recompute_prefer_ratio {
-            ensure!(r.is_finite() && r > 0.0, "recompute_prefer_ratio must be finite and > 0");
+            ensure!(
+                r.is_finite() && r > 0.0,
+                "recompute_prefer_ratio must be finite and > 0"
+            );
         }
         Ok(())
     }
@@ -464,8 +550,14 @@ impl Default for TransportConfig {
 impl TransportConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.max_frame_len > 0, "max_frame_len must be > 0");
-        ensure!(self.max_inflight_frames > 0, "max_inflight_frames must be > 0");
-        ensure!(self.connect_timeout_ms > 0, "connect_timeout_ms must be > 0");
+        ensure!(
+            self.max_inflight_frames > 0,
+            "max_inflight_frames must be > 0"
+        );
+        ensure!(
+            self.connect_timeout_ms > 0,
+            "connect_timeout_ms must be > 0"
+        );
         ensure!(self.io_timeout_ms > 0, "io_timeout_ms must be > 0");
         Ok(())
     }
@@ -493,7 +585,10 @@ mod tests {
                         gpu_executor: true,
                         ..NodeCapabilities::default()
                     },
-                    memory: MemoryBudget { budget_bytes: Some(32 * 1024 * 1024 * 1024), ..Default::default() },
+                    memory: MemoryBudget {
+                        budget_bytes: Some(32 * 1024 * 1024 * 1024),
+                        ..Default::default()
+                    },
                     local_models: vec![LocalModelPath {
                         model_id: "qwen3-8b".into(),
                         path: PathBuf::from("/models/qwen3.gguf"),
@@ -608,5 +703,60 @@ mod tests {
         assert!(NodeClass::PhoneTermux.is_low_memory_class());
         assert!(NodeClass::Sbc.is_low_memory_class());
         assert!(!NodeClass::GpuServer.is_low_memory_class());
+    }
+
+    #[test]
+    fn from_json_str_parses_and_round_trips() {
+        let cfg = sample_config();
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back = ClusterConfig::from_json_str(&json).expect("parse");
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn from_path_loads_and_validates() {
+        let cfg = sample_config();
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rustingstrata-net-config-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, json).expect("write temp config");
+        let loaded = ClusterConfig::from_path(&path).expect("load config");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn from_json_str_rejects_invalid_json() {
+        let err = ClusterConfig::from_json_str("{not json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.to_lowercase().contains("json"), "{err}");
+    }
+
+    #[test]
+    fn from_path_rejects_invalid_config() {
+        let mut cfg = sample_config();
+        cfg.nodes.clear();
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rustingstrata-net-config-bad-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, json).expect("write temp config");
+        let err = format!("{:#}", ClusterConfig::from_path(&path).unwrap_err());
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("invalid network config"), "{err}");
     }
 }
