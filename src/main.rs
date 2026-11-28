@@ -323,6 +323,132 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+struct DistributedRunner<'a> {
+    model: &'a Model<'a>,
+    local: Box<dyn rusting_strata::net::executor::StageExecutor + 'a>,
+    remote: Option<rusting_strata::net::head::HeadRuntime>,
+    total_layers: u32,
+    n_embd: u32,
+    request_id: u64,
+    pos: u32,
+    seq: u64,
+    next_seq: u64,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<'a> DistributedRunner<'a> {
+    fn next_request_id(&mut self) -> u64 {
+        self.request_id = self.request_id.wrapping_add(1).max(1);
+        self.request_id
+    }
+
+    fn begin(&mut self) -> anyhow::Result<u64> {
+        let rid = self.next_request_id();
+        self.pos = 0;
+        self.seq = 0;
+        self.next_seq = 1;
+        self.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.local.reset()?;
+        self.local.begin_request(rid)?;
+        Ok(rid)
+    }
+
+    fn boundary_for_tokens(&self, request_id: u64, seq: u64, pos: u32, tokens: &[u32]) -> rusting_strata::net::executor::BoundaryBatch {
+        let mut x = Vec::with_capacity(tokens.len() * self.n_embd as usize);
+        for &t in tokens {
+            x.extend_from_slice(&self.model.embed(t));
+        }
+        rusting_strata::net::executor::BoundaryBatch::hidden(
+            request_id,
+            seq,
+            tokens.len() as u32,
+            pos,
+            self.n_embd,
+            rusting_strata::net::protocol::LayerRange { start: 0, end: 0 },
+            x,
+        )
+    }
+
+    fn run_local_and_maybe_remote(
+        &mut self,
+        batch: rusting_strata::net::executor::BoundaryBatch,
+    ) -> anyhow::Result<rusting_strata::net::executor::BoundaryBatch> {
+        batch.validate().context("invalid local boundary batch")?;
+        self.local.import_boundary(&batch)?;
+        if batch.nt > 1 {
+            self.local.prefill_step(batch.nt)?;
+        } else {
+            self.local.decode_step()?;
+        }
+        let out = self.local.export_boundary(batch.request_id, batch.seq)?;
+        if out.flags.has_logits || out.layer_end >= self.total_layers {
+            return Ok(out);
+        }
+        let remote = self
+            .remote
+            .as_ref()
+            .context("distributed pipeline missing remote stages")?;
+        remote.submit(out.clone()).context("submit to remote head runtime")?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = remote.cancel(out.request_id, Some("client disconnected".into()));
+                anyhow::bail!("client closed the connection");
+            }
+            let ev = remote
+                .recv_event_timeout(Duration::from_millis(100))
+                .context("recv remote head event")?;
+            let Some(ev) = ev else {
+                if Instant::now() >= deadline {
+                    anyhow::bail!("timed out waiting for distributed response for request {}", batch.request_id);
+                }
+                continue;
+            };
+            match ev {
+                rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, batch: out_batch } => {
+                    if request_id == out.request_id && seq == out.seq {
+                        return Ok(out_batch);
+                    }
+                }
+                rusting_strata::net::head::HeadEvent::Cancelled { request_id, reason } if request_id == out.request_id => {
+                    anyhow::bail!(
+                        "distributed request {request_id} cancelled: {}",
+                        reason.unwrap_or_else(|| "cancelled".into())
+                    );
+                }
+                rusting_strata::net::head::HeadEvent::Error { request_id, code, message } if request_id == out.request_id => {
+                    anyhow::bail!("distributed request {request_id} error {code}: {message}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(!tokens.is_empty(), "empty prompt");
+        let rid = self.begin()?;
+        let batch = self.boundary_for_tokens(rid, 0, 0, tokens);
+        let out = self.run_local_and_maybe_remote(batch)?;
+        anyhow::ensure!(out.flags.has_logits, "distributed prefill did not produce logits");
+        self.pos = tokens.len() as u32;
+        self.seq = 1;
+        Ok(out.x)
+    }
+
+    fn step_token(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        let rid = self.request_id;
+        anyhow::ensure!(rid != 0, "distributed step before prefill");
+        let seq = self.seq;
+        let pos = self.pos;
+        let batch = self.boundary_for_tokens(rid, seq, pos, &[token]);
+        let out = self.run_local_and_maybe_remote(batch)?;
+        anyhow::ensure!(out.flags.has_logits, "distributed step did not produce logits");
+        self.pos = self.pos.saturating_add(1);
+        self.seq = self.seq.saturating_add(1);
+        Ok(out.x)
+    }
+}
+
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
 enum Runner<'a> {
@@ -330,6 +456,7 @@ enum Runner<'a> {
     Gpu(Box<GpuModel<'a>>),
     Slot(Client),
     Own(serve::Own<'a>),
+    Distributed(Box<DistributedRunner<'a>>),
 }
 
 impl Runner<'_> {
@@ -338,6 +465,7 @@ impl Runner<'_> {
             Runner::Cpu(m, st) => Ok(m.step(st, t)),
             Runner::Gpu(g) => g.step(t),
             Runner::Slot(c) => Ok(c.step(t, true)?.1),
+            Runner::Distributed(d) => d.step_token(t),
             Runner::Own(_) => anyhow::bail!("step on a model outside the main engine"),
         }
     }
@@ -354,6 +482,7 @@ impl Runner<'_> {
                 .last()
                 .unwrap_or_default()),
             Runner::Gpu(g) => g.prefill(ts),
+            Runner::Distributed(d) => d.prefill_tokens(ts),
             Runner::Slot(_) | Runner::Own(_) => {
                 anyhow::bail!("prefill on a slot or a model outside the main engine")
             }
@@ -385,6 +514,10 @@ impl Runner<'_> {
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
+            Runner::Distributed(d) => {
+                d.begin()?;
+                (d.prefill_tokens(&ids)?, 0)
+            }
             _ => {
                 self.reset()?;
                 (self.prefill(&ids)?, 0)
@@ -405,6 +538,7 @@ impl Runner<'_> {
             }
             Runner::Gpu(g) => g.prefill_image(p, embs),
             Runner::Slot(c) => c.chat_image(p, embs),
+            Runner::Distributed(_) => anyhow::bail!("image input is not supported in distributed mode yet"),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }
     }
@@ -416,6 +550,16 @@ impl Runner<'_> {
                 Ok(())
             }
             Runner::Gpu(g) => g.reset(),
+            Runner::Distributed(d) => {
+                if let Some(remote) = &d.remote {
+                    let _ = remote.cancel(d.request_id, Some("reset".into()));
+                }
+                d.pos = 0;
+                d.seq = 0;
+                d.next_seq = 1;
+                d.local.reset()?;
+                Ok(())
+            }
             Runner::Slot(_) | Runner::Own(_) => Ok(()),
         }
     }
@@ -451,6 +595,7 @@ impl Runner<'_> {
             Runner::Cpu(..) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
+            Runner::Distributed(_) => "distributed",
             Runner::Own(_) => "own",
         }
     }
@@ -476,6 +621,12 @@ impl Runner<'_> {
         self.expert_stats().filter(|s| s.cached)
     }
     fn finish(&self) -> anyhow::Result<()> {
+        if let Runner::Distributed(d) = self {
+            if let Some(r) = &d.remote {
+                r.shutdown();
+            }
+            return Ok(());
+        }
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
             let st = self.expert_stats().expect("Runner::Gpu has expert stats");
@@ -3738,12 +3889,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             term::live(true);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
-            if let Some((cfg, nid)) =
-                load_network_cfg(network_config.as_deref(), node_id.as_deref())?
-            {
-                let node = cfg.node(&nid).expect("validated above");
+            let net = load_network_cfg(network_config.as_deref(), node_id.as_deref())?;
+            if let Some((cfg, nid)) = &net {
+                let node = cfg.node(nid).expect("validated above");
+                anyhow::ensure!(
+                    matches!(node.role, rusting_strata::net::config::NodeRole::Head),
+                    "--network-config node {nid:?} must have role head for serve"
+                );
+                anyhow::ensure!(
+                    host.parallel == 1,
+                    "distributed serve supports --parallel 1 only (got {})",
+                    host.parallel
+                );
                 say!(
-                    "network config: cluster {} node {} ({:?}, {:?}), {} model(s), {} node(s) [runtime wiring pending 5B]",
+                    "network config: cluster {} node {} ({:?}, {:?}), {} model(s), {} node(s)",
                     cfg.cluster_id,
                     nid,
                     node.role,
@@ -4246,6 +4405,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 parked: Default::default(),
                 alias: host.alias,
                 slot_dir: host.slot_save_path,
+                network: net.clone(),
             };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
@@ -5964,7 +6124,7 @@ fn decode(
                     Runner::Gpu(g) => {
                         logits = g.force_tokens(&close_ids, &mut row)?;
                     }
-                    Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) | Runner::Distributed(..) => {
                         for &ct in &close_ids {
                             logits = r.step(ct)?;
                         }
@@ -6231,6 +6391,7 @@ struct Serving {
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
+    network: Option<(rusting_strata::net::config::ClusterConfig, String)>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -7147,6 +7308,194 @@ fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf]) -> Vec<(Strin
     v
 }
 
+fn build_distributed_runner<'a>(
+    m: &'a Model<'a>,
+    model_path: &Path,
+    engine: &Engine,
+    cluster: &rusting_strata::net::config::ClusterConfig,
+    node_id: &str,
+) -> anyhow::Result<DistributedRunner<'a>> {
+    use rusting_strata::net::config::NodeRole;
+    use rusting_strata::net::executor::StageExecutor;
+    use rusting_strata::net::head::{HeadRuntime, HeadRuntimeConfig};
+    use rusting_strata::net::partition::{Assignment, NodePartitionSpec, bootstrap_contiguous};
+    use rusting_strata::net::protocol::LayerRange;
+
+    let node = cluster
+        .node(node_id)
+        .with_context(|| format!("node {node_id:?} not found in cluster config"))?;
+    anyhow::ensure!(
+        node.role == NodeRole::Head,
+        "node {node_id:?} must have role head for distributed serve"
+    );
+    let model_spec = worker_select_model_spec(cluster, node, model_path)?;
+    worker_validate_model_compat(model_spec, &m.w.g, &m.cfg)?;
+    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+    if engine.llama_numerics {
+        unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") }
+    }
+    if engine.fixed_experts {
+        unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    }
+    engine.ds_env()?;
+
+    let total_layers = m.cfg.n_layer as u32;
+    let mut specs: Vec<NodePartitionSpec> = Vec::new();
+    for n in &cluster.nodes {
+        match n.role {
+            NodeRole::Head if n.node_id == *node_id => {
+                specs.push(NodePartitionSpec {
+                    node_id: n.node_id.clone(),
+                    weight: worker_node_weight(n),
+                    max_layers: None,
+                });
+            }
+            NodeRole::Worker => {
+                specs.push(NodePartitionSpec {
+                    node_id: n.node_id.clone(),
+                    weight: worker_node_weight(n),
+                    max_layers: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(!specs.is_empty(), "no nodes available for distributed execution");
+    let all_assignments = bootstrap_contiguous(total_layers, &specs)?;
+    let head_count = all_assignments
+        .iter()
+        .find(|a| a.node_id == *node_id)
+        .map(|a| a.len())
+        .unwrap_or(1)
+        .max(1)
+        .min(total_layers.saturating_sub(specs.len().saturating_sub(1) as u32));
+    let local_a = Assignment { node_id: node_id.to_string(), rank: 0, layers: 0..head_count };
+    let worker_specs: Vec<NodePartitionSpec> = specs
+        .iter()
+        .filter(|s| s.node_id != *node_id)
+        .cloned()
+        .collect();
+    let remote_assignments: Vec<Assignment> = if worker_specs.is_empty() {
+        Vec::new()
+    } else {
+        let rem = total_layers.saturating_sub(head_count);
+        anyhow::ensure!(rem > 0, "no layers left for remote workers");
+        let mut ra = bootstrap_contiguous(rem, &worker_specs)?;
+        ra.sort_by_key(|a| a.layers.start);
+        for (i, a) in ra.iter_mut().enumerate() {
+            a.rank = i as u32;
+            a.layers = (a.layers.start + head_count)..(a.layers.end + head_count);
+        }
+        ra
+    };
+    if !remote_assignments.is_empty() {
+        anyhow::ensure!(remote_assignments[0].layers.start == local_a.layers.end, "remote pipeline must start at local range end");
+        anyhow::ensure!(remote_assignments.last().unwrap().layers.end == total_layers, "remote pipeline must end at total_layers");
+    } else {
+        anyhow::ensure!(local_a.layers.end == total_layers, "single-node distributed config must cover all layers");
+    }
+
+    let mem_budget = node
+        .memory
+        .effective_budget_bytes()
+        .map(|b| b.saturating_sub(node.memory.reserve_bytes) as usize)
+        .unwrap_or(0);
+    let range = LayerRange { start: local_a.layers.start, end: local_a.layers.end };
+    let unsupported_reason = if m.cfg.hc_n != 0 {
+        Some(format!("hyper-connection models (hc_n={})", m.cfg.hc_n))
+    } else if m.cfg.mhc_streams != 0 {
+        Some(format!("mHC models (mhc_streams={})", m.cfg.mhc_streams))
+    } else if m.cfg.n_embd_ple != 0 {
+        Some(format!("PLE models (n_embd_ple={})", m.cfg.n_embd_ple))
+    } else {
+        None
+    };
+
+    let want_gpu = engine.gpu;
+    let local: Box<dyn StageExecutor + 'a> = if want_gpu {
+        if let Some(reason) = &unsupported_reason {
+            say!("warning: distributed GPU executor may not support {reason}; attempting load");
+        }
+        match backend::open_all(engine.backend.as_deref(), &engine.device) {
+            Ok(bk) => {
+                anyhow::ensure!(
+                    bk.len() == 1,
+                    "distributed GPU executor currently supports a single device; got {} devices",
+                    bk.len()
+                );
+                let margins = vram_margins(&engine.vram_margin, &engine.device)?;
+                let vram_margin = margins.get(0).copied().unwrap_or(512) << 20;
+                let gpu = bk.into_iter().next().unwrap();
+                let exec = rusting_strata::net::gpu_executor::GpuRangeExecutor::load_range(
+                    m,
+                    gpu,
+                    engine.ctx,
+                    engine.chunk(),
+                    vram_margin,
+                    engine.mtp(),
+                    range.start as usize..range.end as usize,
+                    1,
+                )
+                .with_context(|| format!("failed to load distributed GPU range executor for layers {}..{}", range.start, range.end))?;
+                Box::new(exec)
+            }
+            Err(e) => {
+                say!("no GPU backend available ({e:#}); falling back to CPU executor for distributed rank 0");
+                if let Some(reason) = &unsupported_reason {
+                    anyhow::bail!("CPU range executor unsupported for {reason}; cannot start distributed serve for this model");
+                }
+                let cpu_threads = engine.threads.or(physical_cores());
+                if let Some(n) = cpu_threads {
+                    let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                }
+                Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(m, range.clone(), mem_budget)?)
+            }
+        }
+    } else {
+        if let Some(reason) = &unsupported_reason {
+            anyhow::bail!("CPU range executor unsupported for {reason}; cannot start distributed serve for this model");
+        }
+        let cpu_threads = engine.threads.or(physical_cores());
+        if let Some(n) = cpu_threads {
+            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+        }
+        Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(m, range.clone(), mem_budget)?)
+    };
+
+    let remote = if remote_assignments.is_empty() {
+        None
+    } else {
+        let mut hr_cfg = HeadRuntimeConfig::from_cluster(cluster, node_id.to_string());
+        hr_cfg.max_active_requests = 64;
+        hr_cfg.event_cap = 256;
+        hr_cfg.inbound_cap = 256;
+        Some(HeadRuntime::connect_with_assignments(cluster, hr_cfg, &model_spec.model_id, total_layers, remote_assignments)?)
+    };
+
+    say!(
+        "distributed serve: model {} local {}..{} / {} remote_nodes {}",
+        model_spec.model_id,
+        range.start,
+        range.end,
+        total_layers,
+        remote.as_ref().map(|r| r.stats().peers.len()).unwrap_or(0)
+    );
+
+    let _ = local.range();
+    Ok(DistributedRunner {
+        model: m,
+        local,
+        remote,
+        total_layers,
+        n_embd: m.cfg.n_embd as u32,
+        request_id: 1,
+        pos: 0,
+        seq: 0,
+        next_seq: 1,
+        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
+}
+
 fn serve_model(
     model: &Path,
     mut engine: Engine,
@@ -7174,12 +7523,29 @@ fn serve_model(
         .get(&format!("{arch}.context_length"))
         .and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS
-        .contains(&arch)
+    let distributed = s.network.clone();
+    let _own = (!distributed.is_some() && rusting_strata::config::OWN_ARCHS.contains(&arch))
         .then(OwnState::new);
     let (aux_g, m);
-    let mut r = if _own.is_some() {
+    let mut r = if let Some((cluster, node_id)) = distributed.as_ref() {
+        anyhow::ensure!(
+            !rusting_strata::config::OWN_ARCHS.contains(&arch),
+            "distributed serve does not support model architecture {arch:?} in this MVP"
+        );
+        anyhow::ensure!(
+            engine.parallel == 1,
+            "distributed serve supports --parallel 1 only"
+        );
+        aux_g = open_mtp_gguf(engine.aux_model_path())?;
+        m = engine.load_inference_model(&g, aux_g.as_ref())?;
+        Runner::Distributed(Box::new(build_distributed_runner(
+            &m,
+            model,
+            &engine,
+            cluster,
+            node_id,
+        )?))
+    } else if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -7220,6 +7586,7 @@ fn serve_model(
         st.loading = false;
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.gpu.device(), engine.ctx, g.slots()),
+            Runner::Distributed(_) => ("distributed".into(), "cluster".into(), engine.ctx, 1),
             Runner::Own(_) => {
                 let d = rusting_strata::deepseek::mat::dev_stats();
                 (
@@ -7414,6 +7781,14 @@ fn handle(
         .ok()
         .and_then(|r| r.queued.as_ref())
         .is_some_and(|x| x.take());
+    let dist_watch_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct DistWatchGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DistWatchGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _dist_watch_guard = DistWatchGuard(dist_watch_done.clone());
     let send = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
         let b = v.to_string();
         if head_sent {
@@ -7778,6 +8153,25 @@ fn handle(
             match r {
                 Runner::Gpu(g) => g.owner = who.id,
                 Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()),
+                Runner::Distributed(d) => {
+                    d.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(c2) = w.try_clone() {
+                        let flag = d.cancelled.clone();
+                        let done = dist_watch_done.clone();
+                        std::thread::spawn(move || loop {
+                            std::thread::sleep(Duration::from_millis(200));
+                            if done.load(std::sync::atomic::Ordering::Relaxed)
+                                || flag.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            if serve::gone(&c2) {
+                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        });
+                    }
+                }
                 _ => {}
             }
             let mut req = match if anth {
@@ -8186,6 +8580,7 @@ fn handle(
             let (out, stop) = match res {
                 Ok(x) => x,
                 Err(err) => {
+                    let _ = r.reset();
                     // Logged with the tokens decoded so far, which a client that left may have received.
                     let gone = serve::gone(&w);
                     last.finish = if gone { "cut" } else { "error" }.into();

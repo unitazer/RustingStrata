@@ -162,6 +162,33 @@ impl HeadRuntime {
         let assignments = bootstrap_contiguous(model.n_layer, &specs)
             .with_context(|| format!("bootstrap partition for model {}", model.model_id))?;
         validate_contiguous_assignments(&assignments, model.n_layer)?;
+        Self::connect_with_assignments(cluster, cfg, &model.model_id, model.n_layer, assignments)
+    }
+
+    pub fn connect_with_assignments(
+        cluster: &ClusterConfig,
+        cfg: HeadRuntimeConfig,
+        model_id: &str,
+        n_layer: u32,
+        assignments: Vec<Assignment>,
+    ) -> anyhow::Result<Self> {
+        cluster.validate().context("invalid cluster config")?;
+        ensure!(!assignments.is_empty(), "cluster must include at least one worker assignment");
+        let mut seen_nodes = HashSet::new();
+        let mut expected_start: Option<u32> = None;
+        for (idx, a) in assignments.iter().enumerate() {
+            let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
+            ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
+            ensure!(!a.node_id.trim().is_empty(), "node_id must not be empty at rank {}", a.rank);
+            ensure!(seen_nodes.insert(a.node_id.clone()), "duplicate node_id {} in assignments", a.node_id);
+            ensure!(a.layers.end > a.layers.start, "empty/invalid layer range for node {}", a.node_id);
+            if let Some(s) = expected_start {
+                ensure!(a.layers.start == s, "gap/overlap at rank {}: expected start {}, got {}", a.rank, s, a.layers.start);
+            }
+            ensure!(a.layers.end <= n_layer, "range end {} exceeds n_layer {} for node {}", a.layers.end, n_layer, a.node_id);
+            expected_start = Some(a.layers.end);
+        }
+        ensure!(expected_start == Some(n_layer), "remote assignments must cover through n_layer {n_layer}");
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
         let (submit_tx, submit_rx) = sync_channel(cfg.max_active_requests.max(1));
@@ -169,21 +196,26 @@ impl HeadRuntime {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(HeadStatsInner::new(cfg.node_id.clone())));
 
-        let mut peers = Vec::with_capacity(workers.len());
+        let mut peers = Vec::with_capacity(assignments.len());
         let mut peer_senders: HashMap<String, PeerSender> = HashMap::new();
         let mut assignment_by_node: HashMap<String, Assignment> = HashMap::new();
         for a in &assignments {
             assignment_by_node.insert(a.node_id.clone(), a.clone());
         }
 
-        for node in &workers {
+        for a in &assignments {
+            let node = cluster
+                .node(&a.node_id)
+                .ok_or_else(|| anyhow!("missing worker node {} in cluster config", a.node_id))?
+                .clone();
+            ensure!(node.role == NodeRole::Worker, "node {} must be worker for remote assignment", node.node_id);
             let assignment = assignment_by_node
                 .get(&node.node_id)
                 .ok_or_else(|| anyhow!("missing assignment for worker {}", node.node_id))?;
             let peer = connect_peer(
-                node,
+                &node,
                 cluster,
-                model.model_id.as_str(),
+                model_id,
                 assignment,
                 cfg.peer_outbound_cap.max(1),
                 cfg.assignment_generation,
@@ -206,7 +238,7 @@ impl HeadRuntime {
                     PeerStatsInner {
                         node_id: node.node_id.clone(),
                         address: node.address.clone(),
-                        assigned_model: Some(model.model_id.clone()),
+                        assigned_model: Some(model_id.to_string()),
                         range: Some(LayerRange {
                             start: assignment.layers.start,
                             end: assignment.layers.end,
@@ -225,8 +257,7 @@ impl HeadRuntime {
         let router_stop = stop.clone();
         let router_stats = stats.clone();
         let router_cfg = cfg.clone();
-        let model_id = model.model_id.clone();
-        let n_layer = model.n_layer;
+        let model_id = model_id.to_string();
         let ordered_nodes: Vec<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
