@@ -133,3 +133,55 @@ fn qwen4exp_qsa_matches_llama() {
     }
     assert!(err < 0.04, "mean |dlogprob| {err}");
 }
+
+/// Env-gated parity: full-model CPU logits match contiguous CPU range executors in-process.
+#[test]
+fn cpu_range_executor_matches_full_model() {
+    use rusting_strata::net::cpu_executor::CpuRangeExecutor;
+    use rusting_strata::net::executor::{BoundaryBatch, StageExecutor};
+    use rusting_strata::net::protocol::LayerRange;
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.hc_n > 0 || m.cfg.mhc_streams > 0 || m.cfg.n_embd_ple > 0 {
+        eprintln!("SKIP: CPU range executor parity test supports normal (non-hc/mhc/PLE) models only");
+        return;
+    }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let prompt = tok.encode("The capital of France is").unwrap();
+    let n_layer = m.cfg.n_layer;
+    let split = n_layer / 2;
+    let ranges = [LayerRange { start: 0, end: split as u32 }, LayerRange { start: split as u32, end: n_layer as u32 }];
+
+    let mut st = State::new(&m.cfg);
+    let mut full = Vec::new();
+    for &t in &prompt { full = m.step(&mut st, t); }
+    let mut full_tokens = vec![ops::argmax(&full) as u32];
+    for _ in 0..7 { full.push(0.0); full = m.step(&mut st, *full_tokens.last().unwrap()); full_tokens.push(ops::argmax(&full) as u32); }
+    full_tokens.truncate(8);
+
+    let mut execs: Vec<CpuRangeExecutor<'_>> = ranges.iter().map(|r| CpuRangeExecutor::new(&m, r.clone(), 0).unwrap()).collect();
+    for (i, e) in execs.iter_mut().enumerate() { e.begin_request(1).unwrap(); let _ = i; }
+    let mut seq = 0u64;
+    let mut pos = 0u32;
+    let mut got_tokens = Vec::new();
+    let feed = prompt.clone();
+    for _ in 0..8 {
+        // prefill prompt tokens as needed, then decode generated
+        let token = if (pos as usize) < feed.len() { feed[pos as usize] } else { *got_tokens.last().unwrap() };
+        let mut b = BoundaryBatch::hidden(1, seq, 1, pos, m.cfg.n_embd as u32, LayerRange { start: 0, end: 0 }, m.embed(token));
+        seq += 1;
+        for e in &mut execs {
+            e.import_boundary(&b).unwrap();
+            e.decode_step().unwrap();
+            b = e.export_boundary(1, seq).unwrap();
+            seq += 1;
+        }
+        assert!(b.flags.has_logits);
+        let t = ops::argmax(&b.x) as u32;
+        got_tokens.push(t);
+        pos += 1;
+        if got_tokens.len() == 8 { break; }
+    }
+    assert_eq!(got_tokens, full_tokens, "split CPU range execution diverged from full model");
+}

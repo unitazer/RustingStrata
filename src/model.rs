@@ -58,6 +58,7 @@ const PLE_HIST: usize = (PLE_KERNEL - 1) * PLE_NGRAM;
 /// QSA: cells per pooled indexer key.
 const QSA_POOL: usize = 4;
 
+#[derive(Clone)]
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
@@ -77,17 +78,26 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(c: &ModelConfig) -> State {
+    /// Allocate per-layer runtime state for one absolute model layer.
+    pub fn layer_state(c: &ModelConfig, il: usize) -> LayerState {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        let layers = c.layers.iter()
-            .map(|k| match k {
-                LayerKind::Delta => LayerState::Recurrent {
-                    conv: vec![0.0; (c.ssm_conv - 1) * channels],
-                    s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
-                },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
-            })
-            .collect();
+        match c.layers[il] {
+            LayerKind::Delta => LayerState::Recurrent {
+                conv: vec![0.0; (c.ssm_conv - 1) * channels],
+                s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
+            },
+            LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+        }
+    }
+
+    /// Allocate per-layer runtime state for a contiguous absolute layer range `[start, end)`.
+    pub fn layers_for_range(c: &ModelConfig, start: usize, end: usize) -> Vec<LayerState> {
+        assert!(start <= end && end <= c.n_layer, "layer range {start}..{end} out of bounds for {}", c.n_layer);
+        (start..end).map(|il| Self::layer_state(c, il)).collect()
+    }
+
+    pub fn new(c: &ModelConfig) -> State {
+        let layers = (0..c.n_layer).map(|il| Self::layer_state(c, il)).collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
         State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
@@ -381,7 +391,8 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
+        let n = self.cfg.n_layer;
+        self.run_block_range(0, n, &mut x, &mut st.layers, kv_pos, rope_pos);
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
@@ -637,6 +648,80 @@ impl<'a> Model<'a> {
         ops::rms_norm(x, norm, self.cfg.eps, &mut h);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         self.mv(&head, &h)
+    }
+
+    fn run_block_range(
+        &self,
+        start: usize,
+        end: usize,
+        x: &mut [f32],
+        layers: &mut [LayerState],
+        kv_pos: usize,
+        rope_pos: [i32; 4],
+    ) {
+        for (i, il) in (start..end).enumerate() {
+            self.block(il, x, &mut layers[i], kv_pos, rope_pos);
+        }
+    }
+
+    /// Run contiguous layers `[start, end)` in place on `x`.
+    ///
+    /// `layers` holds runtime state for exactly that range, in range order.
+    /// This is the CPU range-execution primitive used by `CpuRangeExecutor`.
+    /// It preserves the same per-layer math as `Model::step_embed_h` for
+    /// supported normal (non-hc, non-mhc, non-PLE) architectures.
+    pub fn forward_range(
+        &self,
+        start: usize,
+        end: usize,
+        x: &mut [f32],
+        layers: &mut [LayerState],
+        kv_pos: usize,
+        rope_pos: [i32; 4],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            start <= end && end <= self.cfg.n_layer,
+            "layer range {start}..{end} out of bounds for {} layers",
+            self.cfg.n_layer
+        );
+        anyhow::ensure!(
+            layers.len() == end - start,
+            "layer state count {} != range len {}",
+            layers.len(),
+            end - start
+        );
+        anyhow::ensure!(
+            self.cfg.hc_n == 0,
+            "CPU range execution is unsupported for hyper-connection models (hc_n={}); use the full-model path",
+            self.cfg.hc_n
+        );
+        anyhow::ensure!(
+            self.cfg.mhc_streams == 0,
+            "CPU range execution is unsupported for mHC models (mhc_streams={}); use the full-model path",
+            self.cfg.mhc_streams
+        );
+        anyhow::ensure!(
+            self.cfg.n_embd_ple == 0,
+            "CPU range execution is unsupported for PLE models (n_embd_ple={}); use the full-model path",
+            self.cfg.n_embd_ple
+        );
+        self.run_block_range(start, end, x, layers, kv_pos, rope_pos);
+        Ok(())
+    }
+
+    /// Compute logits from a final hidden state for normal (non-hc) models.
+    pub fn output_logits(&self, x: &[f32]) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(
+            self.cfg.hc_n == 0,
+            "output_logits is unsupported for hyper-connection models (hc_n={})",
+            self.cfg.hc_n
+        );
+        let norm = self
+            .w
+            .get("output_norm.weight")
+            .context("output_norm.weight")?
+            .to_f32();
+        Ok(self.head(x, &norm))
     }
 
     /// MTP draft (`nextn` block, stored as layer n_layer): logits for the token after `token`, from `hid`, the main

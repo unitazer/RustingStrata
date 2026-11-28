@@ -1,0 +1,378 @@
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+/// Contiguous layer assignment for one node. `layers` is `[start, end)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assignment {
+    pub node_id: String,
+    pub rank: u32,
+    pub layers: Range<u32>,
+}
+
+impl Assignment {
+    pub fn len(&self) -> u32 {
+        self.layers.end.saturating_sub(self.layers.start)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.start >= self.layers.end
+    }
+}
+
+/// Input describing a node available for bootstrap partitioning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodePartitionSpec {
+    pub node_id: String,
+    /// Relative capacity hint. Must be finite and > 0. Scheduler/telemetry may
+    /// override later; bootstrap uses this as deterministic seed input.
+    pub weight: f32,
+    /// Optional hard cap on layers this node should own.
+    pub max_layers: Option<u32>,
+}
+
+impl NodePartitionSpec {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(!self.node_id.trim().is_empty(), "node_id must not be empty");
+        ensure!(self.weight.is_finite() && self.weight > 0.0, "weight must be finite and > 0 for {}", self.node_id);
+        if let Some(max) = self.max_layers {
+            ensure!(max > 0, "max_layers must be > 0 for {}", self.node_id);
+        }
+        Ok(())
+    }
+}
+
+/// Partitioning strategy interface. Isolated so future incremental rebalance
+/// planners can replace or extend bootstrap behavior.
+pub trait PartitionPlanner {
+    fn bootstrap(&self, total_layers: u32, nodes: &[NodePartitionSpec]) -> anyhow::Result<Vec<Assignment>>;
+
+    fn plan_rebalance(
+        &self,
+        _total_layers: u32,
+        _current: &[Assignment],
+        _nodes: &[NodePartitionSpec],
+    ) -> anyhow::Result<RebalancePlan> {
+        Ok(RebalancePlan::default())
+    }
+}
+
+/// Deterministic bootstrap partitioner. It distributes contiguous ranges in
+/// node_id order, proportional to weights, while respecting optional max_layers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ContiguousBootstrapPartitioner;
+
+impl PartitionPlanner for ContiguousBootstrapPartitioner {
+    fn bootstrap(&self, total_layers: u32, nodes: &[NodePartitionSpec]) -> anyhow::Result<Vec<Assignment>> {
+        bootstrap_contiguous(total_layers, nodes)
+    }
+
+    fn plan_rebalance(
+        &self,
+        total_layers: u32,
+        current: &[Assignment],
+        nodes: &[NodePartitionSpec],
+    ) -> anyhow::Result<RebalancePlan> {
+        plan_incremental_rebalance(total_layers, current, nodes)
+    }
+}
+
+/// Rebalance boundary where a move may be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceBoundary {
+    /// Always safe: apply between requests.
+    BetweenRequests,
+    /// Only at a drained decode-step barrier with explicit state strategy.
+    DecodeStepBarrier,
+}
+
+/// How moved state should be materialized at the new owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceStrategy {
+    KvTransfer,
+    Recompute,
+    Hybrid,
+}
+
+/// Single contiguous range move. Execution must honor safe boundaries; this type
+/// is planning-only and does not perform mid-forward mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebalanceMove {
+    pub model_id: Option<String>,
+    pub layer_range: Range<u32>,
+    pub from_node: String,
+    pub to_node: String,
+    pub boundary: RebalanceBoundary,
+    pub strategy: RebalanceStrategy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RebalancePlan {
+    pub moves: Vec<RebalanceMove>,
+    /// If true, plan is advisory and should not be applied without a safe boundary.
+    pub requires_safe_boundary: bool,
+}
+
+impl RebalancePlan {
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+    }
+}
+
+/// Validates contiguous assignments cover `[0, total_layers)` with no gaps or
+/// overlaps, ordered ranks, and unique nodes.
+pub fn validate_contiguous_assignments(assignments: &[Assignment], total_layers: u32) -> anyhow::Result<()> {
+    ensure!(total_layers > 0, "total_layers must be > 0");
+    ensure!(!assignments.is_empty(), "assignments must not be empty");
+
+    let mut seen_nodes = BTreeSet::new();
+    let mut expected_start = 0u32;
+    for (idx, a) in assignments.iter().enumerate() {
+        let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
+        ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
+        ensure!(!a.node_id.trim().is_empty(), "node_id must not be empty at rank {}", a.rank);
+        ensure!(seen_nodes.insert(a.node_id.as_str()), "duplicate node_id {} in assignments", a.node_id);
+        ensure!(!a.is_empty(), "empty layer range for node {}", a.node_id);
+        ensure!(a.layers.start == expected_start, "gap/overlap at rank {}: expected start {}, got {}", a.rank, expected_start, a.layers.start);
+        ensure!(a.layers.end > a.layers.start, "invalid range for node {}", a.node_id);
+        ensure!(a.layers.end <= total_layers, "range end {} exceeds total_layers {} for node {}", a.layers.end, total_layers, a.node_id);
+        expected_start = a.layers.end;
+    }
+    ensure!(expected_start == total_layers, "assignments do not cover [0, {total_layers}): ended at {expected_start}");
+    Ok(())
+}
+
+pub fn bootstrap_contiguous(total_layers: u32, nodes: &[NodePartitionSpec]) -> anyhow::Result<Vec<Assignment>> {
+    ensure!(total_layers > 0, "total_layers must be > 0");
+    ensure!(!nodes.is_empty(), "at least one node is required");
+
+    let mut specs: Vec<NodePartitionSpec> = nodes.to_vec();
+    for s in &specs {
+        s.validate()?;
+    }
+    specs.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    let mut uniq = BTreeSet::new();
+    for s in &specs {
+        ensure!(uniq.insert(s.node_id.as_str()), "duplicate node_id {} in bootstrap nodes", s.node_id);
+    }
+    ensure!(specs.len() as u32 <= total_layers, "more nodes ({}) than total_layers ({total_layers})", specs.len());
+
+    let n = specs.len();
+    let mut counts = vec![1u32; n];
+    let remaining = total_layers - n as u32;
+
+    let max_extra: Vec<u32> = specs
+        .iter()
+        .map(|s| s.max_layers.unwrap_or(total_layers).saturating_sub(1))
+        .collect();
+    let total_extra_cap: u32 = max_extra.iter().copied().sum();
+    ensure!(total_extra_cap >= remaining, "node max_layers constraints cannot satisfy total_layers {total_layers}");
+
+    // Largest-remainder proportional allocation on the remaining layers.
+    let weight_sum: f64 = specs.iter().map(|s| s.weight as f64).sum();
+    ensure!(weight_sum.is_finite() && weight_sum > 0.0, "invalid weight sum");
+    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(n);
+    let mut assigned_extra = 0u32;
+    for (i, s) in specs.iter().enumerate() {
+        let ideal = (remaining as f64) * (s.weight as f64) / weight_sum;
+        let mut extra = ideal.floor() as u32;
+        extra = extra.min(max_extra[i]);
+        counts[i] += extra;
+        assigned_extra += extra;
+        fracs.push((i, ideal - (extra as f64)));
+    }
+
+    let mut left = remaining.saturating_sub(assigned_extra);
+    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| specs[a.0].node_id.cmp(&specs[b.0].node_id)));
+    while left > 0 {
+        let mut progressed = false;
+        for (i, _) in &fracs {
+            let cap = max_extra[*i];
+            let extra_now = counts[*i] - 1;
+            if extra_now < cap {
+                counts[*i] += 1;
+                left -= 1;
+                progressed = true;
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        ensure!(progressed, "unable to distribute remaining layers under constraints");
+    }
+
+    let mut start = 0u32;
+    let mut assignments = Vec::with_capacity(n);
+    for (rank, (spec, count)) in specs.into_iter().zip(counts.into_iter()).enumerate() {
+        let end = start.checked_add(count).expect("layer range overflow");
+        assignments.push(Assignment { node_id: spec.node_id, rank: rank as u32, layers: start..end });
+        start = end;
+    }
+
+    validate_contiguous_assignments(&assignments, total_layers)?;
+    Ok(assignments)
+}
+
+/// Simple initial rebalance planner: computes a new bootstrap target from
+/// current node specs and emits boundary moves for changed ranges. This is a
+/// planning hook only; execution must occur at safe boundaries and never
+/// mid-forward.
+pub fn plan_incremental_rebalance(
+    total_layers: u32,
+    current: &[Assignment],
+    nodes: &[NodePartitionSpec],
+) -> anyhow::Result<RebalancePlan> {
+    validate_contiguous_assignments(current, total_layers)?;
+    let target = bootstrap_contiguous(total_layers, nodes)?;
+    if target == current {
+        return Ok(RebalancePlan::default());
+    }
+
+    // Simple diff: move layer ownership when target owner differs. Adjacent
+    // same-direction moves are coalesced.
+    let mut moves: Vec<RebalanceMove> = Vec::new();
+    let mut cur_idx = 0usize;
+    let mut tgt_idx = 0usize;
+    let mut l = 0u32;
+    while l < total_layers {
+        while cur_idx < current.len() && l >= current[cur_idx].layers.end {
+            cur_idx += 1;
+        }
+        while tgt_idx < target.len() && l >= target[tgt_idx].layers.end {
+            tgt_idx += 1;
+        }
+        ensure!(cur_idx < current.len() && tgt_idx < target.len(), "partition diff out of bounds at layer {l}");
+        let cur = &current[cur_idx];
+        let tgt = &target[tgt_idx];
+        let next = cur.layers.end.min(tgt.layers.end);
+        ensure!(next > l, "non-progressing partition diff at layer {l}");
+        if cur.node_id != tgt.node_id {
+            let mv = RebalanceMove {
+                model_id: None,
+                layer_range: l..next,
+                from_node: cur.node_id.clone(),
+                to_node: tgt.node_id.clone(),
+                boundary: RebalanceBoundary::BetweenRequests,
+                strategy: RebalanceStrategy::Recompute,
+            };
+            if let Some(last) = moves.last_mut() {
+                let contiguous = last.layer_range.end == mv.layer_range.start;
+                let same = last.from_node == mv.from_node
+                    && last.to_node == mv.to_node
+                    && last.boundary == mv.boundary
+                    && last.strategy == mv.strategy;
+                if contiguous && same {
+                    last.layer_range.end = mv.layer_range.end;
+                } else {
+                    moves.push(mv);
+                }
+            } else {
+                moves.push(mv);
+            }
+        }
+        l = next;
+    }
+
+    Ok(RebalancePlan { moves, requires_safe_boundary: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs() -> Vec<NodePartitionSpec> {
+        vec![
+            NodePartitionSpec { node_id: "a".into(), weight: 2.0, max_layers: None },
+            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None },
+            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None },
+        ]
+    }
+
+    #[test]
+    fn bootstrap_covers_all_layers_contiguously() {
+        let a = bootstrap_contiguous(8, &specs()).expect("bootstrap");
+        validate_contiguous_assignments(&a, 8).expect("valid");
+        assert_eq!(a.first().unwrap().layers.start, 0);
+        assert_eq!(a.last().unwrap().layers.end, 8);
+        let total: u32 = a.iter().map(|x| x.len()).sum();
+        assert_eq!(total, 8);
+    }
+
+    #[test]
+    fn bootstrap_is_deterministic() {
+        let mut s = specs();
+        let a1 = bootstrap_contiguous(36, &s).expect("bootstrap");
+        s.reverse();
+        let a2 = bootstrap_contiguous(36, &s).expect("bootstrap");
+        assert_eq!(a1, a2);
+    }
+
+    #[test]
+    fn validate_rejects_gap_overlap_and_duplicate_nodes() {
+        let bad_gap = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..2 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 3..4 },
+        ];
+        assert!(validate_contiguous_assignments(&bad_gap, 4).unwrap_err().to_string().contains("gap/overlap"));
+
+        let bad_overlap = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..3 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 2..4 },
+        ];
+        assert!(validate_contiguous_assignments(&bad_overlap, 4).unwrap_err().to_string().contains("gap/overlap"));
+
+        let bad_dup = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..2 },
+            Assignment { node_id: "a".into(), rank: 1, layers: 2..4 },
+        ];
+        assert!(validate_contiguous_assignments(&bad_dup, 4).unwrap_err().to_string().contains("duplicate node_id"));
+    }
+
+    #[test]
+    fn validate_rejects_rank_order() {
+        let bad = vec![
+            Assignment { node_id: "a".into(), rank: 1, layers: 0..2 },
+            Assignment { node_id: "b".into(), rank: 2, layers: 2..4 },
+        ];
+        let err = validate_contiguous_assignments(&bad, 4).unwrap_err().to_string();
+        assert!(err.contains("ordered"), "{err}");
+    }
+
+    #[test]
+    fn rebalance_plan_is_empty_when_unchanged() {
+        let cur = bootstrap_contiguous(8, &specs()).expect("bootstrap");
+        let plan = plan_incremental_rebalance(8, &cur, &specs()).expect("plan");
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn rebalance_plan_emits_moves() {
+        let cur = bootstrap_contiguous(12, &specs()).expect("bootstrap");
+        let mut changed = specs();
+        changed[0].weight = 1.0;
+        changed[1].weight = 3.0;
+        let plan = plan_incremental_rebalance(12, &cur, &changed).expect("plan");
+        assert!(!plan.moves.is_empty());
+        assert!(plan.requires_safe_boundary);
+        for mv in &plan.moves {
+            assert_eq!(mv.boundary, RebalanceBoundary::BetweenRequests);
+            assert!(mv.layer_range.end > mv.layer_range.start);
+        }
+    }
+
+    #[test]
+    fn bootstrap_respects_max_layers() {
+        let nodes = vec![
+            NodePartitionSpec { node_id: "a".into(), weight: 10.0, max_layers: Some(2) },
+            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None },
+            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None },
+        ];
+        let a = bootstrap_contiguous(6, &nodes).expect("bootstrap");
+        let a_assign = a.iter().find(|x| x.node_id == "a").unwrap();
+        assert!(a_assign.len() <= 2, "max_layers violated: {}", a_assign.len());
+        validate_contiguous_assignments(&a, 6).expect("valid");
+    }
+}

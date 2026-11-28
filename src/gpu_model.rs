@@ -626,6 +626,21 @@ impl<'a> GpuModel<'a> {
         Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n)
     }
 
+    /// Load one contiguous layer range as a standalone part with no in-process `next`.
+    /// Used by networked stage executors; existing split loading remains unchanged.
+    pub fn load_range_part(
+        m: &'a Model<'a>,
+        gpu: Box<dyn Backend>,
+        ctx: usize,
+        chunk: usize,
+        vram_margin: usize,
+        k: usize,
+        range: std::ops::Range<usize>,
+        ns: usize,
+    ) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, range, ns)
+    }
+
     /// `load_split` with the same VRAM margin on every device.
     pub fn load_split(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, ns: usize) -> anyhow::Result<GpuModel<'a>> {
         let margins = vec![vram_margin; gpus.len()];
@@ -1532,6 +1547,99 @@ impl<'a> GpuModel<'a> {
         self.split_time.0 += t1 - t0;
         self.split_time.1 += t1.elapsed();
         nx.pass(nt)
+    }
+
+    /// Whether this part is the final stage (produces logits rather than hidden boundary).
+    pub fn is_last_part(&self) -> bool { self.next.is_none() }
+
+    /// Contiguous layer range owned by this part.
+    pub fn owned_layer_range(&self) -> std::ops::Range<usize> { self.first..self.first + self.layers.len() }
+
+    /// Hidden width in f32 elements per token for boundary transfer.
+    pub fn boundary_hidden_width(&self) -> usize { self.m.cfg.hc_n.max(1) * self.m.cfg.n_embd }
+
+    /// Model embedding width.
+    pub fn model_n_embd(&self) -> usize { self.m.cfg.n_embd }
+
+    /// Model vocabulary size.
+    pub fn model_n_vocab(&self) -> usize { self.m.cfg.n_vocab }
+
+    /// Whether this standalone part produces logits.
+    pub fn produces_logits(&self) -> bool { self.output.is_some() }
+
+    /// Import an upstream hidden/PLE boundary into this part's input buffers.
+    /// `pos` is the KV position of the first token in the batch.
+    pub fn import_boundary_hidden(
+        &mut self,
+        x: &[f32],
+        emb: Option<&[f32]>,
+        nt: usize,
+        pos: usize,
+        rope_offset: i32,
+        mrope_pos: Option<&[i32]>,
+    ) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let xw = self.boundary_hidden_width();
+        anyhow::ensure!(x.len() == nt * xw, "boundary x: got {}, expected {}", x.len(), nt * xw);
+        if pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.kv_need(self.cur, pos + nt)?;
+        self.dflash_commit_ctx()?;
+        self.pos = pos;
+        self.rope_offset = rope_offset;
+        self.mrope = mrope_pos.is_some();
+        let seq = self.begin_seq();
+        self.gpu.put(x, &self.x, 0)?;
+        if let Some(pe) = emb {
+            anyhow::ensure!(self.bufs.contains_key("emb"), "boundary emb supplied but model has no emb buffer");
+            let emb_len = nt * c.n_embd;
+            anyhow::ensure!(pe.len() == emb_len, "boundary emb: got {}, expected {}", pe.len(), emb_len);
+            self.gpu.put(pe, &self.bufs["emb"], 0)?;
+        }
+        self.gpu.put(&(0..nt).flat_map(|t| [(pos + t) as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
+        self.gpu.put(&(0..nt).flat_map(|t| [(pos + t) as i32 + rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
+        if let Some(mr) = mrope_pos {
+            anyhow::ensure!(mr.len() == 8, "mrope_pos must have 8 i32s");
+            self.gpu.put(mr, &self.mrope_buf, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Run this part's forward for `nt` imported tokens and finalize it so outputs can be read.
+    /// Standalone range parts have no in-process `next`, so we always sync+finish here.
+    pub fn run_range_step(&mut self, nt: usize) -> anyhow::Result<()> {
+        self.run(nt)?;
+        self.gpu.sync()?;
+        self.finish(nt, gq_min(self.pos, nt), None)?;
+        Ok(())
+    }
+
+    /// Export hidden boundary after `run_range_step` for a non-last part.
+    pub fn export_hidden_boundary(&self, nt: usize) -> anyhow::Result<(Vec<f32>, Option<Vec<f32>>)> {
+        anyhow::ensure!(self.next.is_none(), "export_hidden_boundary is for standalone range parts");
+        let c = &self.m.cfg;
+        let x = self.gpu.get::<f32>(&self.x, 0, nt * self.boundary_hidden_width())?;
+        let emb = match self.bufs.get("emb") {
+            Some(e) => Some(self.gpu.get::<f32>(e, 0, nt * c.n_embd)?),
+            None => None,
+        };
+        Ok((x, emb))
+    }
+
+    /// Export logits after `run_range_step` for a last part, finishing stalled work if needed.
+    pub fn export_logits_boundary(&mut self, nt: usize) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(self.next.is_none(), "export_logits_boundary is for standalone range parts");
+        anyhow::ensure!(self.output.is_some(), "part does not produce logits");
+        let nvoc = self.m.cfg.n_vocab;
+        let mut logits = self.gpu.get::<f32>(&self.logits, 0, nt * nvoc)?;
+        if self.finish(nt, gq_min(self.pos, nt), None)? {
+            logits = self.gpu.get::<f32>(&self.logits, 0, nt * nvoc)?;
+        }
+        Ok(logits)
+    }
+
+    /// Advance part-local position/stats after a successful range step.
+    pub fn advance_range_step(&mut self, nt: usize) -> anyhow::Result<()> {
+        self.after_forward(nt)
     }
 
     /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
