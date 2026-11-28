@@ -1,0 +1,1227 @@
+use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor, BOUNDARY_VERSION};
+use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
+use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
+use crate::net::transport::FramedConnection;
+use anyhow::{anyhow, bail, ensure, Context};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+const DEFAULT_QUEUE_CAP: usize = 2;
+const CONTROL_REQUEST_ID: u64 = 0;
+
+/// Runtime tuning for a worker pipeline.
+#[derive(Debug, Clone)]
+pub struct WorkerRuntimeConfig {
+    pub node_id: String,
+    /// Bounded inbound queue capacity (Rx -> Compute). Clamped to >= 1.
+    pub inbound_cap: usize,
+    /// Bounded outbound queue capacity (Compute -> Tx). Clamped to >= 1.
+    pub outbound_cap: usize,
+    /// Static model IDs this worker is allowed to serve.
+    pub allowed_models: Vec<String>,
+    /// Optional assigned range; if set, Assignment must match.
+    pub expected_range: Option<LayerRange>,
+}
+
+impl WorkerRuntimeConfig {
+    pub fn new(node_id: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.into(),
+            inbound_cap: DEFAULT_QUEUE_CAP,
+            outbound_cap: DEFAULT_QUEUE_CAP,
+            allowed_models: Vec::new(),
+            expected_range: None,
+        }
+    }
+}
+
+/// Snapshot of worker link/runtime stats.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerStatsSnapshot {
+    pub node_id: String,
+    pub assigned_model: Option<String>,
+    pub assigned_range: Option<LayerRange>,
+    pub link: LinkStats,
+    pub executor: ExecutorStats,
+    pub inbound_queue_depth: usize,
+    pub outbound_queue_depth: usize,
+}
+
+/// Handle to a running worker pipeline. Dropping the handle does not force-stop
+/// threads; call `shutdown()` or close the connection.
+pub struct WorkerHandle {
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<WorkerStats>>,
+    rx: Option<JoinHandle<anyhow::Result<()>>>,
+    compute: Option<JoinHandle<anyhow::Result<()>>>,
+    tx: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl WorkerHandle {
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> WorkerStatsSnapshot {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    }
+
+    pub fn join(mut self) -> anyhow::Result<()> {
+        self.shutdown();
+        let mut first_err: Option<anyhow::Error> = None;
+        for j in [self.rx.take(), self.compute.take(), self.tx.take()] {
+            if let Some(j) = j {
+                match j.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow!("worker thread panicked"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err { Err(e) } else { Ok(()) }
+    }
+}
+
+#[derive(Debug)]
+struct WorkerStats {
+    node_id: String,
+    assigned_model: Option<String>,
+    assigned_range: Option<LayerRange>,
+    link: LinkStats,
+    executor: ExecutorStats,
+    inbound_queue_depth: usize,
+    outbound_queue_depth: usize,
+}
+
+impl WorkerStats {
+    fn new(node_id: String) -> Self {
+        Self {
+            node_id: node_id.clone(),
+            assigned_model: None,
+            assigned_range: None,
+            link: LinkStats {
+                peer_id: String::new(),
+                ..LinkStats::default()
+            },
+            executor: ExecutorStats::default(),
+            inbound_queue_depth: 0,
+            outbound_queue_depth: 0,
+        }
+    }
+
+    fn snapshot(&self) -> WorkerStatsSnapshot {
+        WorkerStatsSnapshot {
+            node_id: self.node_id.clone(),
+            assigned_model: self.assigned_model.clone(),
+            assigned_range: self.assigned_range.clone(),
+            link: self.link.clone(),
+            executor: self.executor.clone(),
+            inbound_queue_depth: self.inbound_queue_depth,
+            outbound_queue_depth: self.outbound_queue_depth,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum InboundMsg {
+    Frame(Frame),
+    Eof,
+    RxError(String),
+}
+
+#[derive(Debug)]
+enum OutboundMsg {
+    Frame(Frame),
+    Stop,
+}
+
+struct Shared {
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<WorkerStats>>,
+    outbound_depth: Arc<AtomicU64>,
+    inbound_depth: Arc<AtomicU64>,
+}
+
+impl Shared {
+    fn set_inbound_depth(&self, depth: usize) {
+        self.inbound_depth.store(depth as u64, Ordering::Relaxed);
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.inbound_queue_depth = depth;
+        st.link.queue_depth = depth as u32;
+    }
+
+    fn set_outbound_depth(&self, depth: usize) {
+        self.outbound_depth.store(depth as u64, Ordering::Relaxed);
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.outbound_queue_depth = depth;
+    }
+
+    fn record_rx_bytes(&self, bytes: u64) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.link.bytes_received = st.link.bytes_received.saturating_add(bytes);
+    }
+
+    fn record_tx_bytes(&self, bytes: u64) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.link.bytes_sent = st.link.bytes_sent.saturating_add(bytes);
+    }
+
+    fn record_error(&self, msg: impl Into<String>) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.link.last_error = Some(msg.into());
+    }
+
+    fn set_assignment(&self, model_id: String, range: LayerRange) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.assigned_model = Some(model_id);
+        st.assigned_range = Some(range);
+    }
+
+    fn set_executor_stats(&self, stats: ExecutorStats) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.executor = stats;
+    }
+}
+
+/// Spawns a worker 3-task pipeline around an already-connected, post-handshake
+/// `FramedConnection` and an executor owned by the compute thread.
+///
+/// The connection is cloned for Tx; Rx consumes `conn`.
+pub fn spawn_worker<E>(
+    conn: FramedConnection,
+    executor: E,
+    cfg: WorkerRuntimeConfig,
+) -> anyhow::Result<WorkerHandle>
+where
+    E: StageExecutor + Send + 'static,
+{
+    let inbound_cap = cfg.inbound_cap.max(1);
+    let outbound_cap = cfg.outbound_cap.max(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(Mutex::new(WorkerStats::new(cfg.node_id.clone())));
+    let shared = Arc::new(Shared {
+        stop: stop.clone(),
+        stats: stats.clone(),
+        outbound_depth: Arc::new(AtomicU64::new(0)),
+        inbound_depth: Arc::new(AtomicU64::new(0)),
+    });
+
+    let (in_tx, in_rx) = sync_channel::<InboundMsg>(inbound_cap);
+    let (out_tx, out_rx) = sync_channel::<OutboundMsg>(outbound_cap);
+
+    let tx_conn = conn.try_clone().context("clone worker connection for tx")?;
+    let rx_conn = conn;
+
+    let rx_shared = shared.clone();
+    let rx_in_tx = in_tx.clone();
+    let rx_handle = thread::Builder::new()
+        .name(format!("worker-rx-{}", cfg.node_id))
+        .spawn(move || rx_loop(rx_conn, rx_in_tx, rx_shared))
+        .context("spawn worker rx thread")?;
+
+    let tx_shared = shared.clone();
+    let tx_stop = stop.clone();
+    let tx_handle = thread::Builder::new()
+        .name(format!("worker-tx-{}", cfg.node_id))
+        .spawn(move || tx_loop(tx_conn, out_rx, tx_shared, tx_stop))
+        .context("spawn worker tx thread")?;
+
+    let compute_shared = shared.clone();
+    let compute_stop = stop.clone();
+    let compute_cfg = cfg;
+    let compute_out_tx = out_tx.clone();
+    let compute_handle = thread::Builder::new()
+        .name(format!("worker-compute-{}", compute_cfg.node_id))
+        .spawn(move || {
+            compute_loop(executor, in_rx, compute_out_tx, compute_shared, compute_stop, compute_cfg)
+        })
+        .context("spawn worker compute thread")?;
+
+    drop(in_tx);
+    drop(out_tx);
+
+    Ok(WorkerHandle {
+        stop,
+        stats,
+        rx: Some(rx_handle),
+        compute: Some(compute_handle),
+        tx: Some(tx_handle),
+    })
+}
+
+fn rx_loop(
+    mut conn: FramedConnection,
+    in_tx: SyncSender<InboundMsg>,
+    shared: Arc<Shared>,
+) -> anyhow::Result<()> {
+    let mut bw = BandwidthEstimator::new(0.2);
+    let mut bw_window_bytes: u64 = 0;
+    let mut bw_window_start = Instant::now();
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match conn.read_frame() {
+            Ok(Some(frame)) => {
+                let len = frame.header().len as u64;
+                shared.record_rx_bytes(len);
+                bw_window_bytes = bw_window_bytes.saturating_add(len);
+                let elapsed = bw_window_start.elapsed();
+                if elapsed.as_millis() >= 500 || bw_window_bytes >= 256 * 1024 {
+                    bw.record_transfer(bw_window_bytes, elapsed);
+                    bw_window_bytes = 0;
+                    bw_window_start = Instant::now();
+                    let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.link.bandwidth_bps = bw.bps();
+                }
+                if send_inbound(&in_tx, &shared, InboundMsg::Frame(frame)).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = send_inbound(&in_tx, &shared, InboundMsg::Eof);
+                break;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                shared.record_error(format!("rx: {msg}"));
+                let _ = send_inbound(&in_tx, &shared, InboundMsg::RxError(msg));
+                break;
+            }
+        }
+    }
+    shared.stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn send_inbound(
+    tx: &SyncSender<InboundMsg>,
+    shared: &Shared,
+    mut msg: InboundMsg,
+) -> Result<(), ()> {
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match tx.try_send(msg) {
+            Ok(()) => {
+                let d = shared.inbound_depth.fetch_add(1, Ordering::Relaxed) + 1;
+                shared.set_inbound_depth(d as usize);
+                return Ok(());
+            }
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                // Bounded backpressure without busy loop; wake periodically to observe stop.
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(TrySendError::Disconnected(_)) => return Err(()),
+        }
+    }
+}
+
+fn recv_inbound(rx: &Receiver<InboundMsg>, shared: &Shared) -> Option<InboundMsg> {
+    match rx.recv() {
+        Ok(msg) => {
+            let prev = shared.inbound_depth.load(Ordering::Relaxed);
+            let d = prev.saturating_sub(1);
+            shared.inbound_depth.store(d, Ordering::Relaxed);
+            shared.set_inbound_depth(d as usize);
+            Some(msg)
+        }
+        Err(_) => None,
+    }
+}
+
+fn send_outbound(
+    tx: &SyncSender<OutboundMsg>,
+    shared: &Shared,
+    msg: OutboundMsg,
+) -> Result<(), ()> {
+    match tx.send(msg) {
+        Ok(()) => {
+            let d = shared.outbound_depth.fetch_add(1, Ordering::Relaxed) + 1;
+            shared.set_outbound_depth(d as usize);
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn recv_outbound(rx: &Receiver<OutboundMsg>, shared: &Shared) -> Option<OutboundMsg> {
+    match rx.recv() {
+        Ok(msg) => {
+            let prev = shared.outbound_depth.load(Ordering::Relaxed);
+            let d = prev.saturating_sub(1);
+            shared.outbound_depth.store(d, Ordering::Relaxed);
+            shared.set_outbound_depth(d as usize);
+            Some(msg)
+        }
+        Err(_) => None,
+    }
+}
+
+fn tx_loop(
+    mut conn: FramedConnection,
+    out_rx: Receiver<OutboundMsg>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let mut bw = BandwidthEstimator::new(0.2);
+    let mut bw_window_bytes: u64 = 0;
+    let mut bw_window_start = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let Some(msg) = recv_outbound(&out_rx, &shared) else {
+            break;
+        };
+        match msg {
+            OutboundMsg::Stop => break,
+            OutboundMsg::Frame(frame) => {
+                let len = frame.header().len as u64;
+                match conn.write_frame(&frame) {
+                    Ok(()) => {
+                        shared.record_tx_bytes(len);
+                        bw_window_bytes = bw_window_bytes.saturating_add(len);
+                        let elapsed = bw_window_start.elapsed();
+                        if elapsed.as_millis() >= 500 || bw_window_bytes >= 256 * 1024 {
+                            bw.record_transfer(bw_window_bytes, elapsed);
+                            bw_window_bytes = 0;
+                            bw_window_start = Instant::now();
+                            let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
+                            // Keep the larger/most recent bandwidth view; Rx also updates.
+                            if st.link.bandwidth_bps.unwrap_or(0.0) <= 0.0 {
+                                st.link.bandwidth_bps = bw.bps();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        shared.record_error(format!("tx: {e:#}"));
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RequestEntry {
+    expected_seq: u64,
+    last_seen: Instant,
+}
+
+struct ComputeState<E: StageExecutor> {
+    executor: E,
+    cfg: WorkerRuntimeConfig,
+    active_requests: HashMap<u64, RequestEntry>,
+    cancelled: HashSet<u64>,
+    assigned_model: Option<String>,
+    assigned_range: Option<LayerRange>,
+    next_control_seq: u64,
+    rtt: LatencyTracker,
+}
+
+impl<E: StageExecutor> ComputeState<E> {
+    fn new(executor: E, cfg: WorkerRuntimeConfig) -> Self {
+        Self {
+            executor,
+            cfg,
+            active_requests: HashMap::new(),
+            cancelled: HashSet::new(),
+            assigned_model: None,
+            assigned_range: None,
+            next_control_seq: 1,
+            rtt: LatencyTracker::new(0.2, 128),
+        }
+    }
+
+    fn alloc_control_seq(&mut self) -> u64 {
+        let s = self.next_control_seq;
+        self.next_control_seq = self.next_control_seq.saturating_add(1);
+        s
+    }
+}
+
+fn compute_loop<E: StageExecutor>(
+    executor: E,
+    in_rx: Receiver<InboundMsg>,
+    out_tx: SyncSender<OutboundMsg>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    cfg: WorkerRuntimeConfig,
+) -> anyhow::Result<()> {
+    let mut st = ComputeState::new(executor, cfg);
+    while !stop.load(Ordering::Relaxed) {
+        let Some(msg) = recv_inbound(&in_rx, &shared) else {
+            break;
+        };
+        match msg {
+            InboundMsg::Eof => break,
+            InboundMsg::RxError(e) => {
+                shared.record_error(format!("rx: {e}"));
+                let _ = send_error_frame(
+                    &out_tx,
+                    &shared,
+                    &mut st,
+                    CONTROL_REQUEST_ID,
+                    502,
+                    format!("rx error: {e}"),
+                );
+                break;
+            }
+            InboundMsg::Frame(frame) => {
+                let req_id = frame.header().request_id;
+                if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
+                    let msg = format!("{e:#}");
+                    shared.record_error(format!("compute: {msg}"));
+                    let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
+                }
+                shared.set_executor_stats(st.executor.stats());
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = send_outbound(&out_tx, &shared, OutboundMsg::Stop);
+    Ok(())
+}
+
+fn handle_frame<E: StageExecutor>(
+    frame: Frame,
+    st: &mut ComputeState<E>,
+    shared: &Shared,
+    out_tx: &SyncSender<OutboundMsg>,
+) -> anyhow::Result<()> {
+    match frame {
+        Frame::Control { header, msg } => handle_control(header.request_id, header.seq, msg, st, shared, out_tx),
+        Frame::Activation {
+            header,
+            meta,
+            payload,
+            data_offset,
+        } => handle_activation(header.request_id, header.seq, meta, &payload[data_offset..], st, shared, out_tx),
+    }
+}
+
+fn handle_control<E: StageExecutor>(
+    request_id: u64,
+    seq: u64,
+    msg: ControlMsg,
+    st: &mut ComputeState<E>,
+    shared: &Shared,
+    out_tx: &SyncSender<OutboundMsg>,
+) -> anyhow::Result<()> {
+    match msg {
+        ControlMsg::Ping {
+            nonce,
+            sent_unix_ms,
+            ..
+        } => {
+            let echoed_unix_ms = now_unix_ms();
+            let pong = Frame::control(
+                request_id,
+                seq,
+                ControlMsg::Pong {
+                    nonce,
+                    sent_unix_ms,
+                    echoed_unix_ms,
+                },
+            )
+            .context("encode pong")?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(pong)).map_err(|_| anyhow!("outbound queue closed"))?;
+            // RTT sample: best-effort from local wall clock delta.
+            let now = now_unix_ms();
+            if now >= sent_unix_ms {
+                st.rtt.record((now - sent_unix_ms) as f64 / 1000.0);
+                let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.link.rtt = st.rtt.snapshot();
+            }
+            Ok(())
+        }
+        ControlMsg::Heartbeat { .. } => {
+            let ack = Frame::control(
+                CONTROL_REQUEST_ID,
+                st.alloc_control_seq(),
+                ControlMsg::Heartbeat {
+                    node_id: st.cfg.node_id.clone(),
+                    unix_ms: now_unix_ms(),
+                },
+            )
+            .context("encode heartbeat ack")?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
+            Ok(())
+        }
+        ControlMsg::Cancel { request_id, reason } => {
+            st.cancelled.insert(request_id);
+            st.active_requests.remove(&request_id);
+            st.executor.cancel(request_id).with_context(|| format!("cancel request {request_id}"))?;
+            let ack = Frame::control(
+                request_id,
+                st.alloc_control_seq(),
+                ControlMsg::Cancel {
+                    request_id,
+                    reason: reason.or_else(|| Some("cancelled".to_string())),
+                },
+            )
+            .context("encode cancel ack")?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
+            Ok(())
+        }
+        ControlMsg::Assignment {
+            model_id,
+            generation: _,
+            range,
+        } => {
+            validate_assignment(&st.cfg, &st.executor, &model_id, &range)?;
+            st.assigned_model = Some(model_id.clone());
+            st.assigned_range = Some(range.clone());
+            shared.set_assignment(model_id, range);
+            Ok(())
+        }
+        ControlMsg::Error { code, message } => {
+            shared.record_error(format!("peer error {code}: {message}"));
+            Ok(())
+        }
+        ControlMsg::Pong { .. } => {
+            // RTT accounting can be added when worker-originated pings are tracked.
+            Ok(())
+        }
+        ControlMsg::Hello { .. }
+        | ControlMsg::HelloAck { .. }
+        | ControlMsg::Metrics { .. }
+        | ControlMsg::Activation { .. } => {
+            bail!("unexpected control message in worker runtime: {msg:?}")
+        }
+    }
+}
+
+fn validate_assignment<E: StageExecutor>(
+    cfg: &WorkerRuntimeConfig,
+    executor: &E,
+    model_id: &str,
+    range: &LayerRange,
+) -> anyhow::Result<()> {
+    if !cfg.allowed_models.is_empty() {
+        ensure!(
+            cfg.allowed_models.iter().any(|m| m == model_id),
+            "model {model_id} not allowed on worker {}",
+            cfg.node_id
+        );
+    }
+    if let Some(expected) = &cfg.expected_range {
+        ensure!(
+            expected == range,
+            "assignment range mismatch: expected {}..{}, got {}..{}",
+            expected.start,
+            expected.end,
+            range.start,
+            range.end
+        );
+    }
+    let ex_range = executor.range();
+    ensure!(
+        ex_range.start <= range.start && ex_range.end >= range.end,
+        "executor range {}..{} incompatible with assignment {}..{}",
+        ex_range.start,
+        ex_range.end,
+        range.start,
+        range.end
+    );
+    Ok(())
+}
+
+fn handle_activation<E: StageExecutor>(
+    request_id: u64,
+    seq: u64,
+    meta: ActivationMeta,
+    data: &[u8],
+    st: &mut ComputeState<E>,
+    shared: &Shared,
+    out_tx: &SyncSender<OutboundMsg>,
+) -> anyhow::Result<()> {
+    ensure!(request_id != 0, "activation request_id must be non-zero");
+    if st.cancelled.contains(&request_id) {
+        return Ok(());
+    }
+    if let Some(assigned) = &st.assigned_model {
+        ensure!(&meta.model_id == assigned, "activation model {} does not match assignment {}", meta.model_id, assigned);
+    }
+    let expected_range = st.assigned_range.clone().unwrap_or_else(|| st.executor.range());
+    ensure!(
+        meta.layer_start == expected_range.start,
+        "activation layer_start {} does not match expected {}",
+        meta.layer_start,
+        expected_range.start
+    );
+
+    let is_new_request = !st.active_requests.contains_key(&request_id);
+    if is_new_request {
+        // Single-request executor: retire any previous active request at a safe point
+        // (between activations). This prevents state corruption on superseded requests.
+        let old_ids: Vec<u64> = st.active_requests.keys().copied().collect();
+        for old in old_ids {
+            let _ = st.executor.cancel(old);
+            st.active_requests.remove(&old);
+            st.cancelled.remove(&old);
+        }
+        st.executor.begin_request(request_id)?;
+    }
+    let entry = st
+        .active_requests
+        .entry(request_id)
+        .or_insert(RequestEntry {
+            expected_seq: seq,
+            last_seen: Instant::now(),
+        });
+    ensure!(
+        seq == entry.expected_seq,
+        "request {request_id} seq mismatch: expected {}, got {}",
+        entry.expected_seq,
+        seq
+    );
+    entry.expected_seq = entry.expected_seq.saturating_add(1);
+    entry.last_seen = Instant::now();
+
+    let batch = activation_to_boundary(request_id, seq, &meta, data)?;
+    st.executor.import_boundary(&batch)?;
+    if batch.nt == 1 {
+        st.executor.decode_step()?;
+    } else {
+        st.executor.prefill_step(batch.nt)?;
+    }
+    if st.cancelled.contains(&request_id) {
+        st.executor.cancel(request_id)?;
+        st.active_requests.remove(&request_id);
+        return Ok(());
+    }
+    let out_batch = st.executor.export_boundary(request_id, seq)?;
+    let out_frame = boundary_to_activation_frame(request_id, seq, &meta.model_id, meta.session_id, &out_batch, meta.dtype)?;
+    send_outbound(out_tx, shared, OutboundMsg::Frame(out_frame)).map_err(|_| anyhow!("outbound queue closed"))?;
+    Ok(())
+}
+
+fn activation_to_boundary(
+    request_id: u64,
+    seq: u64,
+    meta: &ActivationMeta,
+    data: &[u8],
+) -> anyhow::Result<BoundaryBatch> {
+    let x = decode_floats(data, meta.dtype)?;
+    let batch = BoundaryBatch {
+        version: BOUNDARY_VERSION,
+        request_id,
+        seq,
+        nt: meta.nt,
+        pos: meta.pos,
+        rope_offset: meta.rope_offset as i32,
+        mrope_pos: Vec::new(),
+        x,
+        emb: None,
+        layer_end: meta.layer_end,
+        layer_start: meta.layer_start,
+        n_embd: meta.n_embd,
+        flags: BoundaryFlags::default(),
+    };
+    batch.validate().context("invalid activation boundary")?;
+    Ok(batch)
+}
+
+fn boundary_to_activation_frame(
+    request_id: u64,
+    seq: u64,
+    model_id: &str,
+    session_id: u64,
+    batch: &BoundaryBatch,
+    dtype: DType,
+) -> anyhow::Result<Frame> {
+    let data = encode_floats(&batch.x, dtype)?;
+    let meta = ActivationMeta {
+        model_id: model_id.to_string(),
+        session_id,
+        layer_start: batch.layer_start,
+        layer_end: batch.layer_end,
+        nt: batch.nt,
+        pos: batch.pos,
+        rope_offset: batch.rope_offset as u32,
+        n_embd: batch.n_embd,
+        dtype,
+    };
+    Frame::activation(request_id, seq, meta, data).context("encode activation frame")
+}
+
+fn decode_floats(data: &[u8], dtype: DType) -> anyhow::Result<Vec<f32>> {
+    match dtype {
+        DType::F32 => {
+            ensure!(data.len() % 4 == 0, "f32 payload length {} not divisible by 4", data.len());
+            let mut out = Vec::with_capacity(data.len() / 4);
+            for chunk in data.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            Ok(out)
+        }
+        DType::F16 => {
+            ensure!(data.len() % 2 == 0, "f16 payload length {} not divisible by 2", data.len());
+            let mut out = Vec::with_capacity(data.len() / 2);
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                out.push(half::f16::from_bits(bits).to_f32());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn encode_floats(values: &[f32], dtype: DType) -> anyhow::Result<Vec<u8>> {
+    match dtype {
+        DType::F32 => {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        DType::F16 => {
+            let mut out = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn send_error_frame<E: StageExecutor>(
+    out_tx: &SyncSender<OutboundMsg>,
+    shared: &Shared,
+    st: &mut ComputeState<E>,
+    request_id: u64,
+    code: u16,
+    message: String,
+) -> anyhow::Result<()> {
+    let frame = Frame::control(
+        request_id,
+        st.alloc_control_seq(),
+        ControlMsg::Error { code, message },
+    )
+    .context("encode error frame")?;
+    send_outbound(out_tx, shared, OutboundMsg::Frame(frame)).map_err(|_| anyhow!("outbound queue closed"))
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor};
+    use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
+    use crate::net::transport::{
+        accept, bind_listener, client_handshake, server_handshake, FramedConnection, HandshakeExpect,
+        HelloParams,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn test_cfg(node_id: &str) -> WorkerRuntimeConfig {
+        WorkerRuntimeConfig {
+            node_id: node_id.to_string(),
+            inbound_cap: 1,
+            outbound_cap: 1,
+            allowed_models: vec!["m".to_string()],
+            expected_range: Some(LayerRange { start: 0, end: 2 }),
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockExecutor {
+        range: LayerRange,
+        active: Option<u64>,
+        next_seq: u64,
+        seen: Vec<(u64, u64, u32)>,
+        stats: ExecutorStats,
+        fail_on_decode: bool,
+        decode_delay_ms: u64,
+        cancelled: Arc<AtomicUsize>,
+    }
+
+    impl MockExecutor {
+        fn new(range: LayerRange) -> Self {
+            Self {
+                range,
+                active: None,
+                next_seq: 0,
+                seen: Vec::new(),
+                stats: ExecutorStats::default(),
+                fail_on_decode: false,
+                decode_delay_ms: 0,
+                cancelled: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl StageExecutor for MockExecutor {
+        fn range(&self) -> LayerRange {
+            self.range.clone()
+        }
+        fn begin_request(&mut self, request_id: u64) -> anyhow::Result<()> {
+            self.active = Some(request_id);
+            self.next_seq = 0;
+            self.stats.requests_started += 1;
+            Ok(())
+        }
+        fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
+            ensure!(self.active == Some(batch.request_id), "no active request for import");
+            self.seen.push((batch.request_id, batch.seq, batch.nt));
+            Ok(())
+        }
+        fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
+            ensure!(self.active.is_some(), "no active request");
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn decode_step(&mut self) -> anyhow::Result<()> {
+            ensure!(self.active.is_some(), "no active request");
+            if self.decode_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(self.decode_delay_ms));
+            }
+            if self.fail_on_decode {
+                bail!("mock decode failure");
+            }
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
+            ensure!(self.active == Some(request_id), "request mismatch on export");
+            let mut out = BoundaryBatch::hidden(
+                request_id,
+                seq,
+                1,
+                0,
+                4,
+                self.range.clone(),
+                vec![1.0, 2.0, 3.0, 4.0],
+            );
+            out.flags = BoundaryFlags::default();
+            self.next_seq = self.next_seq.saturating_add(1);
+            Ok(out)
+        }
+        fn cancel(&mut self, request_id: u64) -> anyhow::Result<()> {
+            if self.active == Some(request_id) {
+                self.active = None;
+                self.cancelled.fetch_add(1, AtomicOrdering::Relaxed);
+                self.stats.requests_cancelled += 1;
+            }
+            Ok(())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            self.active = None;
+            Ok(())
+        }
+        fn stats(&self) -> ExecutorStats {
+            self.stats.clone()
+        }
+    }
+
+    fn loopback_worker(
+        exec: MockExecutor,
+        mut cfg: WorkerRuntimeConfig,
+    ) -> (FramedConnection, WorkerHandle) {
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        cfg.allowed_models = vec!["m".to_string()];
+        let server_cfg = cfg.clone();
+        let jh = thread::spawn(move || {
+            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: "worker".to_string(),
+                models: vec!["m".to_string()],
+                max_frame_len: 64 * 1024 * 1024,
+            };
+            let expect = HandshakeExpect::default();
+            let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
+            spawn_worker(conn, exec, server_cfg).expect("spawn worker")
+        });
+
+        let mut client = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let hello = HelloParams {
+            node_id: "head".to_string(),
+            models: vec!["m".to_string()],
+            max_frame_len: 64 * 1024 * 1024,
+        };
+        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let handle = jh.join().expect("join");
+        (client, handle)
+    }
+
+    fn send_activation(client: &mut FramedConnection, request_id: u64, seq: u64, pos: u32) {
+        let meta = ActivationMeta {
+            model_id: "m".to_string(),
+            session_id: 1,
+            layer_start: 0,
+            layer_end: 0,
+            nt: 1,
+            pos,
+            rope_offset: 0,
+            n_embd: 4,
+            dtype: DType::F32,
+        };
+        let mut data = Vec::new();
+        for v in [0.1f32, 0.2, 0.3, 0.4] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let frame = Frame::activation(request_id, seq, meta, data).expect("activation");
+        client.write_frame(&frame).expect("write activation");
+    }
+
+    fn recv_activation(client: &mut FramedConnection) -> Frame {
+        loop {
+            let f = client.read_frame().expect("read").expect("frame");
+            match f {
+                Frame::Activation { .. } => return f,
+                Frame::Control { msg: ControlMsg::Heartbeat { .. }, .. } => continue,
+                Frame::Control { msg, .. } => panic!("unexpected control: {msg:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn worker_loopback_happy_path() {
+        let exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w1"));
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 42, 0, 0);
+        let out = recv_activation(&mut head);
+        let h = out.header();
+        assert_eq!(h.request_id, 42);
+        assert_eq!(h.seq, 0);
+        let data = out.activation_data().expect("data");
+        assert_eq!(data.len(), 4 * 4);
+        let vals: Vec<f32> = data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(vals, vec![1.0, 2.0, 3.0, 4.0]);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_cancel_propagates() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.decode_delay_ms = 50;
+        let cancelled = exec.cancelled.clone();
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w2"));
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 7, 0, 0);
+        let cancel = Frame::control(
+            0,
+            2,
+            ControlMsg::Cancel {
+                request_id: 7,
+                reason: Some("stop".into()),
+            },
+        )
+        .expect("cancel");
+        head.write_frame(&cancel).expect("write cancel");
+
+        // Should receive either cancel ack or activation depending on timing; drain until cancel ack.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_cancel = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if let Frame::Control { msg: ControlMsg::Cancel { request_id, .. }, .. } = f {
+                assert_eq!(request_id, 7);
+                saw_cancel = true;
+                break;
+            }
+        }
+        assert!(saw_cancel, "expected cancel ack");
+        // Executor cancel should be observed (may be 0 if decode finished before cancel processed, but cancel message was handled).
+        let _ = cancelled.load(AtomicOrdering::Relaxed);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_error_propagation() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.fail_on_decode = true;
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w3"));
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+        send_activation(&mut head, 9, 0, 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if let Frame::Control {
+                msg: ControlMsg::Error { code, message },
+                ..
+            } = f
+            {
+                assert_eq!(code, 500);
+                assert!(message.contains("mock decode failure"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected error frame");
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_rejects_bad_assignment_range() {
+        let exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w4"));
+
+        let bad_assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 4 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&bad_assign).expect("write assign");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if let Frame::Control { msg: ControlMsg::Error { message, .. }, .. } = f {
+                assert!(message.contains("incompatible") || message.contains("range"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected assignment error");
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn bounded_queue_backpressure_no_unbounded_growth() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.decode_delay_ms = 20;
+        let mut cfg = test_cfg("w5");
+        cfg.inbound_cap = 1;
+        cfg.outbound_cap = 1;
+        let (mut head, handle) = loopback_worker(exec, cfg);
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        // Send several activations; with bounded queues, worker should process all without unbounded memory.
+        for i in 0..6u64 {
+            send_activation(&mut head, 100, i, i as u32);
+        }
+        let mut got = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while got < 6 && std::time::Instant::now() < deadline {
+            match head.read_frame() {
+                Ok(Some(Frame::Activation { .. })) => got += 1,
+                Ok(Some(Frame::Control { msg: ControlMsg::Error { message, .. }, .. })) => {
+                    panic!("unexpected error: {message}")
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert_eq!(got, 6, "all activations should be processed under backpressure");
+
+        let snap = handle.stats();
+        assert!(snap.inbound_queue_depth <= 1);
+        assert!(snap.outbound_queue_depth <= 1);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+}

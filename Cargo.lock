@@ -849,6 +849,7 @@ dependencies = [
  "cudarc",
  "half",
  "image",
+ "libc",
  "libloading 0.9.0",
  "memmap2",
  "rayon",

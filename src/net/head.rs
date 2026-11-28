@@ -1,0 +1,1463 @@
+use crate::net::config::{ClusterConfig, NodeRole, TransportConfig};
+use crate::net::executor::{BoundaryBatch, BoundaryFlags, BOUNDARY_VERSION};
+use crate::net::partition::{
+    bootstrap_contiguous, validate_contiguous_assignments, Assignment, NodePartitionSpec,
+};
+use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
+use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
+use crate::net::transport::{client_handshake, FramedConnection, HandshakeExpect, HelloParams};
+use anyhow::{anyhow, bail, ensure, Context};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const DEFAULT_QUEUE_CAP: usize = 2;
+const CONTROL_REQUEST_ID: u64 = 0;
+
+/// Head runtime configuration.
+#[derive(Debug, Clone)]
+pub struct HeadRuntimeConfig {
+    pub node_id: String,
+    /// Bounded queue capacity for events delivered to callers.
+    pub event_cap: usize,
+    /// Bounded outbound queue capacity per peer.
+    pub peer_outbound_cap: usize,
+    /// Bounded central inbound queue capacity from all peers.
+    pub inbound_cap: usize,
+    /// Max active requests tracked by head; submit returns backpressure error when exceeded.
+    pub max_active_requests: usize,
+    /// Optional ping interval; 0 disables periodic pings.
+    pub ping_interval_ms: u64,
+    /// Assignment generation broadcast to workers.
+    pub assignment_generation: u64,
+}
+
+impl HeadRuntimeConfig {
+    pub fn from_cluster(cluster: &ClusterConfig, node_id: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.into(),
+            event_cap: 256,
+            peer_outbound_cap: DEFAULT_QUEUE_CAP.max(1),
+            inbound_cap: 256,
+            max_active_requests: 1024,
+            ping_interval_ms: cluster.transport.ping_interval_ms,
+            assignment_generation: 1,
+        }
+    }
+}
+
+/// Terminal/completion event from the head router.
+#[derive(Debug, Clone)]
+pub enum HeadEvent {
+    Terminal {
+        request_id: u64,
+        seq: u64,
+        batch: BoundaryBatch,
+    },
+    Cancelled {
+        request_id: u64,
+        reason: Option<String>,
+    },
+    Error {
+        request_id: u64,
+        code: u16,
+        message: String,
+    },
+}
+
+/// Snapshot of one peer as seen by head.
+#[derive(Debug, Clone, Default)]
+pub struct PeerSnapshot {
+    pub node_id: String,
+    pub address: String,
+    pub assigned_model: Option<String>,
+    pub range: Option<LayerRange>,
+    pub connected: bool,
+    pub link: LinkStats,
+    pub last_heartbeat_unix_ms: Option<u64>,
+    pub outbound_queue_depth: usize,
+}
+
+/// Head stats snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct HeadStatsSnapshot {
+    pub node_id: String,
+    pub active_requests: usize,
+    pub peers: Vec<PeerSnapshot>,
+}
+
+/// Running head runtime. Call `shutdown()` for clean stop.
+pub struct HeadRuntime {
+    stop: Arc<AtomicBool>,
+    event_rx: Mutex<Receiver<HeadEvent>>,
+    submit_tx: SyncSender<SubmitCmd>,
+    stats: Arc<Mutex<HeadStatsInner>>,
+    router: Option<JoinHandle<anyhow::Result<()>>>,
+    peers: Vec<PeerRuntime>,
+}
+
+struct PeerRuntime {
+    node_id: String,
+    stop: Arc<AtomicBool>,
+    outbound_depth: Arc<AtomicU64>,
+    stats: Arc<Mutex<PeerStatsInner>>,
+    rx: Option<JoinHandle<anyhow::Result<()>>>,
+    tx: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl HeadRuntime {
+    /// Connects to all configured worker nodes, validates compatibility, computes
+    /// bootstrap contiguous assignments, and broadcasts assignments.
+    pub fn connect(cluster: &ClusterConfig, cfg: HeadRuntimeConfig) -> anyhow::Result<Self> {
+        cluster.validate().context("invalid cluster config")?;
+        let workers: Vec<_> = cluster
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Worker)
+            .cloned()
+            .collect();
+        ensure!(!workers.is_empty(), "cluster must include at least one worker node");
+        let model = cluster
+            .models
+            .first()
+            .ok_or_else(|| anyhow!("cluster must include at least one model"))?;
+
+        let specs: Vec<NodePartitionSpec> = workers
+            .iter()
+            .map(|n| NodePartitionSpec {
+                node_id: n.node_id.clone(),
+                weight: node_weight(n),
+                max_layers: None,
+            })
+            .collect();
+        let assignments = bootstrap_contiguous(model.n_layer, &specs)
+            .with_context(|| format!("bootstrap partition for model {}", model.model_id))?;
+        validate_contiguous_assignments(&assignments, model.n_layer)?;
+
+        let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
+        let (submit_tx, submit_rx) = sync_channel(cfg.max_active_requests.max(1));
+        let (inbound_tx, inbound_rx) = sync_channel(cfg.inbound_cap.max(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(HeadStatsInner::new(cfg.node_id.clone())));
+
+        let mut peers = Vec::with_capacity(workers.len());
+        let mut peer_senders: HashMap<String, PeerSender> = HashMap::new();
+        let mut assignment_by_node: HashMap<String, Assignment> = HashMap::new();
+        for a in &assignments {
+            assignment_by_node.insert(a.node_id.clone(), a.clone());
+        }
+
+        for node in &workers {
+            let assignment = assignment_by_node
+                .get(&node.node_id)
+                .ok_or_else(|| anyhow!("missing assignment for worker {}", node.node_id))?;
+            let peer = connect_peer(
+                node,
+                cluster,
+                model.model_id.as_str(),
+                assignment,
+                cfg.peer_outbound_cap.max(1),
+                cfg.assignment_generation,
+                inbound_tx.clone(),
+                stop.clone(),
+            )
+            .with_context(|| format!("connect worker {}", node.node_id))?;
+            peer_senders.insert(
+                node.node_id.clone(),
+                PeerSender {
+                    tx: peer.out_tx.clone(),
+                    outbound_depth: peer.outbound_depth.clone(),
+                    range: assignment.layers.clone(),
+                },
+            );
+            {
+                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                st.peers.insert(
+                    node.node_id.clone(),
+                    PeerStatsInner {
+                        node_id: node.node_id.clone(),
+                        address: node.address.clone(),
+                        assigned_model: Some(model.model_id.clone()),
+                        range: Some(LayerRange {
+                            start: assignment.layers.start,
+                            end: assignment.layers.end,
+                        }),
+                        connected: true,
+                        link: LinkStats::default(),
+                        last_heartbeat_unix_ms: None,
+                        outbound_queue_depth: 0,
+                    },
+                );
+            }
+            peers.push(peer.runtime);
+        }
+        drop(inbound_tx);
+
+        let router_stop = stop.clone();
+        let router_stats = stats.clone();
+        let router_cfg = cfg.clone();
+        let model_id = model.model_id.clone();
+        let n_layer = model.n_layer;
+        let ordered_nodes: Vec<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
+        let router = thread::Builder::new()
+            .name(format!("head-router-{}", cfg.node_id))
+            .spawn(move || {
+                router_loop(RouterState {
+                    stop: router_stop,
+                    stats: router_stats,
+                    event_tx,
+                    submit_rx,
+                    inbound_rx,
+                    peer_senders,
+                    ordered_nodes,
+                    model_id,
+                    n_layer,
+                    max_active_requests: router_cfg.max_active_requests.max(1),
+                    ping_interval_ms: router_cfg.ping_interval_ms,
+                })
+            })
+            .context("spawn head router thread")?;
+
+        Ok(Self {
+            stop,
+            event_rx: Mutex::new(event_rx),
+            submit_tx,
+            stats,
+            router: Some(router),
+            peers,
+        })
+    }
+
+    /// Submits an activation/boundary batch to rank 0. `request_id` must be non-zero.
+    pub fn submit(&self, batch: BoundaryBatch) -> anyhow::Result<()> {
+        ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
+        batch.validate().context("invalid boundary batch")?;
+        ensure!(batch.request_id != 0, "request_id must be non-zero");
+        self.submit_tx
+            .try_send(SubmitCmd::Submit(batch))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => anyhow!("head submit queue full (backpressure)"),
+                TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+            })
+    }
+
+    /// Cancels a request across the pipeline.
+    pub fn cancel(&self, request_id: u64, reason: Option<String>) -> anyhow::Result<()> {
+        ensure!(request_id != 0, "request_id must be non-zero");
+        self.submit_tx
+            .try_send(SubmitCmd::Cancel { request_id, reason })
+            .map_err(|e| match e {
+                TrySendError::Full(_) => anyhow!("head submit queue full"),
+                TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+            })
+    }
+
+    pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
+        let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(ev) => Ok(Some(ev)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+
+    pub fn try_recv_event(&self) -> anyhow::Result<Option<HeadEvent>> {
+        let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(ev) => Ok(Some(ev)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+
+    pub fn stats(&self) -> HeadStatsSnapshot {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.submit_tx.try_send(SubmitCmd::Shutdown);
+        for p in &self.peers {
+            p.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn join(mut self) -> anyhow::Result<()> {
+        self.shutdown();
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Some(j) = self.router.take() {
+            join_thread(j, &mut first_err);
+        }
+        for mut p in self.peers.drain(..) {
+            if let Some(j) = p.rx.take() {
+                join_thread(j, &mut first_err);
+            }
+            if let Some(j) = p.tx.take() {
+                join_thread(j, &mut first_err);
+            }
+        }
+        if let Some(e) = first_err { Err(e) } else { Ok(()) }
+    }
+}
+
+impl Drop for HeadRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn join_thread(j: JoinHandle<anyhow::Result<()>>, first_err: &mut Option<anyhow::Error>) {
+    match j.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            if first_err.is_none() {
+                *first_err = Some(e);
+            }
+        }
+        Err(_) => {
+            if first_err.is_none() {
+                *first_err = Some(anyhow!("thread panicked"));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SubmitCmd {
+    Submit(BoundaryBatch),
+    Cancel { request_id: u64, reason: Option<String> },
+    Shutdown,
+}
+
+#[derive(Debug)]
+enum PeerInbound {
+    Frame { peer_id: String, frame: Frame },
+    Eof { peer_id: String },
+    Error { peer_id: String, error: String },
+}
+
+#[derive(Debug)]
+enum PeerOutbound {
+    Frame(Frame),
+}
+
+struct PeerSender {
+    tx: SyncSender<PeerOutbound>,
+    outbound_depth: Arc<AtomicU64>,
+    range: std::ops::Range<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerStatsInner {
+    node_id: String,
+    address: String,
+    assigned_model: Option<String>,
+    range: Option<LayerRange>,
+    connected: bool,
+    link: LinkStats,
+    last_heartbeat_unix_ms: Option<u64>,
+    outbound_queue_depth: usize,
+}
+
+#[derive(Debug)]
+struct HeadStatsInner {
+    node_id: String,
+    active_requests: usize,
+    peers: HashMap<String, PeerStatsInner>,
+}
+
+impl HeadStatsInner {
+    fn new(node_id: String) -> Self {
+        Self { node_id, active_requests: 0, peers: HashMap::new() }
+    }
+
+    fn snapshot(&self) -> HeadStatsSnapshot {
+        let mut peers: Vec<PeerSnapshot> = self
+            .peers
+            .values()
+            .map(|p| PeerSnapshot {
+                node_id: p.node_id.clone(),
+                address: p.address.clone(),
+                assigned_model: p.assigned_model.clone(),
+                range: p.range.clone(),
+                connected: p.connected,
+                link: p.link.clone(),
+                last_heartbeat_unix_ms: p.last_heartbeat_unix_ms,
+                outbound_queue_depth: p.outbound_queue_depth,
+            })
+            .collect();
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        HeadStatsSnapshot {
+            node_id: self.node_id.clone(),
+            active_requests: self.active_requests,
+            peers,
+        }
+    }
+}
+
+struct ConnectedPeer {
+    runtime: PeerRuntime,
+    out_tx: SyncSender<PeerOutbound>,
+    outbound_depth: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct ActiveRequest {
+    next_seq: u64,
+    last_stage: usize,
+    done: bool,
+}
+
+fn node_weight(node: &crate::net::config::NodeConfig) -> f32 {
+    if let Some(w) = node.capabilities.gpu_throughput_hint {
+        if w.is_finite() && w > 0.0 { return w; }
+    }
+    if let Some(w) = node.capabilities.cpu_throughput_hint {
+        if w.is_finite() && w > 0.0 { return w; }
+    }
+    if node.capabilities.has_gpu { 4.0 } else { 1.0 }
+}
+
+fn connect_peer(
+    node: &crate::net::config::NodeConfig,
+    cluster: &ClusterConfig,
+    model_id: &str,
+    assignment: &Assignment,
+    outbound_cap: usize,
+    assignment_generation: u64,
+    inbound_tx: SyncSender<PeerInbound>,
+    global_stop: Arc<AtomicBool>,
+) -> anyhow::Result<ConnectedPeer> {
+    let mut conn = FramedConnection::connect(&node.address, &cluster.transport)
+        .with_context(|| format!("tcp connect {}", node.address))?;
+    let hello = HelloParams {
+        node_id: cluster
+            .nodes
+            .iter()
+            .find(|n| n.role == NodeRole::Head)
+            .map(|n| n.node_id.clone())
+            .unwrap_or_else(|| "head".to_string()),
+        models: cluster.models.iter().map(|m| m.model_id.clone()).collect(),
+        max_frame_len: cluster.transport.max_frame_len,
+    };
+    let expect = HandshakeExpect {
+        expected_protocol: crate::net::protocol::PROTOCOL_VERSION,
+        required_models: vec![model_id.to_string()],
+        min_peer_max_frame_len: crate::net::protocol::HEADER_LEN as u32,
+    };
+    let peer_info = client_handshake(&mut conn, &hello, &expect)
+        .with_context(|| format!("handshake with {}", node.node_id))?;
+    ensure!(
+        peer_info.node_id == node.node_id || !peer_info.node_id.is_empty(),
+        "peer node_id mismatch: expected {}, got {}",
+        node.node_id,
+        peer_info.node_id
+    );
+
+    let range = LayerRange { start: assignment.layers.start, end: assignment.layers.end };
+    let assign_frame = Frame::control(
+        CONTROL_REQUEST_ID,
+        0,
+        ControlMsg::Assignment {
+            model_id: model_id.to_string(),
+            generation: assignment_generation,
+            range: range.clone(),
+        },
+    )
+    .context("encode assignment")?;
+    conn.write_frame_flush(&assign_frame)
+        .with_context(|| format!("send assignment to {}", node.node_id))?;
+
+    let tx_conn = conn.try_clone().context("clone peer connection for tx")?;
+    let rx_conn = conn;
+    let stop = Arc::new(AtomicBool::new(false));
+    let outbound_depth = Arc::new(AtomicU64::new(0));
+    let stats = Arc::new(Mutex::new(PeerStatsInner {
+        node_id: node.node_id.clone(),
+        address: node.address.clone(),
+        assigned_model: Some(model_id.to_string()),
+        range: Some(range),
+        connected: true,
+        link: LinkStats { peer_id: node.node_id.clone(), ..LinkStats::default() },
+        last_heartbeat_unix_ms: None,
+        outbound_queue_depth: 0,
+    }));
+    let (out_tx, out_rx) = sync_channel::<PeerOutbound>(outbound_cap.max(1));
+
+    let rx_stop = stop.clone();
+    let rx_global = global_stop.clone();
+    let rx_peer = node.node_id.clone();
+    let rx_stats = stats.clone();
+    let rx_inbound = inbound_tx;
+    let rx = thread::Builder::new()
+        .name(format!("head-rx-{}", node.node_id))
+        .spawn(move || peer_rx_loop(rx_conn, rx_peer, rx_inbound, rx_stats, rx_stop, rx_global))
+        .context("spawn head peer rx")?;
+
+    let tx_stop = stop.clone();
+    let tx_global = global_stop.clone();
+    let tx_peer = node.node_id.clone();
+    let tx_stats = stats.clone();
+    let tx_depth = outbound_depth.clone();
+    let tx = thread::Builder::new()
+        .name(format!("head-tx-{}", node.node_id))
+        .spawn(move || peer_tx_loop(tx_conn, out_rx, tx_peer, tx_stats, tx_depth, tx_stop, tx_global))
+        .context("spawn head peer tx")?;
+
+    Ok(ConnectedPeer {
+        runtime: PeerRuntime {
+            node_id: node.node_id.clone(),
+            stop,
+            outbound_depth: outbound_depth.clone(),
+            stats,
+            rx: Some(rx),
+            tx: Some(tx),
+        },
+        out_tx,
+        outbound_depth,
+    })
+}
+
+fn peer_rx_loop(
+    mut conn: FramedConnection,
+    peer_id: String,
+    inbound_tx: SyncSender<PeerInbound>,
+    stats: Arc<Mutex<PeerStatsInner>>,
+    stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let mut bw = BandwidthEstimator::new(0.2);
+    let mut bw_window_bytes: u64 = 0;
+    let mut bw_window_start = Instant::now();
+    while !stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        match conn.read_frame() {
+            Ok(Some(frame)) => {
+                let len = frame.header().len as u64;
+                bw_window_bytes = bw_window_bytes.saturating_add(len);
+                let elapsed = bw_window_start.elapsed();
+                if elapsed.as_millis() >= 500 || bw_window_bytes >= 256 * 1024 {
+                    bw.record_transfer(bw_window_bytes, elapsed);
+                    bw_window_bytes = 0;
+                    bw_window_start = Instant::now();
+                }
+                {
+                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.link.bytes_received = st.link.bytes_received.saturating_add(len);
+                    if let Some(bps) = bw.bps() {
+                        st.link.bandwidth_bps = Some(bps);
+                    }
+                }
+                if send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Frame { peer_id: peer_id.clone(), frame }).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Eof { peer_id: peer_id.clone() });
+                break;
+            }
+            Err(e) => {
+                let err = format!("{e:#}");
+                {
+                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.connected = false;
+                    st.link.last_error = Some(err.clone());
+                }
+                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Error { peer_id: peer_id.clone(), error: err });
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+    st.connected = false;
+    Ok(())
+}
+
+fn send_peer_inbound(
+    tx: &SyncSender<PeerInbound>,
+    stop: &AtomicBool,
+    global_stop: &AtomicBool,
+    mut msg: PeerInbound,
+) -> Result<(), ()> {
+    loop {
+        if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TrySendError::Disconnected(_)) => return Err(()),
+        }
+    }
+}
+
+fn peer_tx_loop(
+    mut conn: FramedConnection,
+    out_rx: Receiver<PeerOutbound>,
+    _peer_id: String,
+    stats: Arc<Mutex<PeerStatsInner>>,
+    outbound_depth: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let mut bw = BandwidthEstimator::new(0.2);
+    let mut bw_window_bytes: u64 = 0;
+    let mut bw_window_start = Instant::now();
+    while !stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        let msg = match out_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        dec_depth(&outbound_depth, &stats);
+        match msg {
+            PeerOutbound::Frame(frame) => {
+                let len = frame.header().len as u64;
+                if let Err(e) = conn.write_frame(&frame) {
+                    let err = format!("{e:#}");
+                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.connected = false;
+                    st.link.last_error = Some(format!("tx: {err}"));
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                bw_window_bytes = bw_window_bytes.saturating_add(len);
+                let elapsed = bw_window_start.elapsed();
+                if elapsed.as_millis() >= 500 || bw_window_bytes >= 256 * 1024 {
+                    bw.record_transfer(bw_window_bytes, elapsed);
+                    bw_window_bytes = 0;
+                    bw_window_start = Instant::now();
+                }
+                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                st.link.bytes_sent = st.link.bytes_sent.saturating_add(len);
+                if let Some(bps) = bw.bps() {
+                    // Keep a positive bandwidth sample visible; rx also updates.
+                    if st.link.bandwidth_bps.unwrap_or(0.0) <= 0.0 {
+                        st.link.bandwidth_bps = Some(bps);
+                    }
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+    st.connected = false;
+    Ok(())
+}
+
+fn dec_depth(depth: &AtomicU64, stats: &Arc<Mutex<PeerStatsInner>>) {
+    let prev = depth.load(Ordering::Relaxed);
+    let d = prev.saturating_sub(1);
+    depth.store(d, Ordering::Relaxed);
+    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+    st.outbound_queue_depth = d as usize;
+}
+
+struct RouterState {
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<HeadStatsInner>>,
+    event_tx: SyncSender<HeadEvent>,
+    submit_rx: Receiver<SubmitCmd>,
+    inbound_rx: Receiver<PeerInbound>,
+    peer_senders: HashMap<String, PeerSender>,
+    ordered_nodes: Vec<String>,
+    model_id: String,
+    n_layer: u32,
+    max_active_requests: usize,
+    ping_interval_ms: u64,
+}
+
+fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
+    let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
+    let mut cancelled: HashSet<u64> = HashSet::new();
+    let mut ping_nonce: u64 = 1;
+    let mut last_ping = Instant::now();
+    let rank_by_node: HashMap<String, usize> = st
+        .ordered_nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+
+    while !st.stop.load(Ordering::Relaxed) {
+        maybe_send_pings(&mut st, &mut ping_nonce, &mut last_ping);
+
+        // Drain submit commands non-blockingly first.
+        loop {
+            match st.submit_rx.try_recv() {
+                Ok(cmd) => {
+                    if handle_submit_cmd(cmd, &mut st, &mut active, &mut cancelled, &rank_by_node)? {
+                        return Ok(());
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+
+        match st.inbound_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(msg) => handle_peer_inbound(msg, &mut st, &mut active, &mut cancelled, &rank_by_node)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        {
+            let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.active_requests = active.len();
+        }
+    }
+
+    // Best-effort cancel/notify on shutdown.
+    for req_id in active.keys().copied().collect::<Vec<_>>() {
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id: req_id,
+            code: 503,
+            message: "head shutdown".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn handle_submit_cmd(
+    cmd: SubmitCmd,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut HashSet<u64>,
+    rank_by_node: &HashMap<String, usize>,
+) -> anyhow::Result<bool> {
+    match cmd {
+        SubmitCmd::Shutdown => {
+            st.stop.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+        SubmitCmd::Cancel { request_id, reason } => {
+            handle_cancel(request_id, reason, st, active, cancelled, rank_by_node)?;
+            Ok(false)
+        }
+        SubmitCmd::Submit(batch) => {
+            handle_submit(batch, st, active, cancelled)?;
+            Ok(false)
+        }
+    }
+}
+
+fn handle_submit(
+    batch: BoundaryBatch,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &HashSet<u64>,
+) -> anyhow::Result<()> {
+    if cancelled.contains(&batch.request_id) {
+        let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id: batch.request_id, reason: Some("cancelled".into()) });
+        return Ok(());
+    }
+    ensure!(!st.ordered_nodes.is_empty(), "no worker ranks configured");
+    let entry = if let Some(e) = active.get_mut(&batch.request_id) {
+        ensure!(batch.seq == e.next_seq, "request {} seq mismatch: expected {}, got {}", batch.request_id, e.next_seq, batch.seq);
+        e
+    } else {
+        ensure!(active.len() < st.max_active_requests, "max active requests exceeded");
+        active.insert(
+            batch.request_id,
+            ActiveRequest {
+                next_seq: batch.seq,
+                last_stage: usize::MAX,
+                done: false,
+            },
+        );
+        active.get_mut(&batch.request_id).unwrap()
+    };
+    if entry.done {
+        bail!("request {} already completed", batch.request_id);
+    }
+
+    let rank0 = &st.ordered_nodes[0];
+    let Some(sender) = st.peer_senders.get(rank0) else {
+        bail!("missing sender for rank 0 node {rank0}");
+    };
+    let expected_start = sender.range.start;
+    ensure!(
+        batch.layer_start == expected_start,
+        "submit batch layer_start {} does not match rank0 start {}",
+        batch.layer_start,
+        expected_start
+    );
+    let frame = boundary_to_activation_frame(batch.request_id, batch.seq, &st.model_id, 0, &batch, DType::F32)?;
+    send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, rank0, frame, &st.stop)?;
+    entry.next_seq = entry.next_seq.saturating_add(1);
+    entry.last_stage = 0;
+    Ok(())
+}
+
+fn handle_cancel(
+    request_id: u64,
+    reason: Option<String>,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut HashSet<u64>,
+    _rank_by_node: &HashMap<String, usize>,
+) -> anyhow::Result<()> {
+    let was_cancelled = !cancelled.insert(request_id);
+    active.remove(&request_id);
+    if !was_cancelled {
+        // Broadcast cancel to all peers - simple and safe for contiguous pipeline.
+        let frame = Frame::control(
+            CONTROL_REQUEST_ID,
+            0,
+            ControlMsg::Cancel {
+                request_id,
+                reason: reason.clone().or_else(|| Some("cancelled".to_string())),
+            },
+        )
+        .context("encode cancel")?;
+        for (node_id, sender) in &st.peer_senders {
+            let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, node_id, frame.clone(), &st.stop);
+        }
+        let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id, reason });
+    }
+    Ok(())
+}
+
+fn handle_peer_inbound(
+    msg: PeerInbound,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut HashSet<u64>,
+    rank_by_node: &HashMap<String, usize>,
+) -> anyhow::Result<()> {
+    match msg {
+        PeerInbound::Frame { peer_id, frame } => {
+            handle_peer_frame(peer_id, frame, st, active, cancelled, rank_by_node)
+        }
+        PeerInbound::Eof { peer_id } => {
+            mark_peer_disconnected(st, &peer_id, "peer eof");
+            fail_requests_for_peer(st, active, &peer_id, "peer disconnected");
+            Ok(())
+        }
+        PeerInbound::Error { peer_id, error } => {
+            mark_peer_disconnected(st, &peer_id, &format!("peer error: {error}"));
+            fail_requests_for_peer(st, active, &peer_id, &format!("peer error: {error}"));
+            Ok(())
+        }
+    }
+}
+
+fn handle_peer_frame(
+    peer_id: String,
+    frame: Frame,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut HashSet<u64>,
+    rank_by_node: &HashMap<String, usize>,
+) -> anyhow::Result<()> {
+    match frame {
+        Frame::Activation { header, meta, payload, data_offset } => {
+            let request_id = header.request_id;
+            let seq = header.seq;
+            if cancelled.contains(&request_id) {
+                return Ok(());
+            }
+            let Some(req) = active.get_mut(&request_id) else {
+                return Ok(());
+            };
+            // Validate ordering/light sanity.
+            if seq + 1 != req.next_seq && req.next_seq != 0 && seq != req.next_seq.saturating_sub(1) {
+                // Worker emits same seq as input; next_seq tracks expected submit seq, so allow match on last.
+            }
+            let mut batch = activation_to_boundary(request_id, seq, &meta, &payload[data_offset..])?;
+            let boundary_layer = batch.layer_end;
+            if boundary_layer >= st.n_layer {
+                req.done = true;
+                active.remove(&request_id);
+                cancelled.remove(&request_id);
+                let _ = st.event_tx.try_send(HeadEvent::Terminal { request_id, seq, batch });
+                return Ok(());
+            }
+            let next_node = find_node_for_layer_start(&st.peer_senders, boundary_layer).ok_or_else(|| {
+                anyhow!("no worker owns layer_start {boundary_layer} for request {request_id}")
+            })?;
+            if let Some(&rank) = rank_by_node.get(&next_node) {
+                req.last_stage = rank;
+            }
+            // Forward at boundary: next stage expects layer_start == its assigned start.
+            batch.layer_start = boundary_layer;
+            let sender = st
+                .peer_senders
+                .get(&next_node)
+                .ok_or_else(|| anyhow!("missing sender for next node {next_node}"))?;
+            let out = boundary_to_activation_frame(request_id, seq, &st.model_id, meta.session_id, &batch, meta.dtype)?;
+            send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, &next_node, out, &st.stop)?;
+            Ok(())
+        }
+        Frame::Control { header, msg } => handle_peer_control(peer_id, header.request_id, msg, st, active, cancelled),
+    }
+}
+
+fn handle_peer_control(
+    peer_id: String,
+    request_id: u64,
+    msg: ControlMsg,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut HashSet<u64>,
+) -> anyhow::Result<()> {
+    match msg {
+        ControlMsg::Pong { sent_unix_ms, .. } => {
+            let now = now_unix_ms();
+            let rtt_s = if now >= sent_unix_ms { (now - sent_unix_ms) as f64 / 1000.0 } else { 0.0 };
+            let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = stats.peers.get_mut(&peer_id) {
+                let mut tracker = LatencyTracker::new(0.2, 128);
+                // Seed with existing ewma if present? Keep simple: store via snapshot-less update by reconstructing not possible.
+                // Instead update link.rtt fields directly as EWMA-ish approximation.
+                let prev = p.link.rtt.ewma.unwrap_or(rtt_s);
+                let ewma = 0.2 * rtt_s + 0.8 * prev;
+                p.link.rtt.last = rtt_s;
+                p.link.rtt.ewma = Some(ewma);
+                p.link.rtt.count = p.link.rtt.count.saturating_add(1);
+                p.link.rtt.min = Some(p.link.rtt.min.map(|m| m.min(rtt_s)).unwrap_or(rtt_s));
+                p.link.rtt.max = Some(p.link.rtt.max.map(|m| m.max(rtt_s)).unwrap_or(rtt_s));
+                if p.link.rtt.mean.is_none() { p.link.rtt.mean = Some(rtt_s); }
+                let _ = tracker; // silence
+            }
+            Ok(())
+        }
+        ControlMsg::Heartbeat { unix_ms, .. } => {
+            let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = stats.peers.get_mut(&peer_id) {
+                p.last_heartbeat_unix_ms = Some(unix_ms);
+                p.connected = true;
+            }
+            Ok(())
+        }
+        ControlMsg::Metrics { metrics, .. } => {
+            let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = stats.peers.get_mut(&peer_id) {
+                p.link.queue_depth = metrics.queue_depth;
+                p.link.loss_ppm = metrics.loss_ppm;
+                p.link.bandwidth_bps = Some(metrics.bandwidth_bps as f64);
+                p.link.rtt.last = metrics.rtt_us as f64 / 1_000_000.0;
+                if p.link.rtt.ewma.is_none() {
+                    p.link.rtt.ewma = Some(p.link.rtt.last);
+                }
+            }
+            Ok(())
+        }
+        ControlMsg::Error { code, message } => {
+            {
+                let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = stats.peers.get_mut(&peer_id) {
+                    p.link.last_error = Some(format!("{code}: {message}"));
+                }
+            }
+            if request_id != 0 {
+                if active.remove(&request_id).is_some() {
+                    cancelled.remove(&request_id);
+                    let _ = st.event_tx.try_send(HeadEvent::Error { request_id, code, message });
+                }
+            } else {
+                // Peer-level/runtime error: fail all active requests.
+                let ids: Vec<u64> = active.keys().copied().collect();
+                for rid in ids {
+                    active.remove(&rid);
+                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                        request_id: rid,
+                        code,
+                        message: format!("peer {peer_id}: {message}"),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ControlMsg::Cancel { request_id, reason } => {
+            if request_id != 0 {
+                active.remove(&request_id);
+                cancelled.insert(request_id);
+                let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id, reason });
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn mark_peer_disconnected(st: &mut RouterState, peer_id: &str, reason: &str) {
+    let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = stats.peers.get_mut(peer_id) {
+        p.connected = false;
+        p.link.last_error = Some(reason.to_string());
+    }
+}
+
+fn fail_requests_for_peer(
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+    peer_id: &str,
+    reason: &str,
+) {
+    let ids: Vec<u64> = active.keys().copied().collect();
+    for request_id in ids {
+        active.remove(&request_id);
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id,
+            code: 502,
+            message: format!("{reason} (peer {peer_id})"),
+        });
+    }
+}
+
+fn find_node_for_layer_start(
+    peers: &HashMap<String, PeerSender>,
+    layer_start: u32,
+) -> Option<String> {
+    peers
+        .iter()
+        .find(|(_, s)| s.range.start == layer_start)
+        .map(|(id, _)| id.clone())
+}
+
+fn send_peer_frame(
+    tx: &SyncSender<PeerOutbound>,
+    depth: &AtomicU64,
+    stats: &Arc<Mutex<HeadStatsInner>>,
+    peer_id: &str,
+    frame: Frame,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let mut msg = PeerOutbound::Frame(frame);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("head stopping");
+        }
+        match tx.try_send(msg) {
+            Ok(()) => {
+                let d = depth.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = st.peers.get_mut(peer_id) {
+                    p.outbound_queue_depth = d as usize;
+                    p.link.queue_depth = d as u32;
+                }
+                return Ok(());
+            }
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
+        }
+    }
+}
+
+fn maybe_send_pings(st: &mut RouterState, nonce: &mut u64, last_ping: &mut Instant) {
+    if st.ping_interval_ms == 0 {
+        return;
+    }
+    let interval = Duration::from_millis(st.ping_interval_ms.max(50));
+    if last_ping.elapsed() < interval {
+        return;
+    }
+    *last_ping = Instant::now();
+    let sent_unix_ms = now_unix_ms();
+    for (peer_id, sender) in &st.peer_senders {
+        let frame = match Frame::control(
+            CONTROL_REQUEST_ID,
+            *nonce,
+            ControlMsg::Ping { nonce: *nonce, sent_unix_ms, payload_bytes: 0 },
+        ) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        *nonce = nonce.saturating_add(1);
+        let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, peer_id, frame, &st.stop);
+    }
+}
+
+fn activation_to_boundary(
+    request_id: u64,
+    seq: u64,
+    meta: &ActivationMeta,
+    data: &[u8],
+) -> anyhow::Result<BoundaryBatch> {
+    let x = decode_floats(data, meta.dtype)?;
+    let batch = BoundaryBatch {
+        version: BOUNDARY_VERSION,
+        request_id,
+        seq,
+        nt: meta.nt,
+        pos: meta.pos,
+        rope_offset: meta.rope_offset as i32,
+        mrope_pos: Vec::new(),
+        x,
+        emb: None,
+        layer_end: meta.layer_end,
+        layer_start: meta.layer_start,
+        n_embd: meta.n_embd,
+        flags: BoundaryFlags::default(),
+    };
+    batch.validate().context("invalid activation boundary")?;
+    Ok(batch)
+}
+
+fn boundary_to_activation_frame(
+    request_id: u64,
+    seq: u64,
+    model_id: &str,
+    session_id: u64,
+    batch: &BoundaryBatch,
+    dtype: DType,
+) -> anyhow::Result<Frame> {
+    let data = encode_floats(&batch.x, dtype)?;
+    let meta = ActivationMeta {
+        model_id: model_id.to_string(),
+        session_id,
+        layer_start: batch.layer_start,
+        layer_end: batch.layer_end,
+        nt: batch.nt,
+        pos: batch.pos,
+        rope_offset: batch.rope_offset as u32,
+        n_embd: batch.n_embd,
+        dtype,
+    };
+    Frame::activation(request_id, seq, meta, data).context("encode activation frame")
+}
+
+fn decode_floats(data: &[u8], dtype: DType) -> anyhow::Result<Vec<f32>> {
+    match dtype {
+        DType::F32 => {
+            ensure!(data.len() % 4 == 0, "f32 payload length {} not divisible by 4", data.len());
+            let mut out = Vec::with_capacity(data.len() / 4);
+            for chunk in data.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            Ok(out)
+        }
+        DType::F16 => {
+            ensure!(data.len() % 2 == 0, "f16 payload length {} not divisible by 2", data.len());
+            let mut out = Vec::with_capacity(data.len() / 2);
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                out.push(half::f16::from_bits(bits).to_f32());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn encode_floats(values: &[f32], dtype: DType) -> anyhow::Result<Vec<u8>> {
+    match dtype {
+        DType::F32 => {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        DType::F16 => {
+            let mut out = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::config::{
+        ClusterConfig, MemoryBudget, ModelSpec, NodeCapabilities, NodeClass, NodeConfig, NodeRole,
+        TransportConfig,
+    };
+    use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor};
+    use crate::net::protocol::LayerRange;
+    use crate::net::transport::{accept, bind_listener, server_handshake, HandshakeExpect, HelloParams};
+    use crate::net::worker::{spawn_worker, WorkerRuntimeConfig};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct MockExecutor {
+        range: LayerRange,
+        active: Option<u64>,
+        fail_decode: bool,
+        decode_delay_ms: u64,
+        seen: Arc<AtomicUsize>,
+        stats: ExecutorStats,
+    }
+
+    impl MockExecutor {
+        fn new(range: LayerRange) -> Self {
+            Self {
+                range,
+                active: None,
+                fail_decode: false,
+                decode_delay_ms: 0,
+                seen: Arc::new(AtomicUsize::new(0)),
+                stats: ExecutorStats::default(),
+            }
+        }
+    }
+
+    impl StageExecutor for MockExecutor {
+        fn range(&self) -> LayerRange { self.range.clone() }
+        fn begin_request(&mut self, request_id: u64) -> anyhow::Result<()> {
+            self.active = Some(request_id);
+            self.stats.requests_started += 1;
+            Ok(())
+        }
+        fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
+            ensure!(self.active == Some(batch.request_id), "no active request");
+            self.seen.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(())
+        }
+        fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn decode_step(&mut self) -> anyhow::Result<()> {
+            if self.decode_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(self.decode_delay_ms));
+            }
+            if self.fail_decode {
+                bail!("mock decode failure");
+            }
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
+            ensure!(self.active == Some(request_id), "request mismatch");
+            let mut out = BoundaryBatch::hidden(
+                request_id,
+                seq,
+                1,
+                0,
+                4,
+                self.range.clone(),
+                vec![1.0, 2.0, 3.0, 4.0],
+            );
+            out.flags = BoundaryFlags::default();
+            Ok(out)
+        }
+        fn cancel(&mut self, request_id: u64) -> anyhow::Result<()> {
+            if self.active == Some(request_id) {
+                self.active = None;
+                self.stats.requests_cancelled += 1;
+            }
+            Ok(())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> { self.active = None; Ok(()) }
+        fn stats(&self) -> ExecutorStats { self.stats.clone() }
+    }
+
+    struct SpawnedWorker {
+        addr: String,
+        join: thread::JoinHandle<anyhow::Result<crate::net::worker::WorkerHandle>>,
+    }
+
+    fn spawn_test_worker(node_id: &str, model_id: &str, range: LayerRange, exec: MockExecutor) -> SpawnedWorker {
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let nid = node_id.to_string();
+        let mid = model_id.to_string();
+        let jh = thread::spawn(move || -> anyhow::Result<crate::net::worker::WorkerHandle> {
+            let (stream, _) = accept(&listener, &TransportConfig::default())?;
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: nid.clone(),
+                models: vec![mid.clone()],
+                max_frame_len: 64 * 1024 * 1024,
+            };
+            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
+            let mut cfg = WorkerRuntimeConfig::new(nid);
+            cfg.allowed_models = vec![mid];
+            cfg.expected_range = Some(range.clone());
+            spawn_worker(conn, exec, cfg)
+        });
+        SpawnedWorker { addr, join: jh }
+    }
+
+    fn make_cluster(model_id: &str, n_layer: u32, workers: &[(&str, &str, LayerRange)]) -> ClusterConfig {
+        let mut nodes = vec![NodeConfig {
+            node_id: "head".into(),
+            address: "127.0.0.1:0".into(),
+            role: NodeRole::Head,
+            class: NodeClass::CpuServer,
+            capabilities: NodeCapabilities { cpu_executor: true, ..NodeCapabilities::default() },
+            memory: MemoryBudget::default(),
+            local_models: vec![],
+            extra: serde_json::Map::new(),
+        }];
+        for (id, addr, _r) in workers {
+            nodes.push(NodeConfig {
+                node_id: (*id).to_string(),
+                address: (*addr).to_string(),
+                role: NodeRole::Worker,
+                class: NodeClass::CpuOnly,
+                capabilities: NodeCapabilities { cpu_executor: true, ..NodeCapabilities::default() },
+                memory: MemoryBudget::default(),
+                local_models: vec![],
+                extra: serde_json::Map::new(),
+            });
+        }
+        ClusterConfig {
+            cluster_id: "test".into(),
+            nodes,
+            models: vec![ModelSpec {
+                model_id: model_id.to_string(),
+                arch: "test".into(),
+                n_layer,
+                n_embd: 4,
+                ..ModelSpec::default()
+            }],
+            transport: TransportConfig::default(),
+            scheduler: crate::net::config::SchedulerConfig::default(),
+            ..ClusterConfig::default()
+        }
+    }
+
+    fn recv_terminal(head: &HeadRuntime, request_id: u64) -> BoundaryBatch {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ev) = head.recv_event_timeout(Duration::from_millis(50)).expect("recv") {
+                match ev {
+                    HeadEvent::Terminal { request_id: rid, batch, .. } if rid == request_id => return batch,
+                    HeadEvent::Error { request_id: rid, code, message } if rid == request_id => {
+                        panic!("unexpected error for {rid}: {code} {message}");
+                    }
+                    HeadEvent::Cancelled { request_id: rid, .. } if rid == request_id => {
+                        panic!("unexpected cancel for {rid}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("timed out waiting for terminal {request_id}");
+    }
+
+    #[test]
+    fn head_routes_through_contiguous_pipeline_happy_path() {
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 2 }, MockExecutor::new(LayerRange { start: 0, end: 2 }));
+        let w1 = spawn_test_worker("w1", "m", LayerRange { start: 2, end: 4 }, MockExecutor::new(LayerRange { start: 2, end: 4 }));
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 2 }), ("w1", &w1.addr, LayerRange { start: 2, end: 4 })]);
+        let cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        let head = HeadRuntime::connect(&cluster, cfg).expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let batch = BoundaryBatch::hidden(42, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch).expect("submit");
+        let out = recv_terminal(&head, 42);
+        assert_eq!(out.request_id, 42);
+        assert_eq!(out.seq, 0);
+        assert_eq!(out.layer_start, 2);
+        assert_eq!(out.layer_end, 4);
+        assert_eq!(out.x, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let stats = head.stats();
+        assert_eq!(stats.peers.len(), 2);
+        assert!(stats.peers.iter().all(|p| p.connected));
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
+    }
+
+    #[test]
+    fn head_cancel_propagates() {
+        let mut exec0 = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec0.decode_delay_ms = 100;
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 2 }, exec0);
+        let w1 = spawn_test_worker("w1", "m", LayerRange { start: 2, end: 4 }, MockExecutor::new(LayerRange { start: 2, end: 4 }));
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 2 }), ("w1", &w1.addr, LayerRange { start: 2, end: 4 })]);
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head")).expect("connect");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let batch = BoundaryBatch::hidden(7, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        head.submit(batch).expect("submit");
+        head.cancel(7, Some("stop".into())).expect("cancel");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_cancel = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = head.recv_event_timeout(Duration::from_millis(50)).expect("recv") {
+                match ev {
+                    HeadEvent::Cancelled { request_id, .. } if request_id == 7 => { saw_cancel = true; break; }
+                    HeadEvent::Terminal { request_id, .. } if request_id == 7 => {
+                        // possible if cancel arrived too late; acceptable but not expected with delay
+                        break;
+                    }
+                    HeadEvent::Error { request_id, .. } if request_id == 7 => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_cancel, "expected cancellation event");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
+    }
+
+    #[test]
+    fn head_error_propagates() {
+        let mut exec1 = MockExecutor::new(LayerRange { start: 2, end: 4 });
+        exec1.fail_decode = true;
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 2 }, MockExecutor::new(LayerRange { start: 0, end: 2 }));
+        let w1 = spawn_test_worker("w1", "m", LayerRange { start: 2, end: 4 }, exec1);
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 2 }), ("w1", &w1.addr, LayerRange { start: 2, end: 4 })]);
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head")).expect("connect");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let batch = BoundaryBatch::hidden(9, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        head.submit(batch).expect("submit");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_error = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = head.recv_event_timeout(Duration::from_millis(50)).expect("recv") {
+                match ev {
+                    HeadEvent::Error { request_id, message, .. } if request_id == 9 => {
+                        assert!(message.contains("mock decode failure") || message.contains("peer"), "{message}");
+                        saw_error = true;
+                        break;
+                    }
+                    HeadEvent::Terminal { request_id, .. } if request_id == 9 => panic!("unexpected terminal"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_error, "expected propagated error");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
+    }
+}

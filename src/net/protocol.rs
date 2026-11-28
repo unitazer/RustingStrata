@@ -152,6 +152,17 @@ pub enum ControlMsg {
         code: u16,
         message: String,
     },
+    /// RTT/bandwidth probe. Receiver should echo with Pong.
+    Ping {
+        nonce: u64,
+        sent_unix_ms: u64,
+        payload_bytes: u32,
+    },
+    Pong {
+        nonce: u64,
+        sent_unix_ms: u64,
+        echoed_unix_ms: u64,
+    },
 }
 
 /// A decoded frame. Activation payload is raw bytes, never serde-encoded.
@@ -164,7 +175,10 @@ pub enum Frame {
     Activation {
         header: FrameHeader,
         meta: ActivationMeta,
-        data: Vec<u8>,
+        /// Wire payload: encoded activation metadata followed by raw tensor bytes.
+        payload: Vec<u8>,
+        /// Byte offset where raw tensor data begins within `payload`.
+        data_offset: usize,
     },
 }
 
@@ -190,13 +204,21 @@ impl Frame {
         Ok(Self::Control { header, msg })
     }
 
-    pub fn activation(request_id: u64, seq: u64, meta: ActivationMeta, data: Vec<u8>) -> anyhow::Result<Self> {
+    pub fn activation(
+        request_id: u64,
+        seq: u64,
+        meta: ActivationMeta,
+        data: Vec<u8>,
+    ) -> anyhow::Result<Self> {
         let meta_bytes = encode_control(&ControlMsg::Activation { meta: meta.clone() })?;
-        let payload_len = meta_bytes
-            .len()
+        let data_offset = meta_bytes.len();
+        let payload_len = data_offset
             .checked_add(data.len())
             .context("activation payload length overflow")?;
         let len = checked_frame_len(payload_len)?;
+        let mut payload = Vec::with_capacity(payload_len);
+        payload.extend_from_slice(&meta_bytes);
+        payload.extend_from_slice(&data);
         let header = FrameHeader {
             version: PROTOCOL_VERSION,
             kind: FrameKind::Activation,
@@ -206,7 +228,15 @@ impl Frame {
             len,
             checksum: 0,
         };
-        Ok(Self::Activation { header, meta, data })
+        Ok(Self::Activation { header, meta, payload, data_offset })
+    }
+
+    /// Raw tensor bytes for an activation frame.
+    pub fn activation_data(&self) -> Option<&[u8]> {
+        match self {
+            Self::Activation { payload, data_offset, .. } => payload.get(*data_offset..),
+            Self::Control { .. } => None,
+        }
     }
 
     pub fn encode_to_vec(&self) -> anyhow::Result<Vec<u8>> {
@@ -226,17 +256,11 @@ impl Frame {
                 w.write_all(&header_bytes).context("write frame header")?;
                 w.write_all(&payload).context("write control payload")?;
             }
-            Self::Activation { meta, data, .. } => {
-                let meta_bytes = encode_control(&ControlMsg::Activation { meta: meta.clone() })?;
-                let payload_len = meta_bytes
-                    .len()
-                    .checked_add(data.len())
-                    .context("activation payload length overflow")?;
-                header.len = checked_frame_len(payload_len)?;
+            Self::Activation { payload, .. } => {
+                header.len = checked_frame_len(payload.len())?;
                 header.encode(&mut header_bytes);
                 w.write_all(&header_bytes).context("write frame header")?;
-                w.write_all(&meta_bytes).context("write activation metadata")?;
-                w.write_all(data).context("write activation payload")?;
+                w.write_all(payload).context("write activation payload")?;
             }
         }
         Ok(())
@@ -269,10 +293,14 @@ impl Frame {
         Ok((frame, total))
     }
 
-    fn from_header_and_payload(header: FrameHeader, payload: Vec<u8>) -> anyhow::Result<Self> {
+    pub fn from_header_and_payload(header: FrameHeader, payload: Vec<u8>) -> anyhow::Result<Self> {
         if header.flags & FLAG_HAS_CHECKSUM != 0 {
             let actual = crc32(&payload);
-            ensure!(actual == header.checksum, "checksum mismatch: expected {:#x}, got {actual:#x}", header.checksum);
+            ensure!(
+                actual == header.checksum,
+                "checksum mismatch: expected {:#x}, got {actual:#x}",
+                header.checksum
+            );
         }
         match header.kind {
             FrameKind::Control => {
@@ -285,14 +313,41 @@ impl Frame {
                     bail!("activation frame must start with Activation metadata");
                 };
                 ensure!(consumed <= payload.len(), "activation metadata length exceeds payload");
-                let data = payload[consumed..].to_vec();
-                Ok(Self::Activation { header, meta, data })
+                Ok(Self::Activation {
+                    header,
+                    meta,
+                    payload,
+                    data_offset: consumed,
+                })
             }
         }
     }
+
+    /// Reads one frame header and payload into `payload`, reusing allocation.
+    /// Returns `Ok(None)` on clean EOF at frame boundary.
+    pub fn read_parts_into<R: Read>(
+        mut r: R,
+        payload: &mut Vec<u8>,
+    ) -> anyhow::Result<Option<FrameHeader>> {
+        let mut header_bytes = [0u8; HEADER_LEN];
+        match read_exact_or_eof(&mut r, &mut header_bytes) {
+            Ok(ReadStatus::Eof) => return Ok(None),
+            Ok(ReadStatus::Filled) => {}
+            Err(e) => return Err(e).context("read frame header"),
+        }
+        let header = FrameHeader::decode(&header_bytes)?;
+        let payload_len = header.len as usize - HEADER_LEN;
+        payload.clear();
+        if payload.capacity() < payload_len {
+            payload.reserve(payload_len - payload.capacity());
+        }
+        payload.resize(payload_len, 0);
+        r.read_exact(payload).context("read frame payload")?;
+        Ok(Some(header))
+    }
 }
 
-fn checked_frame_len(payload_len: usize) -> anyhow::Result<u32> {
+pub(crate) fn checked_frame_len(payload_len: usize) -> anyhow::Result<u32> {
     let total = payload_len
         .checked_add(HEADER_LEN)
         .context("frame length overflow")?;
@@ -401,13 +456,14 @@ mod tests {
         let bytes = frame.encode_to_vec().unwrap();
         let (decoded, used) = Frame::decode_from_slice(&bytes).unwrap();
         assert_eq!(used, bytes.len());
+        assert_eq!(decoded.activation_data(), Some(data.as_slice()));
         match decoded {
-            Frame::Activation { header, meta: dm, data: dd } => {
+            Frame::Activation { header, meta: dm, payload, data_offset } => {
                 assert_eq!(header.kind, FrameKind::Activation);
                 assert_eq!(header.request_id, 9);
                 assert_eq!(header.seq, 11);
                 assert_eq!(dm, meta);
-                assert_eq!(dd, data);
+                assert_eq!(&payload[data_offset..], data.as_slice());
             }
             _ => panic!("expected activation frame"),
         }
@@ -524,6 +580,8 @@ mod tests {
             },
             ControlMsg::Cancel { request_id: 5, reason: Some("stop".into()) },
             ControlMsg::Error { code: 503, message: "busy".into() },
+            ControlMsg::Ping { nonce: 99, sent_unix_ms: 1234, payload_bytes: 64 },
+            ControlMsg::Pong { nonce: 99, sent_unix_ms: 1234, echoed_unix_ms: 1235 },
         ];
         for (i, msg) in msgs.into_iter().enumerate() {
             let frame = Frame::control(7, i as u64, msg.clone()).unwrap();
