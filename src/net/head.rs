@@ -89,6 +89,32 @@ pub struct HeadStatsSnapshot {
     pub peers: Vec<PeerSnapshot>,
 }
 
+impl HeadStatsSnapshot {
+    /// Minimal integration hook for Phase 4 scheduler. Converts peer link/range
+    /// snapshots into scheduler node samples; compute/memory fields may be filled
+    /// by higher-level telemetry sources when available.
+    pub fn scheduler_samples(&self) -> Vec<crate::net::scheduler::SchedulerNodeSample> {
+        self.peers
+            .iter()
+            .map(|p| {
+                let mut s = crate::net::scheduler::SchedulerNodeSample::from_node_stats(
+                    &crate::net::telemetry::NodeStats {
+                        node_id: p.node_id.clone(),
+                        tokens_per_sec: None,
+                        avg_ms_per_layer: None,
+                        queue_depth: p.link.queue_depth,
+                        inflight_requests: 0,
+                        memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                        links: vec![p.link.clone()],
+                    },
+                    p.range.as_ref().map(|r| r.start..r.end),
+                );
+                s
+            })
+            .collect()
+    }
+}
+
 /// Running head runtime. Call `shutdown()` for clean stop.
 pub struct HeadRuntime {
     stop: Arc<AtomicBool>,

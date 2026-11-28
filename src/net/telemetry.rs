@@ -307,6 +307,21 @@ pub struct LinkStats {
     pub last_error: Option<String>,
 }
 
+impl LinkStats {
+    /// Minimal scheduler hook: returns true when jitter/loss/timeout proxies
+    /// indicate degraded network quality.
+    pub fn degraded_for_scheduler(&self, jitter_high_us: u64, loss_high_ppm: u32) -> bool {
+        let jitter_bad = self
+            .rtt
+            .stddev
+            .map(|j| j.is_finite() && j * 1_000_000.0 >= jitter_high_us as f64)
+            .unwrap_or(false);
+        let loss_bad = self.loss_ppm >= loss_high_ppm;
+        let timeout_bad = self.last_error.is_some();
+        jitter_bad || loss_bad || timeout_bad
+    }
+}
+
 /// Per-node stats snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NodeStats {

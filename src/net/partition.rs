@@ -97,9 +97,32 @@ pub enum RebalanceStrategy {
     Hybrid,
 }
 
+/// Explicit cost-model estimate for a planned move. All fields are best-effort;
+/// schedulers may leave unknown values at 0 and rely on `preferred`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MoveCostEstimate {
+    /// Estimated bytes to transfer if KV/state transfer is chosen.
+    pub kv_bytes: u64,
+    /// Estimated KV/state transfer time in milliseconds.
+    pub kv_transfer_ms: f64,
+    /// Estimated recompute time in milliseconds if replay/recompute is chosen.
+    pub recompute_ms: f64,
+    /// Estimated tokens/steps that would be replayed for recompute.
+    pub recompute_tokens: u64,
+    /// Network penalty multiplier derived from RTT/jitter/loss/timeout signals.
+    pub network_penalty: f64,
+    /// Memory pressure penalty multiplier (higher means move-away/shrink preferred).
+    pub memory_penalty: f64,
+    /// Chosen/preferred strategy after cost evaluation.
+    pub preferred: Option<RebalanceStrategy>,
+    /// Short reason for auditability.
+    pub reason: Option<String>,
+}
+
 /// Single contiguous range move. Execution must honor safe boundaries; this type
 /// is planning-only and does not perform mid-forward mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RebalanceMove {
     pub model_id: Option<String>,
     pub layer_range: Range<u32>,
@@ -107,13 +130,18 @@ pub struct RebalanceMove {
     pub to_node: String,
     pub boundary: RebalanceBoundary,
     pub strategy: RebalanceStrategy,
+    #[serde(default)]
+    pub cost: MoveCostEstimate,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RebalancePlan {
     pub moves: Vec<RebalanceMove>,
     /// If true, plan is advisory and should not be applied without a safe boundary.
     pub requires_safe_boundary: bool,
+    /// True when plan only targets request boundaries (Phase 4 default).
+    pub request_boundary_only: bool,
 }
 
 impl RebalancePlan {
@@ -257,6 +285,11 @@ pub fn plan_incremental_rebalance(
                 to_node: tgt.node_id.clone(),
                 boundary: RebalanceBoundary::BetweenRequests,
                 strategy: RebalanceStrategy::Recompute,
+                cost: MoveCostEstimate {
+                    preferred: Some(RebalanceStrategy::Recompute),
+                    reason: Some("bootstrap diff default; scheduler may override with cost model".into()),
+                    ..MoveCostEstimate::default()
+                },
             };
             if let Some(last) = moves.last_mut() {
                 let contiguous = last.layer_range.end == mv.layer_range.start;
@@ -276,7 +309,11 @@ pub fn plan_incremental_rebalance(
         l = next;
     }
 
-    Ok(RebalancePlan { moves, requires_safe_boundary: true })
+    Ok(RebalancePlan {
+        moves,
+        requires_safe_boundary: true,
+        request_boundary_only: true,
+    })
 }
 
 #[cfg(test)]

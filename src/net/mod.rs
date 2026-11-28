@@ -5,6 +5,7 @@ pub mod gpu_executor;
 pub mod head;
 pub mod partition;
 pub mod protocol;
+pub mod scheduler;
 pub mod telemetry;
 pub mod transport;
 pub mod worker;
