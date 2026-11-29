@@ -590,6 +590,8 @@ pub struct Stats {
     pub completion_tokens: u64,
     /// The latest requests, oldest first (at most 40).
     pub recent: std::collections::VecDeque<Last>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<serde_json::Value>,
 }
 
 /// One answered chat request.

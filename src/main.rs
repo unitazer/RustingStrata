@@ -334,12 +334,112 @@ struct DistributedRunner<'a> {
     seq: u64,
     next_seq: u64,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scheduler: Option<rusting_strata::net::scheduler::Scheduler>,
+    scheduler_assignments: Vec<rusting_strata::net::partition::Assignment>,
+    scheduler_model_id: String,
+    scheduler_node_id: String,
+    scheduler_local_range: std::ops::Range<u32>,
+    network_stats: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
 }
 
 impl<'a> DistributedRunner<'a> {
     fn next_request_id(&mut self) -> u64 {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         self.request_id
+    }
+
+    fn evaluate_scheduler_boundary(&mut self, request_id: u64) {
+        let Some(scheduler) = self.scheduler.as_mut() else { return; };
+        let Some(remote) = self.remote.as_ref() else { return; };
+        let head_stats = remote.stats();
+        let mut nodes = head_stats.scheduler_samples();
+        nodes.push(rusting_strata::net::scheduler::SchedulerNodeSample {
+            node_id: self.scheduler_node_id.clone(),
+            current_range: Some(self.scheduler_local_range.clone()),
+            queue_depth: 0,
+            inflight_requests: 0,
+            executor_stall_ms: 0.0,
+            memory: rusting_strata::net::telemetry::MemoryPressureSampler.sample(),
+            ..Default::default()
+        });
+        let input = rusting_strata::net::scheduler::SchedulerInput {
+            model_id: Some(self.scheduler_model_id.clone()),
+            total_layers: self.total_layers,
+            current_assignments: self.scheduler_assignments.clone(),
+            nodes,
+        };
+        match scheduler.evaluate(&input, std::time::Instant::now()) {
+            Ok(decision) => {
+                let repartition = if decision.has_changes() {
+                    "deferred_request_boundary_only"
+                } else {
+                    "none"
+                };
+                say!(
+                    "distributed scheduler: request_id={} model={} node={} range={}..{} triggers={} capacity_updates={} repartition={} provisional={}",
+                    request_id,
+                    self.scheduler_model_id,
+                    self.scheduler_node_id,
+                    self.scheduler_local_range.start,
+                    self.scheduler_local_range.end,
+                    decision.triggers.len(),
+                    decision.capacity_updates.len(),
+                    repartition,
+                    decision.provisional_bootstrap
+                );
+                for t in &decision.triggers {
+                    say!(
+                        "distributed scheduler trigger: request_id={} model={} node={} kind={:?} detail={}",
+                        request_id,
+                        self.scheduler_model_id,
+                        t.node_id.as_deref().unwrap_or(&self.scheduler_node_id),
+                        t.kind,
+                        t.detail
+                    );
+                }
+                for u in &decision.capacity_updates {
+                    say!(
+                        "distributed scheduler capacity: request_id={} model={} node={} inflight_scale={:.3} max_layers={:?} reload_at_safe_boundary={} reason={}",
+                        request_id,
+                        self.scheduler_model_id,
+                        u.node_id,
+                        u.inflight_capacity_scale,
+                        u.max_layers,
+                        u.requires_reload_at_safe_boundary,
+                        u.reason
+                    );
+                }
+                if decision.has_changes() {
+                    say!(
+                        "distributed scheduler: request_id={} model={} repartition decision deferred (request-boundary hook, no live range reload/repartition in Phase 6A); target_assignments={}",
+                        request_id,
+                        self.scheduler_model_id,
+                        decision.target_assignments.len()
+                    );
+                }
+                let snap = serde_json::json!({
+                    "model_id": self.scheduler_model_id,
+                    "node_id": self.scheduler_node_id,
+                    "local_range": {"start": self.scheduler_local_range.start, "end": self.scheduler_local_range.end},
+                    "total_layers": self.total_layers,
+                    "request_id": request_id,
+                    "repartition_decision": repartition,
+                    "provisional_bootstrap": decision.provisional_bootstrap,
+                    "triggers": decision.triggers.len(),
+                    "capacity_updates": decision.capacity_updates.len(),
+                    "target_assignments": decision.target_assignments.iter().map(|a| serde_json::json!({"node_id": a.node_id, "rank": a.rank, "start": a.layers.start, "end": a.layers.end})).collect::<Vec<_>>(),
+                    "peers": head_stats.peers.iter().map(|p| serde_json::json!({"node_id": p.node_id, "address": p.address, "connected": p.connected, "range": p.range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})), "queue_depth": p.outbound_queue_depth, "bytes_sent": p.link.bytes_sent, "bytes_received": p.link.bytes_received, "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0), "loss_ppm": p.link.loss_ppm, "last_error": p.link.last_error})).collect::<Vec<_>>(),
+                });
+                *self.network_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+            }
+            Err(e) => {
+                say!(
+                    "distributed scheduler: request_id={} model={} evaluation failed: {e:#}",
+                    request_id,
+                    self.scheduler_model_id
+                );
+            }
+        }
     }
 
     fn begin(&mut self) -> anyhow::Result<u64> {
@@ -350,6 +450,7 @@ impl<'a> DistributedRunner<'a> {
         self.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
         self.local.reset()?;
         self.local.begin_request(rid)?;
+        self.evaluate_scheduler_boundary(rid);
         Ok(rid)
     }
 
@@ -388,6 +489,16 @@ impl<'a> DistributedRunner<'a> {
             .remote
             .as_ref()
             .context("distributed pipeline missing remote stages")?;
+        say!(
+            "distributed forward: request_id={} model={} node={} range={}..{} seq={} next_layer_start={} repartition=deferred_request_boundary_only",
+            out.request_id,
+            self.scheduler_model_id,
+            self.scheduler_node_id,
+            self.scheduler_local_range.start,
+            self.scheduler_local_range.end,
+            out.seq,
+            out.layer_end
+        );
         remote.submit(out.clone()).context("submit to remote head runtime")?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -7462,6 +7573,18 @@ fn build_distributed_runner<'a>(
         Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(m, range.clone(), mem_budget)?)
     };
 
+    let mut scheduler_assignments = vec![rusting_strata::net::partition::Assignment {
+        node_id: node_id.to_string(),
+        rank: 0,
+        layers: local_a.layers.clone(),
+    }];
+    for (i, a) in remote_assignments.iter().enumerate() {
+        scheduler_assignments.push(rusting_strata::net::partition::Assignment {
+            node_id: a.node_id.clone(),
+            rank: (i as u32) + 1,
+            layers: a.layers.clone(),
+        });
+    }
     let remote = if remote_assignments.is_empty() {
         None
     } else {
@@ -7469,8 +7592,17 @@ fn build_distributed_runner<'a>(
         hr_cfg.max_active_requests = 64;
         hr_cfg.event_cap = 256;
         hr_cfg.inbound_cap = 256;
-        Some(HeadRuntime::connect_with_assignments(cluster, hr_cfg, &model_spec.model_id, total_layers, remote_assignments)?)
+        Some(HeadRuntime::connect_with_assignments(
+            cluster,
+            hr_cfg,
+            &model_spec.model_id,
+            total_layers,
+            remote_assignments,
+        )?)
     };
+    let scheduler = remote
+        .as_ref()
+        .map(|_| rusting_strata::net::scheduler::Scheduler::new(cluster.scheduler.clone()));
 
     say!(
         "distributed serve: model {} local {}..{} / {} remote_nodes {}",
@@ -7493,6 +7625,12 @@ fn build_distributed_runner<'a>(
         seq: 0,
         next_seq: 1,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        scheduler,
+        scheduler_assignments,
+        scheduler_model_id: model_spec.model_id.clone(),
+        scheduler_node_id: node_id.to_string(),
+        scheduler_local_range: local_a.layers.clone(),
+        network_stats: std::sync::Arc::new(std::sync::Mutex::new(None)),
     })
 }
 
@@ -7635,6 +7773,36 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => gpu_model_stats(g, s),
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Distributed(d) => {
+            let mut net = d
+                .network_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if net.is_none() {
+                if let Some(rh) = &d.remote {
+                    let hs = rh.stats();
+                    net = Some(serde_json::json!({
+                        "model_id": d.scheduler_model_id,
+                        "node_id": d.scheduler_node_id,
+                        "local_range": {"start": d.scheduler_local_range.start, "end": d.scheduler_local_range.end},
+                        "total_layers": d.total_layers,
+                        "peers": hs.peers.iter().map(|p| serde_json::json!({
+                            "node_id": p.node_id,
+                            "connected": p.connected,
+                            "range": p.range.as_ref().map(|rr| serde_json::json!({"start": rr.start, "end": rr.end})),
+                            "queue_depth": p.outbound_queue_depth,
+                            "bytes_sent": p.link.bytes_sent,
+                            "bytes_received": p.link.bytes_received,
+                            "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0),
+                            "loss_ppm": p.link.loss_ppm,
+                            "last_error": p.link.last_error
+                        })).collect::<Vec<_>>(),
+                    }));
+                }
+            }
+            s.network = net;
+        }
         _ => {}
     }
 }

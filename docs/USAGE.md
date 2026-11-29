@@ -419,3 +419,16 @@ Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`)
 RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
 `STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+
+## CPU-only and Termux
+
+The distributed network path (`--network-config`, `worker`/head roles) and the CPU range executor are pure Rust and do not require CUDA, Vulkan, HIP, or NVRTC. On Termux/Android ARM64 or other CPU-only hosts, build and run without GPU backends; GPU features are loaded at runtime only when selected, but a CPU-only build is the safest portability target when GPU toolkits are unavailable.
+
+Typical CPU-only checks:
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+If your environment cannot provide GPU dependencies, build the default binary on a host/target that has the required Rust toolchain and run with CPU-only configuration (`--gpu` omitted, CPU executor/worker role). Termux builds should expect lower available RAM, no swap assumptions, and possible `/proc`/`madvise`/`mincore` differences; memory and mmap telemetry are best-effort and fall back to static budgets when kernel signals are unavailable. No new C-heavy dependencies were added for the Phase 6A scheduler/observability hook.
