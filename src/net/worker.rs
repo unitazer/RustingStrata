@@ -195,6 +195,9 @@ impl Shared {
     }
 }
 
+pub type ExecutorReloadFactory<E> =
+    Box<dyn FnMut(LayerRange) -> anyhow::Result<E> + Send>;
+
 /// Spawns a worker 3-task pipeline around an already-connected, post-handshake
 /// `FramedConnection` and an executor owned by the compute thread.
 ///
@@ -202,6 +205,21 @@ impl Shared {
 pub fn spawn_worker<E>(
     conn: FramedConnection,
     executor: E,
+    cfg: WorkerRuntimeConfig,
+) -> anyhow::Result<WorkerHandle>
+where
+    E: StageExecutor + Send + 'static,
+{
+    spawn_worker_with_factory(conn, executor, None, cfg)
+}
+
+/// Spawns a worker pipeline with an optional executor reload factory.
+/// The factory is used for safe request-boundary reassignment when the assigned
+/// range changes and policy allows it.
+pub fn spawn_worker_with_factory<E>(
+    conn: FramedConnection,
+    executor: E,
+    factory: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
 ) -> anyhow::Result<WorkerHandle>
 where
@@ -245,7 +263,15 @@ where
     let compute_handle = thread::Builder::new()
         .name(format!("worker-compute-{}", compute_cfg.node_id))
         .spawn(move || {
-            compute_loop(executor, in_rx, compute_out_tx, compute_shared, compute_stop, compute_cfg)
+            compute_loop(
+                executor,
+                factory,
+                in_rx,
+                compute_out_tx,
+                compute_shared,
+                compute_stop,
+                compute_cfg,
+            )
         })
         .context("spawn worker compute thread")?;
 
@@ -426,6 +452,7 @@ struct RequestEntry {
 
 struct ComputeState<E: StageExecutor> {
     executor: E,
+    reload: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
     active_requests: HashMap<u64, RequestEntry>,
     cancelled: HashSet<u64>,
@@ -436,9 +463,14 @@ struct ComputeState<E: StageExecutor> {
 }
 
 impl<E: StageExecutor> ComputeState<E> {
-    fn new(executor: E, cfg: WorkerRuntimeConfig) -> Self {
+    fn new(
+        executor: E,
+        reload: Option<ExecutorReloadFactory<E>>,
+        cfg: WorkerRuntimeConfig,
+    ) -> Self {
         Self {
             executor,
+            reload,
             cfg,
             active_requests: HashMap::new(),
             cancelled: HashSet::new(),
@@ -458,13 +490,14 @@ impl<E: StageExecutor> ComputeState<E> {
 
 fn compute_loop<E: StageExecutor>(
     executor: E,
+    reload: Option<ExecutorReloadFactory<E>>,
     in_rx: Receiver<InboundMsg>,
     out_tx: SyncSender<OutboundMsg>,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     cfg: WorkerRuntimeConfig,
 ) -> anyhow::Result<()> {
-    let mut st = ComputeState::new(executor, cfg);
+    let mut st = ComputeState::new(executor, reload, cfg);
     while !stop.load(Ordering::Relaxed) {
         let Some(msg) = recv_inbound(&in_rx, &shared) else {
             break;
@@ -585,10 +618,7 @@ fn handle_control<E: StageExecutor>(
             generation: _,
             range,
         } => {
-            validate_assignment(&st.cfg, &st.executor, &model_id, &range)?;
-            st.assigned_model = Some(model_id.clone());
-            st.assigned_range = Some(range.clone());
-            shared.set_assignment(model_id, range);
+            apply_assignment(st, shared, model_id, range)?;
             Ok(())
         }
         ControlMsg::Error { code, message } => {
@@ -608,9 +638,8 @@ fn handle_control<E: StageExecutor>(
     }
 }
 
-fn validate_assignment<E: StageExecutor>(
+fn validate_assignment_policy(
     cfg: &WorkerRuntimeConfig,
-    executor: &E,
     model_id: &str,
     range: &LayerRange,
 ) -> anyhow::Result<()> {
@@ -631,15 +660,74 @@ fn validate_assignment<E: StageExecutor>(
             range.end
         );
     }
+    ensure!(range.end > range.start, "assignment range must be non-empty");
+    Ok(())
+}
+
+fn executor_compatible_with_assignment<E: StageExecutor>(executor: &E, range: &LayerRange) -> bool {
     let ex_range = executor.range();
-    ensure!(
-        ex_range.start <= range.start && ex_range.end >= range.end,
-        "executor range {}..{} incompatible with assignment {}..{}",
-        ex_range.start,
-        ex_range.end,
-        range.start,
-        range.end
-    );
+    ex_range.start <= range.start && ex_range.end >= range.end
+}
+
+fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>) -> anyhow::Result<()> {
+    let ids: Vec<u64> = st.active_requests.keys().copied().collect();
+    for request_id in ids {
+        let _ = st.executor.cancel(request_id);
+        st.active_requests.remove(&request_id);
+        st.cancelled.remove(&request_id);
+    }
+    st.executor.reset()?;
+    Ok(())
+}
+
+fn apply_assignment<E: StageExecutor>(
+    st: &mut ComputeState<E>,
+    shared: &Shared,
+    model_id: String,
+    range: LayerRange,
+) -> anyhow::Result<()> {
+    validate_assignment_policy(&st.cfg, &model_id, &range)?;
+    let current_range = st.executor.range();
+    if current_range != range {
+        let compatible = executor_compatible_with_assignment(&st.executor, &range);
+        ensure!(
+            st.reload.is_some(),
+            "{}",
+            if compatible {
+                format!(
+                    "assignment range {}..{} differs from executor range {}..{} and no reload factory configured",
+                    range.start, range.end, current_range.start, current_range.end
+                )
+            } else {
+                format!(
+                    "executor range {}..{} incompatible with assignment {}..{} and no reload factory configured",
+                    current_range.start, current_range.end, range.start, range.end
+                )
+            }
+        );
+        clear_active_requests_at_boundary(st)?;
+        let factory = st.reload.as_mut().expect("reload factory checked above");
+        let mut new_executor = factory(range.clone()).with_context(|| {
+            format!("reload executor for assignment {}..{}", range.start, range.end)
+        })?;
+        let new_range = new_executor.range();
+        ensure!(
+            new_range == range,
+            "reloaded executor range {}..{} does not match assignment {}..{}",
+            new_range.start,
+            new_range.end,
+            range.start,
+            range.end
+        );
+        new_executor.reset()?;
+        st.executor = new_executor;
+    } else if !st.active_requests.is_empty() && st.assigned_range.as_ref() != Some(&range) {
+        clear_active_requests_at_boundary(st)?;
+    }
+    st.assigned_model = Some(model_id.clone());
+    st.assigned_range = Some(range.clone());
+    shared.set_assignment(model_id, range);
+    shared.set_executor_stats(st.executor.stats());
     Ok(())
 }
 
@@ -1219,6 +1307,131 @@ mod tests {
         let snap = handle.stats();
         assert!(snap.inbound_queue_depth <= 1);
         assert!(snap.outbound_queue_depth <= 1);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    fn loopback_worker_reloadable(
+        initial: MockExecutor,
+        factory: ExecutorReloadFactory<MockExecutor>,
+        mut cfg: WorkerRuntimeConfig,
+    ) -> (FramedConnection, WorkerHandle) {
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_cfg = cfg.clone();
+        let jh = thread::spawn(move || {
+            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: "worker".to_string(),
+                models: vec!["m".to_string()],
+                max_frame_len: 64 * 1024 * 1024,
+            };
+            let expect = HandshakeExpect::default();
+            let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
+            spawn_worker_with_factory(conn, initial, Some(factory), server_cfg).expect("spawn worker")
+        });
+
+        let mut client = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let hello = HelloParams {
+            node_id: "head".to_string(),
+            models: vec!["m".to_string()],
+            max_frame_len: 64 * 1024 * 1024,
+        };
+        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let handle = jh.join().expect("join");
+        (client, handle)
+    }
+
+    #[test]
+    fn worker_reassignment_reloads_executor_at_request_boundary() {
+        let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let factory: ExecutorReloadFactory<MockExecutor> = Box::new(move |range| {
+            reloads2.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(MockExecutor::new(range))
+        });
+        let mut cfg = test_cfg("wr");
+        cfg.expected_range = None;
+        let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
+
+        let assign1 = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign1");
+        head.write_frame(&assign1).expect("write assign1");
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        let assign2 = Frame::control(
+            0,
+            2,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 2,
+                range: LayerRange { start: 2, end: 4 },
+            },
+        )
+        .expect("assign2");
+        head.write_frame(&assign2).expect("write assign2");
+
+        let meta = ActivationMeta {
+            model_id: "m".to_string(),
+            session_id: 1,
+            layer_start: 2,
+            layer_end: 2,
+            nt: 1,
+            pos: 0,
+            rope_offset: 0,
+            n_embd: 4,
+            dtype: DType::F32,
+        };
+        let mut data = Vec::new();
+        for v in [0.1f32, 0.2, 0.3, 0.4] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let act = Frame::activation(11, 0, meta, data).expect("activation");
+        head.write_frame(&act).expect("write activation");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut got_error = None;
+        let mut got_activation = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            match f {
+                Frame::Activation { header, meta, .. } if header.request_id == 11 => {
+                    assert_eq!(meta.layer_start, 2);
+                    got_activation = true;
+                    break;
+                }
+                Frame::Control {
+                    msg: ControlMsg::Error { message, .. },
+                    ..
+                } => {
+                    got_error = Some(message);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_error.is_none(), "unexpected error: {:?}", got_error);
+        assert!(got_activation, "expected activation after reassignment");
+        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        let snap = handle.stats();
+        assert_eq!(snap.assigned_range, Some(LayerRange { start: 2, end: 4 }));
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);

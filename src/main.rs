@@ -323,6 +323,9 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+type LocalReloadFactory<'a> =
+    Box<dyn FnMut(rusting_strata::net::protocol::LayerRange) -> anyhow::Result<Box<dyn rusting_strata::net::executor::StageExecutor + 'a>> + 'a>;
+
 struct DistributedRunner<'a> {
     model: &'a Model<'a>,
     local: Box<dyn rusting_strata::net::executor::StageExecutor + 'a>,
@@ -340,6 +343,8 @@ struct DistributedRunner<'a> {
     scheduler_node_id: String,
     scheduler_local_range: std::ops::Range<u32>,
     network_stats: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    local_reload: Option<LocalReloadFactory<'a>>,
+    assignment_generation: u64,
 }
 
 impl<'a> DistributedRunner<'a> {
@@ -350,8 +355,8 @@ impl<'a> DistributedRunner<'a> {
 
     fn evaluate_scheduler_boundary(&mut self, request_id: u64) {
         let Some(scheduler) = self.scheduler.as_mut() else { return; };
-        let Some(remote) = self.remote.as_ref() else { return; };
-        let head_stats = remote.stats();
+        if self.remote.is_none() { return; }
+        let head_stats = self.remote.as_ref().unwrap().stats();
         let mut nodes = head_stats.scheduler_samples();
         nodes.push(rusting_strata::net::scheduler::SchedulerNodeSample {
             node_id: self.scheduler_node_id.clone(),
@@ -370,13 +375,9 @@ impl<'a> DistributedRunner<'a> {
         };
         match scheduler.evaluate(&input, std::time::Instant::now()) {
             Ok(decision) => {
-                let repartition = if decision.has_changes() {
-                    "deferred_request_boundary_only"
-                } else {
-                    "none"
-                };
+                let mut repartition = if decision.has_changes() { "pending" } else { "none" };
                 say!(
-                    "distributed scheduler: request_id={} model={} node={} range={}..{} triggers={} capacity_updates={} repartition={} provisional={}",
+                    "distributed scheduler: request_id={} model={} node={} range={}..{} triggers={} capacity_updates={} provisional={}",
                     request_id,
                     self.scheduler_model_id,
                     self.scheduler_node_id,
@@ -384,7 +385,6 @@ impl<'a> DistributedRunner<'a> {
                     self.scheduler_local_range.end,
                     decision.triggers.len(),
                     decision.capacity_updates.len(),
-                    repartition,
                     decision.provisional_bootstrap
                 );
                 for t in &decision.triggers {
@@ -410,12 +410,7 @@ impl<'a> DistributedRunner<'a> {
                     );
                 }
                 if decision.has_changes() {
-                    say!(
-                        "distributed scheduler: request_id={} model={} repartition decision deferred (request-boundary hook, no live range reload/repartition in Phase 6A); target_assignments={}",
-                        request_id,
-                        self.scheduler_model_id,
-                        decision.target_assignments.len()
-                    );
+                    repartition = self.apply_scheduler_decision(request_id, &decision);
                 }
                 let snap = serde_json::json!({
                     "model_id": self.scheduler_model_id,
@@ -427,8 +422,9 @@ impl<'a> DistributedRunner<'a> {
                     "provisional_bootstrap": decision.provisional_bootstrap,
                     "triggers": decision.triggers.len(),
                     "capacity_updates": decision.capacity_updates.len(),
+                    "assignments": self.scheduler_assignments.iter().map(|a| serde_json::json!({"node_id": a.node_id, "rank": a.rank, "start": a.layers.start, "end": a.layers.end})).collect::<Vec<_>>(),
                     "target_assignments": decision.target_assignments.iter().map(|a| serde_json::json!({"node_id": a.node_id, "rank": a.rank, "start": a.layers.start, "end": a.layers.end})).collect::<Vec<_>>(),
-                    "peers": head_stats.peers.iter().map(|p| serde_json::json!({"node_id": p.node_id, "address": p.address, "connected": p.connected, "range": p.range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})), "queue_depth": p.outbound_queue_depth, "bytes_sent": p.link.bytes_sent, "bytes_received": p.link.bytes_received, "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0), "loss_ppm": p.link.loss_ppm, "last_error": p.link.last_error})).collect::<Vec<_>>(),
+                    "peers": self.remote.as_ref().map(|r| r.stats()).unwrap_or_default().peers.iter().map(|p| serde_json::json!({"node_id": p.node_id, "address": p.address, "connected": p.connected, "range": p.range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})), "queue_depth": p.outbound_queue_depth, "bytes_sent": p.link.bytes_sent, "bytes_received": p.link.bytes_received, "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0), "loss_ppm": p.link.loss_ppm, "last_error": p.link.last_error})).collect::<Vec<_>>(),
                 });
                 *self.network_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
             }
@@ -442,15 +438,262 @@ impl<'a> DistributedRunner<'a> {
         }
     }
 
+    fn apply_scheduler_decision(
+        &mut self,
+        request_id: u64,
+        decision: &rusting_strata::net::scheduler::SchedulerDecision,
+    ) -> &'static str {
+        let target = &decision.target_assignments;
+        if let Err(e) = rusting_strata::net::partition::validate_contiguous_assignments(target, self.total_layers) {
+            say!(
+                "distributed scheduler: request_id={} model={} invalid target assignments: {e:#}",
+                request_id,
+                self.scheduler_model_id
+            );
+            return "invalid_target";
+        }
+
+        let expected_nodes: std::collections::BTreeSet<String> =
+            self.scheduler_assignments.iter().map(|a| a.node_id.clone()).collect();
+        let mut target_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for a in target {
+            target_nodes.insert(a.node_id.clone());
+        }
+        if expected_nodes != target_nodes {
+            say!(
+                "distributed scheduler: request_id={} model={} target membership mismatch: expected {:?}, got {:?}",
+                request_id,
+                self.scheduler_model_id,
+                expected_nodes,
+                target_nodes
+            );
+            return "membership_mismatch";
+        }
+
+        let Some(local_a) = target.iter().find(|a| a.node_id == self.scheduler_node_id).cloned() else {
+            say!(
+                "distributed scheduler: request_id={} model={} target missing local node {}",
+                request_id,
+                self.scheduler_model_id,
+                self.scheduler_node_id
+            );
+            return "missing_local_node";
+        };
+        if local_a.rank != 0 || local_a.layers.start != 0 {
+            say!(
+                "distributed scheduler: request_id={} model={} local node must be rank 0 at layer 0, got rank={} range={}..{}",
+                request_id,
+                self.scheduler_model_id,
+                local_a.rank,
+                local_a.layers.start,
+                local_a.layers.end
+            );
+            return "invalid_local_rank";
+        }
+
+        let mut remote_target: Vec<rusting_strata::net::partition::Assignment> = target
+            .iter()
+            .filter(|a| a.node_id != self.scheduler_node_id)
+            .cloned()
+            .collect();
+        remote_target.sort_by_key(|a| a.rank);
+        for (i, a) in remote_target.iter_mut().enumerate() {
+            let expected_rank = (i as u32) + 1;
+            if a.rank != expected_rank {
+                say!(
+                    "distributed scheduler: request_id={} model={} unexpected remote rank {} for node {} (expected {})",
+                    request_id,
+                    self.scheduler_model_id,
+                    a.rank,
+                    a.node_id,
+                    expected_rank
+                );
+                return "invalid_remote_rank";
+            }
+        }
+        if remote_target.is_empty() {
+            if local_a.layers.end != self.total_layers {
+                say!(
+                    "distributed scheduler: request_id={} model={} single-node target does not cover total layers",
+                    request_id,
+                    self.scheduler_model_id
+                );
+                return "invalid_target";
+            }
+        } else {
+            if remote_target[0].layers.start != local_a.layers.end {
+                say!(
+                    "distributed scheduler: request_id={} model={} gap between local end {} and remote start {}",
+                    request_id,
+                    self.scheduler_model_id,
+                    local_a.layers.end,
+                    remote_target[0].layers.start
+                );
+                return "invalid_target";
+            }
+            if remote_target.last().unwrap().layers.end != self.total_layers {
+                say!(
+                    "distributed scheduler: request_id={} model={} remote target does not end at total_layers",
+                    request_id,
+                    self.scheduler_model_id
+                );
+                return "invalid_target";
+            }
+        }
+
+        let local_changed = local_a.layers != self.scheduler_local_range;
+        let current_remote: Vec<(String, std::ops::Range<u32>)> = self
+            .scheduler_assignments
+            .iter()
+            .filter(|a| a.node_id != self.scheduler_node_id)
+            .map(|a| (a.node_id.clone(), a.layers.clone()))
+            .collect();
+        let target_remote_cmp: Vec<(String, std::ops::Range<u32>)> = remote_target
+            .iter()
+            .map(|a| (a.node_id.clone(), a.layers.clone()))
+            .collect();
+        let remote_changed = current_remote != target_remote_cmp;
+
+        if !local_changed && !remote_changed {
+            return "none";
+        }
+
+        let mut new_local: Option<Box<dyn rusting_strata::net::executor::StageExecutor + 'a>> = None;
+        if local_changed {
+            let mut reload = self.local_reload.take();
+            let built = if let Some(factory) = reload.as_mut() {
+                let lr = rusting_strata::net::protocol::LayerRange {
+                    start: local_a.layers.start,
+                    end: local_a.layers.end,
+                };
+                factory(lr)
+            } else {
+                Err(anyhow::anyhow!("no local reload factory configured"))
+            };
+            self.local_reload = reload;
+            match built {
+                Ok(mut exec) => {
+                    if let Err(e) = exec.reset() {
+                        say!(
+                            "distributed scheduler: request_id={} model={} local reload reset failed for {}..{}: {e:#}",
+                            request_id,
+                            self.scheduler_model_id,
+                            local_a.layers.start,
+                            local_a.layers.end
+                        );
+                        return "local_reload_failed";
+                    }
+                    new_local = Some(exec);
+                }
+                Err(e) => {
+                    say!(
+                        "distributed scheduler: request_id={} model={} local reload failed for {}..{}: {e:#}",
+                        request_id,
+                        self.scheduler_model_id,
+                        local_a.layers.start,
+                        local_a.layers.end
+                    );
+                    return "local_reload_failed";
+                }
+            }
+        }
+
+        let mut remote_apply_ok = true;
+        let mut remote_generation = self.assignment_generation;
+        if remote_changed {
+            let Some(remote) = self.remote.as_ref() else {
+                say!(
+                    "distributed scheduler: request_id={} model={} remote change requested but no remote runtime",
+                    request_id,
+                    self.scheduler_model_id
+                );
+                return "remote_unavailable";
+            };
+            let mut hr_assignments = Vec::with_capacity(remote_target.len());
+            for (i, a) in remote_target.iter().enumerate() {
+                hr_assignments.push(rusting_strata::net::partition::Assignment {
+                    node_id: a.node_id.clone(),
+                    rank: i as u32,
+                    layers: a.layers.clone(),
+                });
+            }
+            remote_generation = self.assignment_generation.saturating_add(1).max(1);
+            if let Err(e) = remote.apply_assignments(hr_assignments, remote_generation) {
+                say!(
+                    "distributed scheduler: request_id={} model={} remote apply_assignments failed (keeping old assignments): {e:#}",
+                    request_id,
+                    self.scheduler_model_id
+                );
+                remote_apply_ok = false;
+            }
+        }
+
+        if !remote_apply_ok {
+            return "remote_apply_failed";
+        }
+
+        if let Some(exec) = new_local {
+            self.local = exec;
+            self.scheduler_local_range = local_a.layers.clone();
+        }
+        if remote_changed {
+            self.assignment_generation = remote_generation;
+        }
+
+        let mut new_assignments = Vec::with_capacity(target.len());
+        new_assignments.push(rusting_strata::net::partition::Assignment {
+            node_id: local_a.node_id.clone(),
+            rank: 0,
+            layers: local_a.layers.clone(),
+        });
+        for (i, a) in remote_target.iter().enumerate() {
+            new_assignments.push(rusting_strata::net::partition::Assignment {
+                node_id: a.node_id.clone(),
+                rank: (i as u32) + 1,
+                layers: a.layers.clone(),
+            });
+        }
+        if remote_changed || local_changed {
+            // If remote apply was not requested but local changed, keep remote assignments as-is.
+            if remote_changed {
+                self.scheduler_assignments = new_assignments;
+            } else {
+                if let Some(first) = self.scheduler_assignments.first_mut() {
+                    first.layers = local_a.layers.clone();
+                }
+                self.scheduler_local_range = local_a.layers.clone();
+            }
+        }
+
+        if local_changed {
+            say!(
+                "distributed scheduler: request_id={} model={} local range reloaded to {}..{} at request boundary",
+                request_id,
+                self.scheduler_model_id,
+                self.scheduler_local_range.start,
+                self.scheduler_local_range.end
+            );
+        }
+        if remote_changed {
+            say!(
+                "distributed scheduler: request_id={} model={} remote assignments applied generation={}",
+                request_id,
+                self.scheduler_model_id,
+                self.assignment_generation
+            );
+        }
+        "applied"
+    }
+
     fn begin(&mut self) -> anyhow::Result<u64> {
         let rid = self.next_request_id();
         self.pos = 0;
         self.seq = 0;
         self.next_seq = 1;
         self.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.evaluate_scheduler_boundary(rid);
         self.local.reset()?;
         self.local.begin_request(rid)?;
-        self.evaluate_scheduler_boundary(rid);
         Ok(rid)
     }
 
@@ -2549,7 +2792,7 @@ fn run_worker(
     use rusting_strata::net::transport::{
         FramedConnection, HandshakeExpect, HelloParams, accept, bind_listener, server_handshake,
     };
-    use rusting_strata::net::worker::{WorkerRuntimeConfig, spawn_worker};
+    use rusting_strata::net::worker::{WorkerRuntimeConfig, spawn_worker_with_factory};
 
     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
     if engine.llama_numerics {
@@ -2647,7 +2890,7 @@ fn run_worker(
     rt_cfg.inbound_cap = 2;
     rt_cfg.outbound_cap = 2;
     rt_cfg.allowed_models = cluster.models.iter().map(|m| m.model_id.clone()).collect();
-    rt_cfg.expected_range = Some(range.clone());
+    rt_cfg.expected_range = None;
 
     let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
     let local_hello = HelloParams {
@@ -2707,6 +2950,48 @@ fn run_worker(
                     range.start, range.end
                 )
             })?;
+            let reload_engine = engine.clone();
+            let reload_unsupported = unsupported_reason.clone();
+            let reload_vram_margin = vram_margin;
+            let reload_k = k;
+            let reload_ns = ns;
+            let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<GpuRangeExecutor<'static>> =
+                Box::new(move |new_range: rusting_strata::net::protocol::LayerRange| {
+                    anyhow::ensure!(
+                        new_range.end > new_range.start && new_range.end <= total_layers,
+                        "invalid worker reload range {}..{} for {} layers",
+                        new_range.start,
+                        new_range.end,
+                        total_layers
+                    );
+                    if let Some(reason) = &reload_unsupported {
+                        say!("warning: GPU range executor reload may not support {reason}; attempting load");
+                    }
+                    let bk = backend::open_all(reload_engine.backend.as_deref(), &reload_engine.device)
+                        .context("open GPU backend for worker reload")?;
+                    anyhow::ensure!(
+                        bk.len() == 1,
+                        "worker GPU executor reload currently supports a single device; got {} devices",
+                        bk.len()
+                    );
+                    let gpu = bk.into_iter().next().unwrap();
+                    GpuRangeExecutor::load_range(
+                        m,
+                        gpu,
+                        reload_engine.ctx,
+                        reload_engine.chunk(),
+                        reload_vram_margin,
+                        reload_k,
+                        new_range.start as usize..new_range.end as usize,
+                        reload_ns,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to reload GPU range executor for layers {}..{}",
+                            new_range.start, new_range.end
+                        )
+                    })
+                });
             say!("worker runtime: listening on {addr}, waiting for head connection (GPU executor)");
             let (stream, peer_addr) = accept(&listener, &cluster.transport)?;
             say!("worker: accepted connection from {peer_addr}");
@@ -2714,7 +2999,8 @@ fn run_worker(
             let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
                 .with_context(|| format!("handshake failed from {peer_addr}"))?;
             say!("worker: handshake ok with {} ({})", peer.node_id, peer_addr);
-            let handle = spawn_worker(conn, exec, rt_cfg).context("spawn worker runtime")?;
+            let handle = spawn_worker_with_factory(conn, exec, Some(reload_factory), rt_cfg)
+                .context("spawn worker runtime")?;
             let res = handle.join();
             match res {
                 Ok(()) => say!("worker: connection from {} closed", peer.node_id),
@@ -2744,6 +3030,34 @@ fn run_worker(
     }
     let exec = CpuRangeExecutor::new(m, range.clone(), mem_budget)
         .with_context(|| format!("failed to create CPU range executor for {}..{}", range.start, range.end))?;
+    let reload_engine = engine.clone();
+    let reload_unsupported = unsupported_reason.clone();
+    let reload_mem_budget = mem_budget;
+    let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<CpuRangeExecutor<'static>> =
+        Box::new(move |new_range: rusting_strata::net::protocol::LayerRange| {
+            anyhow::ensure!(
+                new_range.end > new_range.start && new_range.end <= total_layers,
+                "invalid worker reload range {}..{} for {} layers",
+                new_range.start,
+                new_range.end,
+                total_layers
+            );
+            if let Some(reason) = &reload_unsupported {
+                anyhow::bail!(
+                    "CPU range executor reload unsupported for {reason}; cannot reload worker range"
+                );
+            }
+            let cpu_threads = reload_engine.threads.or(physical_cores());
+            if let Some(n) = cpu_threads {
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+            }
+            CpuRangeExecutor::new(m, new_range.clone(), reload_mem_budget).with_context(|| {
+                format!(
+                    "failed to reload CPU range executor for layers {}..{}",
+                    new_range.start, new_range.end
+                )
+            })
+        });
     say!(
         "worker backend: cpu threads {} mem_budget_mb {}",
         cpu_threads.map_or_else(|| "all".to_string(), |n| n.to_string()),
@@ -2756,7 +3070,8 @@ fn run_worker(
     let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
         .with_context(|| format!("handshake failed from {peer_addr}"))?;
     say!("worker: handshake ok with {} ({})", peer.node_id, peer_addr);
-    let handle = spawn_worker(conn, exec, rt_cfg).context("spawn worker runtime")?;
+    let handle = spawn_worker_with_factory(conn, exec, Some(reload_factory), rt_cfg)
+        .context("spawn worker runtime")?;
     let res = handle.join();
     match res {
         Ok(()) => say!("worker: connection from {} closed", peer.node_id),
@@ -7585,6 +7900,7 @@ fn build_distributed_runner<'a>(
             layers: a.layers.clone(),
         });
     }
+    let assignment_generation = 1u64;
     let remote = if remote_assignments.is_empty() {
         None
     } else {
@@ -7592,6 +7908,7 @@ fn build_distributed_runner<'a>(
         hr_cfg.max_active_requests = 64;
         hr_cfg.event_cap = 256;
         hr_cfg.inbound_cap = 256;
+        hr_cfg.assignment_generation = assignment_generation;
         Some(HeadRuntime::connect_with_assignments(
             cluster,
             hr_cfg,
@@ -7603,6 +7920,77 @@ fn build_distributed_runner<'a>(
     let scheduler = remote
         .as_ref()
         .map(|_| rusting_strata::net::scheduler::Scheduler::new(cluster.scheduler.clone()));
+
+    let reload_engine = engine.clone();
+    let reload_unsupported = unsupported_reason.clone();
+    let reload_mem_budget = mem_budget;
+    let reload_want_gpu = want_gpu;
+    let local_reload: Option<LocalReloadFactory<'a>> = Some(Box::new(move |range: LayerRange| {
+        anyhow::ensure!(
+            range.end > range.start && range.end <= total_layers,
+            "invalid local reload range {}..{} for {} layers",
+            range.start,
+            range.end,
+            total_layers
+        );
+        if reload_want_gpu {
+            if let Some(reason) = &reload_unsupported {
+                say!("warning: distributed GPU executor reload may not support {reason}; attempting load");
+            }
+            match backend::open_all(reload_engine.backend.as_deref(), &reload_engine.device) {
+                Ok(bk) => {
+                    anyhow::ensure!(
+                        bk.len() == 1,
+                        "distributed GPU executor reload currently supports a single device; got {} devices",
+                        bk.len()
+                    );
+                    let margins = vram_margins(&reload_engine.vram_margin, &reload_engine.device)?;
+                    let vram_margin = margins.get(0).copied().unwrap_or(512) << 20;
+                    let gpu = bk.into_iter().next().unwrap();
+                    let exec = rusting_strata::net::gpu_executor::GpuRangeExecutor::load_range(
+                        m,
+                        gpu,
+                        reload_engine.ctx,
+                        reload_engine.chunk(),
+                        vram_margin,
+                        reload_engine.mtp(),
+                        range.start as usize..range.end as usize,
+                        1,
+                    )
+                    .with_context(|| format!("failed to reload distributed GPU range executor for layers {}..{}", range.start, range.end))?;
+                    Ok(Box::new(exec))
+                }
+                Err(e) => {
+                    say!("no GPU backend available ({e:#}); falling back to CPU executor for distributed local reload");
+                    if let Some(reason) = &reload_unsupported {
+                        anyhow::bail!("CPU range executor reload unsupported for {reason}; cannot reload distributed local range");
+                    }
+                    let cpu_threads = reload_engine.threads.or(physical_cores());
+                    if let Some(n) = cpu_threads {
+                        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                    }
+                    Ok(Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+                        m,
+                        range.clone(),
+                        reload_mem_budget,
+                    )?))
+                }
+            }
+        } else {
+            if let Some(reason) = &reload_unsupported {
+                anyhow::bail!("CPU range executor reload unsupported for {reason}; cannot reload distributed local range");
+            }
+            let cpu_threads = reload_engine.threads.or(physical_cores());
+            if let Some(n) = cpu_threads {
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+            }
+            Ok(Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+                m,
+                range.clone(),
+                reload_mem_budget,
+            )?))
+        }
+    }));
 
     say!(
         "distributed serve: model {} local {}..{} / {} remote_nodes {}",
@@ -7631,6 +8019,8 @@ fn build_distributed_runner<'a>(
         scheduler_node_id: node_id.to_string(),
         scheduler_local_range: local_a.layers.clone(),
         network_stats: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        local_reload,
+        assignment_generation,
     })
 }
 

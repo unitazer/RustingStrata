@@ -312,6 +312,26 @@ impl HeadRuntime {
             })
     }
 
+    /// Applies new contiguous assignments to connected fixed peers at request boundary.
+    /// Broadcasts Assignment frames and updates router/stats mappings. Fails if active
+    /// requests are in flight or membership changes.
+    pub fn apply_assignments(&self, assignments: Vec<Assignment>, generation: u64) -> anyhow::Result<()> {
+        ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
+        let (tx, rx) = sync_channel(1);
+        self.submit_tx
+            .try_send(SubmitCmd::ApplyAssignments {
+                assignments,
+                generation,
+                resp: tx,
+            })
+            .map_err(|e| match e {
+                TrySendError::Full(_) => anyhow!("head submit queue full"),
+                TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+            })?;
+        rx.recv()
+            .map_err(|_| anyhow!("head router dropped assignment response"))?
+    }
+
     pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
         let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(timeout) {
@@ -385,7 +405,15 @@ fn join_thread(j: JoinHandle<anyhow::Result<()>>, first_err: &mut Option<anyhow:
 #[derive(Debug)]
 enum SubmitCmd {
     Submit(BoundaryBatch),
-    Cancel { request_id: u64, reason: Option<String> },
+    Cancel {
+        request_id: u64,
+        reason: Option<String>,
+    },
+    ApplyAssignments {
+        assignments: Vec<Assignment>,
+        generation: u64,
+        resp: SyncSender<anyhow::Result<()>>,
+    },
     Shutdown,
 }
 
@@ -735,7 +763,7 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
     let mut cancelled: HashSet<u64> = HashSet::new();
     let mut ping_nonce: u64 = 1;
     let mut last_ping = Instant::now();
-    let rank_by_node: HashMap<String, usize> = st
+    let mut rank_by_node: HashMap<String, usize> = st
         .ordered_nodes
         .iter()
         .enumerate()
@@ -749,7 +777,7 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
         loop {
             match st.submit_rx.try_recv() {
                 Ok(cmd) => {
-                    if handle_submit_cmd(cmd, &mut st, &mut active, &mut cancelled, &rank_by_node)? {
+                    if handle_submit_cmd(cmd, &mut st, &mut active, &mut cancelled, &mut rank_by_node)? {
                         return Ok(());
                     }
                 }
@@ -786,7 +814,7 @@ fn handle_submit_cmd(
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
     cancelled: &mut HashSet<u64>,
-    rank_by_node: &HashMap<String, usize>,
+    rank_by_node: &mut HashMap<String, usize>,
 ) -> anyhow::Result<bool> {
     match cmd {
         SubmitCmd::Shutdown => {
@@ -795,6 +823,15 @@ fn handle_submit_cmd(
         }
         SubmitCmd::Cancel { request_id, reason } => {
             handle_cancel(request_id, reason, st, active, cancelled, rank_by_node)?;
+            Ok(false)
+        }
+        SubmitCmd::ApplyAssignments {
+            assignments,
+            generation,
+            resp,
+        } => {
+            let r = handle_apply_assignments(st, active, rank_by_node, assignments, generation);
+            let _ = resp.send(r);
             Ok(false)
         }
         SubmitCmd::Submit(batch) => {
@@ -849,6 +886,82 @@ fn handle_submit(
     send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, rank0, frame, &st.stop)?;
     entry.next_seq = entry.next_seq.saturating_add(1);
     entry.last_stage = 0;
+    Ok(())
+}
+
+fn handle_apply_assignments(
+    st: &mut RouterState,
+    active: &HashMap<u64, ActiveRequest>,
+    rank_by_node: &mut HashMap<String, usize>,
+    assignments: Vec<Assignment>,
+    generation: u64,
+) -> anyhow::Result<()> {
+    ensure!(
+        active.is_empty(),
+        "cannot apply assignments while requests are active (request boundary required)"
+    );
+    validate_contiguous_assignments(&assignments, st.n_layer)
+        .context("invalid contiguous assignments")?;
+    let new_nodes: HashSet<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
+    let cur_nodes: HashSet<String> = st.peer_senders.keys().cloned().collect();
+    ensure!(
+        new_nodes == cur_nodes,
+        "dynamic membership changes are not supported"
+    );
+
+    for a in &assignments {
+        let frame = Frame::control(
+            CONTROL_REQUEST_ID,
+            0,
+            ControlMsg::Assignment {
+                model_id: st.model_id.clone(),
+                generation,
+                range: LayerRange {
+                    start: a.layers.start,
+                    end: a.layers.end,
+                },
+            },
+        )
+        .context("encode reassignment")?;
+        let sender = st
+            .peer_senders
+            .get(&a.node_id)
+            .ok_or_else(|| anyhow!("missing sender for node {}", a.node_id))?;
+        send_peer_frame(
+            &sender.tx,
+            &sender.outbound_depth,
+            &st.stats,
+            &a.node_id,
+            frame,
+            &st.stop,
+        )
+        .with_context(|| format!("send reassignment to {}", a.node_id))?;
+    }
+
+    let mut new_ordered = Vec::with_capacity(assignments.len());
+    for a in &assignments {
+        let sender = st
+            .peer_senders
+            .get_mut(&a.node_id)
+            .ok_or_else(|| anyhow!("missing peer sender for assignment node {}", a.node_id))?;
+        sender.range = a.layers.start..a.layers.end;
+        new_ordered.push(a.node_id.clone());
+    }
+    st.ordered_nodes = new_ordered;
+    rank_by_node.clear();
+    for (i, n) in st.ordered_nodes.iter().enumerate() {
+        rank_by_node.insert(n.clone(), i);
+    }
+    let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+    for a in &assignments {
+        if let Some(p) = stats.peers.get_mut(&a.node_id) {
+            p.assigned_model = Some(st.model_id.clone());
+            p.range = Some(LayerRange {
+                start: a.layers.start,
+                end: a.layers.end,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1242,7 +1355,7 @@ mod tests {
     use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor};
     use crate::net::protocol::LayerRange;
     use crate::net::transport::{accept, bind_listener, server_handshake, HandshakeExpect, HelloParams};
-    use crate::net::worker::{spawn_worker, WorkerRuntimeConfig};
+    use crate::net::worker::{spawn_worker, spawn_worker_with_factory, ExecutorReloadFactory, WorkerRuntimeConfig};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
@@ -1509,6 +1622,89 @@ mod tests {
             }
         }
         assert!(saw_error, "expected propagated error");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
+    }
+
+    fn spawn_test_worker_reloadable(
+        node_id: &str,
+        model_id: &str,
+        initial_range: LayerRange,
+    ) -> SpawnedWorker {
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let nid = node_id.to_string();
+        let mid = model_id.to_string();
+        let jh = thread::spawn(move || -> anyhow::Result<crate::net::worker::WorkerHandle> {
+            let (stream, _) = accept(&listener, &TransportConfig::default())?;
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: nid.clone(),
+                models: vec![mid.clone()],
+                max_frame_len: 64 * 1024 * 1024,
+            };
+            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
+            let mut cfg = WorkerRuntimeConfig::new(nid);
+            cfg.allowed_models = vec![mid];
+            let initial = MockExecutor::new(initial_range);
+            let factory: ExecutorReloadFactory<MockExecutor> =
+                Box::new(move |range| Ok(MockExecutor::new(range)));
+            spawn_worker_with_factory(conn, initial, Some(factory), cfg)
+        });
+        SpawnedWorker { addr, join: jh }
+    }
+
+    #[test]
+    fn head_apply_assignments_repartitions_at_request_boundary() {
+        let w0 = spawn_test_worker_reloadable("w0", "m", LayerRange { start: 0, end: 2 });
+        let w1 = spawn_test_worker_reloadable("w1", "m", LayerRange { start: 2, end: 4 });
+        let cluster = make_cluster(
+            "m",
+            4,
+            &[
+                ("w0", &w0.addr, LayerRange { start: 0, end: 2 }),
+                ("w1", &w1.addr, LayerRange { start: 2, end: 4 }),
+            ],
+        );
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head"))
+            .expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        head.apply_assignments(
+            vec![
+                crate::net::partition::Assignment {
+                    node_id: "w0".to_string(),
+                    rank: 0,
+                    layers: 0..1,
+                },
+                crate::net::partition::Assignment {
+                    node_id: "w1".to_string(),
+                    rank: 1,
+                    layers: 1..4,
+                },
+            ],
+            2,
+        )
+        .expect("apply assignments");
+
+        let batch = BoundaryBatch::hidden(77, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch).expect("submit");
+        let out = recv_terminal(&head, 77);
+        assert_eq!(out.request_id, 77);
+        assert_eq!(out.layer_start, 1);
+        assert_eq!(out.layer_end, 4);
+
+        let stats = head.stats();
+        let p0 = stats.peers.iter().find(|p| p.node_id == "w0").expect("w0");
+        let p1 = stats.peers.iter().find(|p| p.node_id == "w1").expect("w1");
+        assert_eq!(p0.range, Some(LayerRange { start: 0, end: 1 }));
+        assert_eq!(p1.range, Some(LayerRange { start: 1, end: 4 }));
 
         head.shutdown();
         let _ = head.join();
