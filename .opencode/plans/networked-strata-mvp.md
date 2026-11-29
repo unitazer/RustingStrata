@@ -90,6 +90,12 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 - Avoid `tokio` runtime requirement; std networking works on Termux. Be careful with mmap/madvise/procfs availability on Android - provide fallbacks.
 - Document Termux build command/deps and known limitations (no GPU backend, limited RAM, process limits).
 
+### 6) PLE/engram table is node-local optional (required)
+- **Constraint:** PLE/engram table data may be absent on low-storage nodes (e.g., phone). Nodes lacking the table must never be assigned PLE-dependent math/layers/ranges.
+- **Capability advertisement:** config and handshake include explicit PLE capability (`has_ple_table`, table fingerprint/size/hash as applicable). Scheduler/partitioner treats PLE-dependent layers as constrained to capable nodes only.
+- **Boundary/state implications:** PLE embedding/input (`emb`) is generated on a PLE-capable node and transported in `BoundaryBatch` as already planned; downstream non-PLE layers can consume it without owning the table. PLE-stateful continuity (PLE ring/prev/history) must remain on nodes that own PLE-dependent ranges; repartition must not split PLE-stateful sequences across incapable nodes. If no capable node can host required PLE layers within memory/budget, startup/request fails with a clear error.
+- **Scheduler impact:** partition feasibility includes PLE capability; dynamic rebalancing may move only eligible layers to eligible nodes, preserving contiguous-range invariants where possible or using constrained contiguous segmentation rules (explicitly validated).
+
 ## Phased Steps / File-Level Work Items
 
 ### Phase 0 — Baseline inventory and design spikes
@@ -112,7 +118,7 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 - Fixed compact frame header: magic/version/kind/flags/request_id/seq/len/checksum optional.
 - Activation payload raw bytes (f16/f32), no serde.
 - Control payload bincode v2 serde.
-- Config supports multiple models, node classes, memory budgets, network hints, scheduler thresholds.
+- Config supports multiple models, node classes, memory budgets, network hints, scheduler thresholds, and node capabilities (including PLE/engram table presence).
 
 ### Phase 2 — Range executor abstraction (GPU + required CPU)
 **New files:**
@@ -152,8 +158,8 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 - `src/net/partition.rs` — contiguous range validation, bootstrap partition, incremental rebalance.
 
 **Work items:**
-- Bootstrap contiguous assignment from measured capabilities.
-- Continuous telemetry ingest; compute target assignments on interval.
+- Bootstrap contiguous assignment from measured capabilities, including PLE/engram capability constraints.
+- Continuous telemetry ingest; compute target assignments on interval; never assign PLE-dependent math/layers/ranges to nodes lacking the required table.
 - Apply between requests by default.
 - In-flight decode-step repartition: drain request to barrier, evaluate KV transfer vs recompute, execute move, resume. If cost/risk too high, defer to next request.
 - Memory-pressure trigger: if node residency/faults/RSS indicate squeeze, reduce owned range or evict/reload.
@@ -200,7 +206,8 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 6. **Termux portability (Medium):** GPU deps/procfs/madvise differences. *Mitigation:* feature-gate GPU backends, pure-Rust net/core, best-effort telemetry fallbacks, CI/job note for termux target build.
 7. **Correctness drift across heterogeneous executors (Medium):** CPU/GPU numeric differences. *Mitigation:* tolerance-aware golden tests, same model/quant/dtype constraints, explicit unsupported combinations.
 8. **Protocol/version churn (Medium):** multi-model evolution and future extensibility. *Mitigation:* versioned extensible schema, capability negotiation; keep runtime membership static to reduce complexity.
-9. **Rollback:** additive `src/net/*`, feature-gated CLI/network mode; default single-node behavior unchanged when network mode disabled.
+9. **PLE/engram capability routing (Medium/High):** PLE-dependent layers/state cannot be placed on nodes lacking the table; this constrains contiguous partitioning and rebalancing. *Mitigation:* explicit capability advertisement, feasibility checks, clear startup errors, and PLE-state continuity rules in scheduler/partitioner.
+10. **Rollback:** additive `src/net/*`, feature-gated CLI/network mode; default single-node behavior unchanged when network mode disabled.
 
 ## Testing & Verification Playbook
 
@@ -242,6 +249,7 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 - [ ] Memory pressure/mmap squeeze signals influence scheduling/repartition/reload decisions; main-PC interactive-use degradation is handled safely.
 - [ ] Networking stack is optimized for mixed 1GbE/WiFi: TCP tuning, raw-byte activation payloads, buffer pooling, bounded pipelining/backpressure, RTT/jitter/bandwidth estimation, WiFi-aware adaptation.
 - [ ] Protocol/config supports multiple models and static-run cluster membership (model IDs/fingerprints, fixed node set declared at startup/config; no runtime join/leave required).
+- [ ] PLE/engram table is node-local optional: nodes advertise PLE capability, and scheduler/partitioner never assign PLE-dependent math/layers/ranges to nodes without the required table; PLE `emb`/state continuity is preserved safely.
 - [ ] Head provides SSE `/v1/chat/completions` compatible with existing serve behavior for supported options; cancellation propagates cleanly.
 - [ ] Existing single-node CPU/GPU behavior remains functional when network mode is disabled.
 - [ ] Tests cover protocol/partition/scheduler correctness, CPU range executor golden parity, and env-gated distributed smoke/perf sanity checks.
