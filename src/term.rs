@@ -173,7 +173,16 @@ pub fn prompt() -> String { paint(out(), "1;36", "> ") }
 /// `eprintln!` for a status line, styled by [`term::status`](crate::term::status).
 #[macro_export]
 macro_rules! say {
-    ($($t:tt)*) => { eprintln!("{}", $crate::term::status(&format!($($t)*))) };
+    ($($t:tt)*) => {{
+        let __s = format!($($t)*);
+        if __s.starts_with("error:") {
+            ::tracing::error!("{}", __s);
+        } else if __s.starts_with("warning:") {
+            ::tracing::warn!("{}", __s);
+        } else {
+            ::tracing::info!("{}", __s);
+        }
+    }};
 }
 
 #[cfg(test)]

@@ -329,6 +329,9 @@ struct Hosting {
     /// `--kv`. Without it the endpoints answer 501.
     #[arg(long, value_name = "DIR")]
     slot_save_path: Option<PathBuf>,
+    /// Allow remote shutdown via HTTP POST /api/shutdown (and propagate to workers). Disabled by default.
+    #[arg(long, default_value_t = false)]
+    allow_remote_shutdown: bool,
 }
 
 type LocalReloadFactory<'a> =
@@ -2506,6 +2509,9 @@ enum Cmd {
         /// Networked cluster config (TOML or JSON).
         #[arg(long)]
         network_config: PathBuf,
+        /// Allow remote shutdown via HTTP POST /shutdown on the worker listen port. Disabled by default.
+        #[arg(long, default_value_t = false)]
+        allow_remote_shutdown: bool,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2725,7 +2731,20 @@ enum CalibrateSub {
     },
 }
 
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let mut filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+    if std::env::var("STRATA_NET_DEBUG").ok().as_deref() == Some("1") && !filter.contains("strata::net") {
+        filter = format!("{filter},strata::net=debug");
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(filter))
+        .with_target(false)
+        .try_init();
+}
+
 fn main() {
+    init_tracing();
     if let Err(e) = start() {
         say!("error: {e:#}");
         std::process::exit(1);
@@ -3142,11 +3161,75 @@ fn worker_validate_model_compat(
     Ok(())
 }
 
+fn maybe_handle_worker_remote_shutdown(
+    stream: &mut std::net::TcpStream,
+    allow_remote_shutdown: bool,
+) -> anyhow::Result<bool> {
+    if !allow_remote_shutdown {
+        return Ok(false);
+    }
+    let mut peek = [0u8; 8];
+    #[cfg(unix)]
+    let n = {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                peek.as_mut_ptr().cast(),
+                peek.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        }
+    };
+    #[cfg(not(unix))]
+    let n: isize = 0;
+    if n <= 0 {
+        return Ok(false);
+    }
+    let n = n as usize;
+    let head = &peek[..n];
+    let is_http = head.starts_with(b"POST ") || head.starts_with(b"GET ") || head.starts_with(b"PUT ");
+    if !is_http {
+        return Ok(false);
+    }
+    // Read enough to see request line/path; simple one-shot read.
+    stream.set_nonblocking(false).ok();
+    let mut buf = [0u8; 1024];
+    let read = std::io::Read::read(stream, &mut buf).unwrap_or(0);
+    let req = String::from_utf8_lossy(&buf[..read]);
+    let path = req
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("");
+    if path == "/shutdown" || path == "/api/shutdown" {
+        let body = r#"{"ok":true,"message":"worker shutting down"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = std::io::Write::write_all(stream, resp.as_bytes());
+        let _ = std::io::Write::flush(stream);
+        return Ok(true);
+    }
+    let body = r#"{"error":{"message":"not found","type":"not_found"}}"#;
+    let resp = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = std::io::Write::write_all(stream, resp.as_bytes());
+    let _ = std::io::Write::flush(stream);
+    Ok(true)
+}
+
 fn run_worker(
     model: PathBuf,
     addr: String,
     node_id: String,
     network_config: PathBuf,
+    allow_remote_shutdown: bool,
     engine: Engine,
 ) -> anyhow::Result<()> {
     use rusting_strata::net::config::{ClusterConfig, NodeRole};
@@ -3449,8 +3532,12 @@ fn run_worker(
             if rusting_strata::net::debug::enabled() {
                 say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
             }
-            let (stream, peer_addr) = accept(&listener, &cluster.transport)?;
+            let (mut stream, peer_addr) = accept(&listener, &cluster.transport)?;
             say!("worker: accepted connection from {peer_addr}");
+            if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)? {
+                say!("worker: remote shutdown requested; exiting");
+                return Ok(());
+            }
             if rusting_strata::net::debug::enabled() {
                 say!("net: connection open node={} peer={peer_addr}", node_id);
             }
@@ -3534,8 +3621,12 @@ fn run_worker(
     if rusting_strata::net::debug::enabled() {
         say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
     }
-    let (stream, peer_addr) = accept(&listener, &cluster.transport)?;
+    let (mut stream, peer_addr) = accept(&listener, &cluster.transport)?;
     say!("worker: accepted connection from {peer_addr}");
+    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)? {
+        say!("worker: remote shutdown requested; exiting");
+        return Ok(());
+    }
     if rusting_strata::net::debug::enabled() {
         say!("net: connection open node={} peer={peer_addr}", node_id);
     }
@@ -5313,6 +5404,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 alias: host.alias,
                 slot_dir: host.slot_save_path,
                 network: net.clone(),
+                allow_remote_shutdown: host.allow_remote_shutdown,
             };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
@@ -5431,10 +5523,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             addr,
             node_id,
             network_config,
+            allow_remote_shutdown,
             engine,
         } => {
             term::live(true);
-            run_worker(model, addr, node_id, network_config, engine)?;
+            run_worker(model, addr, node_id, network_config, allow_remote_shutdown, engine)?;
         }
     }
     Ok(())
@@ -7299,6 +7392,7 @@ struct Serving {
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
     network: Option<(rusting_strata::net::config::ClusterConfig, String)>,
+    allow_remote_shutdown: bool,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -9179,6 +9273,18 @@ fn handle(
                 "200 OK",
                 json!({"dir": s.dir, "models": models, "options": options}),
             )
+        }
+        ("POST", "/api/shutdown") => {
+            if !s.allow_remote_shutdown {
+                return send(
+                    &mut w,
+                    "403 Forbidden",
+                    json!({"error": {"message": "remote shutdown is disabled (start with --allow-remote-shutdown)", "type": "permission_error"}}),
+                );
+            }
+            say!("remote shutdown requested via /api/shutdown");
+            s.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            send(&mut w, "200 OK", json!({"ok": true, "message": "shutting down"}))
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {

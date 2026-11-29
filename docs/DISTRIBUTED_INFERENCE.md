@@ -232,3 +232,54 @@ With `STRATA_NET_DEBUG=1`, useful evidence includes:
 - [ ] Chat completion returns without distributed error.
 - [ ] Head logs show activation tx/rx and terminal for request seq steps.
 - [ ] Worker logs show compute start/end and activation tx for same request.
+
+## Remote Shutdown / Pull-Run Loop
+
+Start head/worker with `--allow-remote-shutdown` to allow clean remote stop:
+
+```bash
+# worker
+STRATA_NET_DEBUG=1 ./target/release/rustingstrata worker \
+  --model /path/to/model.gguf \
+  --addr 192.168.1.39:9101 --node-id marvin \
+  --network-config /path/to/cluster.toml \
+  --allow-remote-shutdown
+
+# head
+STRATA_NET_DEBUG=1 ./target/release/rustingstrata serve \
+  --model /path/to/model.gguf \
+  --addr 127.0.0.1:8080 --node-id laptop \
+  --network-config /path/to/cluster.toml \
+  --parallel 2 \
+  --allow-remote-shutdown
+```
+
+Shutdown endpoints:
+
+- Head: `POST /api/shutdown` (returns 200, head exits; worker session closes)
+- Worker: `POST /shutdown` or `POST /api/shutdown` on the worker listen port (before handshake)
+
+Example pull-run loop on a worker machine:
+
+```bash
+while true; do
+  git pull --ff-only unitazer main || sleep 5
+  cargo run --release --locked -- worker \
+    --model /home/marvin/strata-stuff/qwen38fn/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-Q2_0-00001-of-00002.gguf \
+    --addr 192.168.1.39:9101 --node-id marvin \
+    --network-config /home/marvin/strata-stuff/cluster.toml \
+    --allow-remote-shutdown || true
+  sleep 1
+done
+```
+
+Stop remotely:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/shutdown   # head
+curl -X POST http://192.168.1.39:9101/shutdown    # worker
+```
+
+## Logging
+
+Logging uses `tracing`/`tracing-subscriber`. Control with `RUST_LOG` (default `info`). `STRATA_NET_DEBUG=1` enables `strata::net=debug` for detailed network logs.
