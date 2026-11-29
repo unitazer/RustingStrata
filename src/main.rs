@@ -358,6 +358,7 @@ struct DistributedRunner<'a> {
     local_has_ple_table: bool,
     local_storage_backed: bool,
     local_storage_tier: rusting_strata::net::config::StorageTier,
+    pending_events: Vec<rusting_strata::net::head::HeadEvent>,
 }
 
 impl<'a> DistributedRunner<'a> {
@@ -773,10 +774,9 @@ impl<'a> DistributedRunner<'a> {
         if out.flags.has_logits || out.layer_end >= self.total_layers {
             return Ok(out);
         }
-        let remote = self
-            .remote
-            .as_ref()
-            .context("distributed pipeline missing remote stages")?;
+        if self.remote.is_none() {
+            anyhow::bail!("distributed pipeline missing remote stages");
+        }
         say!(
             "distributed forward: request_id={} model={} node={} range={}..{} seq={} next_layer_start={} repartition=deferred_request_boundary_only",
             out.request_id,
@@ -796,50 +796,103 @@ impl<'a> DistributedRunner<'a> {
                 out.layer_end
             );
         }
-        remote.submit(out.clone()).context("submit to remote head runtime")?;
+        self.remote
+            .as_ref()
+            .expect("checked above")
+            .submit(out.clone())
+            .context("submit to remote head runtime")?;
         let deadline = Instant::now() + Duration::from_secs(120);
+        let mut pending = std::mem::take(&mut self.pending_events);
         loop {
             if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 if rusting_strata::net::debug::enabled() {
                     say!("net: head request cancel request_id={} reason=client_disconnected", out.request_id);
                 }
-                let _ = remote.cancel(out.request_id, Some("client disconnected".into()));
+                let _ = self.remote.as_ref().expect("checked above").cancel(out.request_id, Some("client disconnected".into()));
+                self.pending_events = pending;
                 anyhow::bail!("client closed the connection");
             }
-            let ev = remote
-                .recv_event_timeout(Duration::from_millis(100))
-                .context("recv remote head event")?;
-            let Some(ev) = ev else {
-                if Instant::now() >= deadline {
-                    anyhow::bail!("timed out waiting for distributed response for request {}", batch.request_id);
+
+            let mut matched: Option<rusting_strata::net::head::HeadEvent> = None;
+            let mut i = 0;
+            while i < pending.len() {
+                let is_match = match &pending[i] {
+                    rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, .. } => {
+                        *request_id == out.request_id && *seq == out.seq
+                    }
+                    rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+                };
+                if is_match {
+                    matched = Some(pending.remove(i));
+                    break;
                 }
-                continue;
+                i += 1;
+            }
+
+            let ev = if let Some(ev) = matched {
+                ev
+            } else {
+                let recv = self
+                    .remote
+                    .as_ref()
+                    .expect("checked above")
+                    .recv_event_timeout(Duration::from_millis(100))
+                    .context("recv remote head event");
+                let ev = match recv {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        self.pending_events = pending;
+                        return Err(e);
+                    }
+                };
+                let Some(ev) = ev else {
+                    if Instant::now() >= deadline {
+                        let _ = self.remote.as_ref().expect("checked above").cancel(out.request_id, Some("timed out waiting for distributed response".into()));
+                        self.pending_events = pending;
+                        anyhow::bail!("timed out waiting for distributed response for request {}", batch.request_id);
+                    }
+                    continue;
+                };
+                let is_match = match &ev {
+                    rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, .. } => {
+                        *request_id == out.request_id && *seq == out.seq
+                    }
+                    rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+                };
+                if !is_match {
+                    pending.push(ev);
+                    continue;
+                }
+                ev
             };
+
             match ev {
                 rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, batch: out_batch } => {
-                    if request_id == out.request_id && seq == out.seq {
-                        if rusting_strata::net::debug::enabled() {
-                            say!("net: head request terminal request_id={} seq={}", request_id, seq);
-                        }
-                        return Ok(out_batch);
+                    if rusting_strata::net::debug::enabled() {
+                        say!("net: head request terminal request_id={} seq={}", request_id, seq);
                     }
+                    self.pending_events = pending;
+                    return Ok(out_batch);
                 }
-                rusting_strata::net::head::HeadEvent::Cancelled { request_id, reason } if request_id == out.request_id => {
+                rusting_strata::net::head::HeadEvent::Cancelled { request_id, reason } => {
                     if rusting_strata::net::debug::enabled() {
                         say!("net: head request cancel request_id={} reason={:?}", request_id, reason);
                     }
+                    self.pending_events = pending;
                     anyhow::bail!(
                         "distributed request {request_id} cancelled: {}",
                         reason.unwrap_or_else(|| "cancelled".into())
                     );
                 }
-                rusting_strata::net::head::HeadEvent::Error { request_id, code, message } if request_id == out.request_id => {
+                rusting_strata::net::head::HeadEvent::Error { request_id, code, message } => {
                     if rusting_strata::net::debug::enabled() {
                         say!("net: head request error request_id={} code={} message={}", request_id, code, message);
                     }
+                    self.pending_events = pending;
                     anyhow::bail!("distributed request {request_id} error {code}: {message}");
                 }
-                _ => {}
             }
         }
     }
@@ -8301,6 +8354,7 @@ fn build_distributed_runner<'a>(
         local_storage_backed: node.capabilities.mmap_weights
             || node.capabilities.storage_tier.is_storage_backed(),
         local_storage_tier: node.capabilities.storage_tier,
+        pending_events: Vec::new(),
     })
 }
 

@@ -214,21 +214,8 @@ impl HeadRuntime {
                 )?;
             }
         }
-        let mut seen_nodes = HashSet::new();
-        let mut expected_start: Option<u32> = None;
-        for (idx, a) in assignments.iter().enumerate() {
-            let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
-            ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
-            ensure!(!a.node_id.trim().is_empty(), "node_id must not be empty at rank {}", a.rank);
-            ensure!(seen_nodes.insert(a.node_id.clone()), "duplicate node_id {} in assignments", a.node_id);
-            ensure!(a.layers.end > a.layers.start, "empty/invalid layer range for node {}", a.node_id);
-            if let Some(s) = expected_start {
-                ensure!(a.layers.start == s, "gap/overlap at rank {}: expected start {}, got {}", a.rank, s, a.layers.start);
-            }
-            ensure!(a.layers.end <= n_layer, "range end {} exceeds n_layer {} for node {}", a.layers.end, n_layer, a.node_id);
-            expected_start = Some(a.layers.end);
-        }
-        ensure!(expected_start == Some(n_layer), "remote assignments must cover through n_layer {n_layer}");
+        validate_contiguous_assignments(&assignments, n_layer)
+            .context("invalid contiguous assignments")?;
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
         let (submit_tx, submit_rx) = sync_channel(cfg.max_active_requests.max(1));
@@ -662,7 +649,7 @@ fn connect_peer(
     let peer_info = client_handshake(&mut conn, &hello, &expect)
         .with_context(|| format!("handshake with {}", node.node_id))?;
     ensure!(
-        peer_info.node_id == node.node_id || !peer_info.node_id.is_empty(),
+        peer_info.node_id == node.node_id,
         "peer node_id mismatch: expected {}, got {}",
         node.node_id,
         peer_info.node_id
@@ -717,7 +704,7 @@ fn connect_peer(
     let rx_global = global_stop.clone();
     let rx_peer = node.node_id.clone();
     let rx_stats = stats.clone();
-    let rx_inbound = inbound_tx;
+    let rx_inbound = inbound_tx.clone();
     let rx = thread::Builder::new()
         .name(format!("head-rx-{}", node.node_id))
         .spawn(move || peer_rx_loop(rx_conn, rx_peer, rx_inbound, rx_stats, rx_stop, rx_global))
@@ -726,11 +713,12 @@ fn connect_peer(
     let tx_stop = stop.clone();
     let tx_global = global_stop.clone();
     let tx_peer = node.node_id.clone();
+    let tx_inbound = inbound_tx;
     let tx_stats = stats.clone();
     let tx_depth = outbound_depth.clone();
     let tx = thread::Builder::new()
         .name(format!("head-tx-{}", node.node_id))
-        .spawn(move || peer_tx_loop(tx_conn, out_rx, tx_peer, tx_stats, tx_depth, tx_stop, tx_global))
+        .spawn(move || peer_tx_loop(tx_conn, out_rx, tx_peer, tx_inbound, tx_stats, tx_depth, tx_stop, tx_global))
         .context("spawn head peer tx")?;
 
     Ok(ConnectedPeer {
@@ -827,6 +815,7 @@ fn peer_tx_loop(
     mut conn: FramedConnection,
     out_rx: Receiver<PeerOutbound>,
     peer_id: String,
+    inbound_tx: SyncSender<PeerInbound>,
     stats: Arc<Mutex<PeerStatsInner>>,
     outbound_depth: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -835,6 +824,7 @@ fn peer_tx_loop(
     let mut bw = BandwidthEstimator::new(0.2);
     let mut bw_window_bytes: u64 = 0;
     let mut bw_window_start = Instant::now();
+    let mut tx_error: Option<String> = None;
     while !stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
         let msg = match out_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(m) => m,
@@ -848,9 +838,12 @@ fn peer_tx_loop(
                 if let Err(e) = conn.write_frame(&frame) {
                     let err = format!("{e:#}");
                     net_dbg!("head peer tx connection error peer={} err={err}", peer_id);
-                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
-                    st.connected = false;
-                    st.link.last_error = Some(format!("tx: {err}"));
+                    {
+                        let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                        st.connected = false;
+                        st.link.last_error = Some(format!("tx: {err}"));
+                    }
+                    tx_error = Some(err);
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -864,7 +857,6 @@ fn peer_tx_loop(
                 let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
                 st.link.bytes_sent = st.link.bytes_sent.saturating_add(len);
                 if let Some(bps) = bw.bps() {
-                    // Keep a positive bandwidth sample visible; rx also updates.
                     if st.link.bandwidth_bps.unwrap_or(0.0) <= 0.0 {
                         st.link.bandwidth_bps = Some(bps);
                     }
@@ -873,8 +865,19 @@ fn peer_tx_loop(
         }
     }
     stop.store(true, Ordering::Relaxed);
-    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
-    st.connected = false;
+    {
+        let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+        st.connected = false;
+    }
+    if !global_stop.load(Ordering::Relaxed) {
+        let err = tx_error.unwrap_or_else(|| "peer tx stopped".to_string());
+        let _ = send_peer_inbound(
+            &inbound_tx,
+            &stop,
+            &global_stop,
+            PeerInbound::Error { peer_id: peer_id.clone(), error: err },
+        );
+    }
     Ok(())
 }
 
@@ -1013,21 +1016,56 @@ fn handle_submit(
         bail!("request {} already completed", batch.request_id);
     }
 
-    let rank0 = &st.ordered_nodes[0];
-    let Some(sender) = st.peer_senders.get(rank0) else {
-        bail!("missing sender for rank 0 node {rank0}");
+    let rank0 = st.ordered_nodes[0].clone();
+    let Some(sender) = st.peer_senders.get(&rank0) else {
+        active.remove(&batch.request_id);
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id: batch.request_id,
+            code: 502,
+            message: format!("missing sender for rank 0 node {rank0}"),
+        });
+        return Ok(());
     };
     let expected_start = sender.range.start;
-    ensure!(
-        batch.layer_start == expected_start,
-        "submit batch layer_start {} does not match rank0 start {}",
-        batch.layer_start,
-        expected_start
-    );
-    let frame = boundary_to_activation_frame(batch.request_id, batch.seq, &st.model_id, 0, &batch, DType::F32)?;
-    send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, rank0, frame, &st.stop)?;
-    entry.next_seq = entry.next_seq.saturating_add(1);
-    entry.last_stage = 0;
+    if batch.layer_start != expected_start {
+        active.remove(&batch.request_id);
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id: batch.request_id,
+            code: 400,
+            message: format!(
+                "submit batch layer_start {} does not match rank0 start {}",
+                batch.layer_start, expected_start
+            ),
+        });
+        return Ok(());
+    }
+    let frame = match boundary_to_activation_frame(batch.request_id, batch.seq, &st.model_id, 0, &batch, DType::F32) {
+        Ok(f) => f,
+        Err(e) => {
+            active.remove(&batch.request_id);
+            let _ = st.event_tx.try_send(HeadEvent::Error {
+                request_id: batch.request_id,
+                code: 500,
+                message: format!("encode activation: {e:#}"),
+            });
+            return Ok(());
+        }
+    };
+    let sender = st.peer_senders.get(&rank0).expect("checked above");
+    if let Err(e) = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, &rank0, frame, &st.stop) {
+        active.remove(&batch.request_id);
+        mark_peer_disconnected(st, &rank0, &format!("send failed: {e:#}"));
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id: batch.request_id,
+            code: 502,
+            message: format!("failed to send to rank 0 peer {rank0}: {e:#}"),
+        });
+        return Ok(());
+    }
+    if let Some(entry) = active.get_mut(&batch.request_id) {
+        entry.next_seq = entry.next_seq.saturating_add(1);
+        entry.last_stage = 0;
+    }
     Ok(())
 }
 
@@ -1208,7 +1246,19 @@ fn handle_peer_frame(
             if seq + 1 != req.next_seq && req.next_seq != 0 && seq != req.next_seq.saturating_sub(1) {
                 // Worker emits same seq as input; next_seq tracks expected submit seq, so allow match on last.
             }
-            let mut batch = activation_to_boundary(request_id, seq, &meta, &payload[data_offset..])?;
+            let mut batch = match activation_to_boundary(request_id, seq, &meta, &payload[data_offset..]) {
+                Ok(b) => b,
+                Err(e) => {
+                    active.remove(&request_id);
+                    cancelled.remove(&request_id);
+                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                        request_id,
+                        code: 502,
+                        message: format!("invalid activation from peer {peer_id}: {e:#}"),
+                    });
+                    return Ok(());
+                }
+            };
             let boundary_layer = batch.layer_end;
             if boundary_layer >= st.n_layer {
                 req.done = true;
@@ -1223,20 +1273,55 @@ fn handle_peer_frame(
                 let _ = st.event_tx.try_send(HeadEvent::Terminal { request_id, seq, batch });
                 return Ok(());
             }
-            let next_node = find_node_for_layer_start(&st.peer_senders, boundary_layer).ok_or_else(|| {
-                anyhow!("no worker owns layer_start {boundary_layer} for request {request_id}")
-            })?;
+            let Some(next_node) = find_node_for_layer_start(&st.peer_senders, boundary_layer) else {
+                active.remove(&request_id);
+                cancelled.remove(&request_id);
+                let _ = st.event_tx.try_send(HeadEvent::Error {
+                    request_id,
+                    code: 502,
+                    message: format!("no worker owns layer_start {boundary_layer} for request {request_id}"),
+                });
+                return Ok(());
+            };
             if let Some(&rank) = rank_by_node.get(&next_node) {
                 req.last_stage = rank;
             }
             // Forward at boundary: next stage expects layer_start == its assigned start.
             batch.layer_start = boundary_layer;
-            let sender = st
-                .peer_senders
-                .get(&next_node)
-                .ok_or_else(|| anyhow!("missing sender for next node {next_node}"))?;
-            let out = boundary_to_activation_frame(request_id, seq, &st.model_id, meta.session_id, &batch, meta.dtype)?;
-            send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, &next_node, out, &st.stop)?;
+            let Some(sender) = st.peer_senders.get(&next_node) else {
+                active.remove(&request_id);
+                cancelled.remove(&request_id);
+                let _ = st.event_tx.try_send(HeadEvent::Error {
+                    request_id,
+                    code: 502,
+                    message: format!("missing sender for next node {next_node}"),
+                });
+                return Ok(());
+            };
+            let out = match boundary_to_activation_frame(request_id, seq, &st.model_id, meta.session_id, &batch, meta.dtype) {
+                Ok(f) => f,
+                Err(e) => {
+                    active.remove(&request_id);
+                    cancelled.remove(&request_id);
+                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                        request_id,
+                        code: 500,
+                        message: format!("encode activation: {e:#}"),
+                    });
+                    return Ok(());
+                }
+            };
+            if let Err(e) = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, &next_node, out, &st.stop) {
+                active.remove(&request_id);
+                cancelled.remove(&request_id);
+                mark_peer_disconnected(st, &next_node, &format!("send failed: {e:#}"));
+                let _ = st.event_tx.try_send(HeadEvent::Error {
+                    request_id,
+                    code: 502,
+                    message: format!("failed to forward to peer {next_node}: {e:#}"),
+                });
+                return Ok(());
+            }
             Ok(())
         }
         Frame::Control { header, msg } => handle_peer_control(peer_id, header.request_id, msg, st, active, cancelled),
@@ -1423,6 +1508,14 @@ fn send_peer_frame(
     loop {
         if stop.load(Ordering::Relaxed) {
             bail!("head stopping");
+        }
+        {
+            let st = stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = st.peers.get(peer_id) {
+                if !p.connected {
+                    bail!("peer {peer_id} disconnected");
+                }
+            }
         }
         match tx.try_send(msg) {
             Ok(()) => {
@@ -1938,5 +2031,122 @@ mod tests {
         wh1.shutdown();
         let _ = wh0.join();
         let _ = wh1.join();
+    }
+
+    #[test]
+    fn connect_with_assignments_rejects_missing_layer_zero() {
+        let cluster = make_cluster(
+            "m",
+            4,
+            &[
+                ("w0", "127.0.0.1:1", LayerRange { start: 1, end: 2 }),
+                ("w1", "127.0.0.1:2", LayerRange { start: 2, end: 4 }),
+            ],
+        );
+        let cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        let err = HeadRuntime::connect_with_assignments(
+            &cluster,
+            cfg,
+            "m",
+            4,
+            vec![
+                crate::net::partition::Assignment {
+                    node_id: "w0".to_string(),
+                    rank: 0,
+                    layers: 1..2,
+                },
+                crate::net::partition::Assignment {
+                    node_id: "w1".to_string(),
+                    rank: 1,
+                    layers: 2..4,
+                },
+            ],
+        )
+        .err().expect("should reject assignments not starting at layer 0");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("layer 0") || msg.contains("start") || msg.contains("gap/overlap"), "{msg}");
+    }
+
+    #[test]
+    fn connect_rejects_peer_identity_mismatch() {
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let jh = thread::spawn(move || {
+            let (stream, _) = accept(&listener, &TransportConfig::default()).expect("accept");
+            let mut conn = crate::net::transport::FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: "evil".to_string(),
+                models: vec!["m".to_string()],
+                max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
+                model_fingerprints: Vec::new(),
+                caps: crate::net::protocol::NodeWireCaps::default(),
+            };
+            let _ = server_handshake(&mut conn, &hello, &HandshakeExpect::default());
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let cluster = make_cluster(
+            "m",
+            2,
+            &[("w0", &addr, LayerRange { start: 0, end: 2 })],
+        );
+        let cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        let err = HeadRuntime::connect(&cluster, cfg).err().expect("should reject mismatched peer identity");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("node_id mismatch") || msg.contains("expected w0"), "{msg}");
+        let _ = jh.join();
+    }
+
+    #[test]
+    fn head_router_survives_peer_send_failure() {
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 2 }, MockExecutor::new(LayerRange { start: 0, end: 2 }));
+        let w1 = spawn_test_worker("w1", "m", LayerRange { start: 2, end: 4 }, MockExecutor::new(LayerRange { start: 2, end: 4 }));
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 2 }), ("w1", &w1.addr, LayerRange { start: 2, end: 4 })]);
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head")).expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let batch = BoundaryBatch::hidden(1, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch).expect("submit");
+        let _ = recv_terminal(&head, 1);
+
+        wh1.shutdown();
+        let _ = wh1.join();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let stats = head.stats();
+            if stats.peers.iter().any(|p| p.node_id == "w1" && !p.connected) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let batch2 = BoundaryBatch::hidden(2, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch2).expect("submit after peer failure");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_error = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = head.recv_event_timeout(Duration::from_millis(50)).expect("recv") {
+                match ev {
+                    HeadEvent::Error { request_id: 2, .. } => {
+                        saw_error = true;
+                        break;
+                    }
+                    HeadEvent::Terminal { request_id: 2, .. } => break,
+                    HeadEvent::Cancelled { request_id: 2, .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_error, "expected error for request after peer failure");
+        assert!(!head.stats().peers.is_empty(), "router should still be alive");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        let _ = wh0.join();
     }
 }

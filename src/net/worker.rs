@@ -539,6 +539,16 @@ fn compute_loop<E: StageExecutor>(
                     if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
                         let msg = format!("{e:#}");
                         shared.record_error(format!("compute: {msg}"));
+                        let active_ids: Vec<u64> = st.active_requests.keys().copied().collect();
+                        for rid in active_ids {
+                            let _ = st.executor.cancel(rid);
+                            st.active_requests.remove(&rid);
+                            st.cancelled.remove(&rid);
+                        }
+                        if req_id != 0 {
+                            st.cancelled.remove(&req_id);
+                        }
+                        let _ = st.executor.reset();
                         let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                     }
                     shared.set_executor_stats(st.executor.stats());
@@ -916,6 +926,17 @@ fn handle_activation<E: StageExecutor>(
             let _ = st.executor.cancel(old);
             st.active_requests.remove(&old);
             st.cancelled.remove(&old);
+            let frame = Frame::control(
+                old,
+                st.alloc_control_seq(),
+                ControlMsg::Cancel {
+                    request_id: old,
+                    reason: Some(format!("superseded by request {request_id}")),
+                },
+            )
+            .context("encode superseded cancel")?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(frame))
+                .map_err(|_| anyhow!("outbound queue closed"))?;
         }
         st.executor.begin_request(request_id)?;
     }
@@ -1711,6 +1732,202 @@ mod tests {
         assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
         let snap = handle.stats();
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 2, end: 4 }));
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[derive(Debug)]
+    struct FailOnceExecutor {
+        range: LayerRange,
+        active: Option<u64>,
+        fail_decode_remaining: usize,
+        stats: ExecutorStats,
+    }
+
+    impl FailOnceExecutor {
+        fn new(range: LayerRange, fail_decode_remaining: usize) -> Self {
+            Self {
+                range,
+                active: None,
+                fail_decode_remaining,
+                stats: ExecutorStats::default(),
+            }
+        }
+    }
+
+    impl StageExecutor for FailOnceExecutor {
+        fn range(&self) -> LayerRange {
+            self.range.clone()
+        }
+        fn begin_request(&mut self, request_id: u64) -> anyhow::Result<()> {
+            self.active = Some(request_id);
+            self.stats.requests_started += 1;
+            Ok(())
+        }
+        fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
+            ensure!(self.active == Some(batch.request_id), "no active request for import");
+            Ok(())
+        }
+        fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
+            ensure!(self.active.is_some(), "no active request");
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn decode_step(&mut self) -> anyhow::Result<()> {
+            ensure!(self.active.is_some(), "no active request");
+            if self.fail_decode_remaining > 0 {
+                self.fail_decode_remaining -= 1;
+                bail!("mock decode failure");
+            }
+            self.stats.steps_run += 1;
+            Ok(())
+        }
+        fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
+            ensure!(self.active == Some(request_id), "request mismatch on export");
+            Ok(BoundaryBatch::hidden(
+                request_id,
+                seq,
+                1,
+                0,
+                4,
+                self.range.clone(),
+                vec![1.0, 2.0, 3.0, 4.0],
+            ))
+        }
+        fn cancel(&mut self, request_id: u64) -> anyhow::Result<()> {
+            if self.active == Some(request_id) {
+                self.active = None;
+                self.stats.requests_cancelled += 1;
+            }
+            Ok(())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            self.active = None;
+            Ok(())
+        }
+        fn stats(&self) -> ExecutorStats {
+            self.stats.clone()
+        }
+    }
+
+    #[test]
+    fn worker_recovers_after_compute_failure() {
+        let exec = FailOnceExecutor::new(LayerRange { start: 0, end: 2 }, 1);
+        let mut cfg = test_cfg("w-recover");
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        cfg.allowed_models = vec!["m".to_string()];
+        let server_cfg = cfg.clone();
+        let jh = thread::spawn(move || {
+            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: "worker".to_string(),
+                models: vec!["m".to_string()],
+                max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
+                model_fingerprints: Vec::new(),
+                caps: crate::net::protocol::NodeWireCaps::default(),
+            };
+            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default()).expect("handshake");
+            spawn_worker(conn, exec, server_cfg).expect("spawn worker")
+        });
+
+        let mut head = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let hello = HelloParams {
+            node_id: "head".to_string(),
+            models: vec!["m".to_string()],
+            max_frame_len: 64 * 1024 * 1024,
+            has_ple_table: false,
+            model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
+        };
+        let _peer = client_handshake(&mut head, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let handle = jh.join().expect("join");
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 9, 0, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control { msg: ControlMsg::Error { code, message }, .. } = f {
+                assert_eq!(code, 500);
+                assert!(message.contains("mock decode failure"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected error frame");
+
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_superseded_request_notifies_head() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.decode_delay_ms = 50;
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w-supersede"));
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 1, 0, 0);
+        send_activation(&mut head, 2, 0, 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_superseded = false;
+        let mut saw_req2 = false;
+        while std::time::Instant::now() < deadline && !(saw_superseded && saw_req2) {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            match f {
+                Frame::Control { msg: ControlMsg::Cancel { request_id, reason }, .. } if request_id == 1 => {
+                    let reason = reason.unwrap_or_default();
+                    assert!(reason.contains("superseded"), "{reason}");
+                    saw_superseded = true;
+                }
+                Frame::Activation { header, .. } if header.request_id == 2 => {
+                    saw_req2 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_superseded, "expected superseded cancel for request 1");
+        assert!(saw_req2, "expected activation for request 2");
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
