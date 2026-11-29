@@ -50,6 +50,9 @@ pub struct BoundaryBatch {
     pub layer_start: u32,
     pub n_embd: u32,
     pub flags: BoundaryFlags,
+    /// Greedy draft tokens proposed by terminal stage (MTP/spec). Empty when none.
+    #[serde(default)]
+    pub draft_tokens: Vec<u32>,
 }
 
 impl Default for BoundaryBatch {
@@ -68,6 +71,7 @@ impl Default for BoundaryBatch {
             layer_start: 0,
             n_embd: 0,
             flags: BoundaryFlags::default(),
+            draft_tokens: Vec::new(),
         }
     }
 }
@@ -249,6 +253,21 @@ pub trait StageExecutor: Send {
 
     /// Return current lightweight stats.
     fn stats(&self) -> ExecutorStats;
+
+    /// Greedy draft tokens proposed after last terminal decode (MTP/spec). Default: none.
+    fn take_draft_tokens(&mut self) -> Vec<u32> { Vec::new() }
+
+    /// Set number of draft tokens to propose on terminal decode. Default: ignore.
+    fn set_mtp_draft_n(&mut self, _n: usize) {}
+
+    /// Save rollback point for speculative verification. Default: unsupported.
+    fn save_rollback(&mut self) -> anyhow::Result<()> { bail!("rollback not supported for this executor") }
+
+    /// Restore rollback point after speculative mismatch. Default: unsupported.
+    fn restore_rollback(&mut self) -> anyhow::Result<()> { bail!("rollback not supported for this executor") }
+
+    /// Discard rollback point after speculative accept. Default: no-op.
+    fn clear_rollback(&mut self) {}
 }
 
 #[cfg(test)]

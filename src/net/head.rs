@@ -218,7 +218,7 @@ pub struct HeadRuntime {
     submit_tx: SyncSender<SubmitCmd>,
     stats: Arc<Mutex<HeadStatsInner>>,
     router: Option<JoinHandle<anyhow::Result<()>>>,
-    peers: Vec<PeerRuntime>,
+    peers: Arc<Mutex<Vec<PeerRuntime>>>,
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
     trusted_ple_nodes: BTreeSet<String>,
@@ -317,7 +317,7 @@ impl HeadRuntime {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(HeadStatsInner::new(cfg.node_id.clone())));
 
-        let mut peers = Vec::with_capacity(assignments.len());
+        let peers_arc: Arc<Mutex<Vec<PeerRuntime>>> = Arc::new(Mutex::new(Vec::with_capacity(assignments.len())));
         let mut peer_senders: HashMap<String, PeerSender> = HashMap::new();
         let mut assignment_by_node: HashMap<String, Assignment> = HashMap::new();
         for a in &assignments {
@@ -380,10 +380,8 @@ impl HeadRuntime {
                     },
                 );
             }
-            peers.push(peer.runtime);
+            peers_arc.lock().unwrap().push(peer.runtime);
         }
-        drop(inbound_tx);
-
         let router_stop = stop.clone();
         let router_stats = stats.clone();
         let router_cfg = cfg.clone();
@@ -392,6 +390,11 @@ impl HeadRuntime {
         let model_id_for_router = model_id.clone();
         let router_stash = event_stash.clone();
         let router_stash_overflow = Arc::new(AtomicBool::new(false));
+        let cluster_owned = cluster.clone();
+        let peers_for_router = peers_arc.clone();
+        let inbound_for_router = inbound_tx.clone();
+        let submit_for_router = submit_tx.clone();
+        drop(inbound_tx);
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
             .spawn(move || {
@@ -409,6 +412,12 @@ impl HeadRuntime {
                     n_layer,
                     max_active_requests: router_cfg.max_active_requests.max(1),
                     ping_interval_ms: router_cfg.ping_interval_ms,
+                    cluster: cluster_owned,
+                    model_fingerprints: router_cfg.model_fingerprints.clone(),
+                    assignment_generation: router_cfg.assignment_generation,
+                    peer_runtimes: peers_for_router,
+                    inbound_tx: inbound_for_router,
+                    submit_tx: submit_for_router,
                 })
             })
             .context("spawn head router thread")?;
@@ -439,7 +448,7 @@ impl HeadRuntime {
             submit_tx,
             stats,
             router: Some(router),
-            peers,
+            peers: peers_arc,
             ple_layers,
             require_rank0_ple,
             trusted_ple_nodes,
@@ -478,6 +487,31 @@ impl HeadRuntime {
             })
     }
 
+    pub fn save_rollback(&self, request_id: u64) -> anyhow::Result<()> {
+        let (tx, rx) = sync_channel(1);
+        self.submit_tx.try_send(SubmitCmd::SaveRollback { request_id, resp: tx }).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow!("head submit queue full"),
+            TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+        })?;
+        rx.recv().map_err(|_| anyhow!("head router dropped rollback response"))?
+    }
+
+    pub fn restore_rollback(&self, request_id: u64) -> anyhow::Result<()> {
+        let (tx, rx) = sync_channel(1);
+        self.submit_tx.try_send(SubmitCmd::RestoreRollback { request_id, resp: tx }).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow!("head submit queue full"),
+            TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+        })?;
+        rx.recv().map_err(|_| anyhow!("head router dropped rollback response"))?
+    }
+
+    pub fn clear_rollback(&self, request_id: u64) -> anyhow::Result<()> {
+        self.submit_tx.try_send(SubmitCmd::ClearRollback { request_id }).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow!("head submit queue full"),
+            TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+        })
+    }
+
     /// Applies new contiguous assignments to connected fixed peers at request boundary.
     /// Broadcasts Assignment frames and updates router/stats mappings. Fails if active
     /// requests are in flight or membership changes.
@@ -502,6 +536,16 @@ impl HeadRuntime {
             })?;
         rx.recv()
             .map_err(|_| anyhow!("head router dropped assignment response"))?
+    }
+
+    pub fn add_peer(&self, node: crate::net::config::NodeConfig, assignment: Assignment) -> anyhow::Result<()> {
+        ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
+        let (tx, rx) = sync_channel(1);
+        self.submit_tx.try_send(SubmitCmd::AddPeer { node, assignment, resp: tx }).map_err(|e| match e {
+            TrySendError::Full(_) => anyhow!("head submit queue full"),
+            TrySendError::Disconnected(_) => anyhow!("head router stopped"),
+        })?;
+        rx.recv().map_err(|_| anyhow!("head router dropped add_peer response"))?
     }
 
     pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
@@ -637,7 +681,8 @@ impl HeadRuntime {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.submit_tx.try_send(SubmitCmd::Shutdown);
-        for p in &self.peers {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for p in peers.iter() {
             p.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -648,7 +693,8 @@ impl HeadRuntime {
         if let Some(j) = self.router.take() {
             join_thread(j, &mut first_err);
         }
-        for mut p in self.peers.drain(..) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect::<Vec<_>>();
+        for mut p in peers.drain(..) {
             if let Some(j) = p.rx.take() {
                 join_thread(j, &mut first_err);
             }
@@ -682,17 +728,33 @@ fn join_thread(j: JoinHandle<anyhow::Result<()>>, first_err: &mut Option<anyhow:
     }
 }
 
-#[derive(Debug)]
 enum SubmitCmd {
     Submit(BoundaryBatch),
     Cancel {
         request_id: u64,
         reason: Option<String>,
     },
+    SaveRollback { request_id: u64, resp: SyncSender<anyhow::Result<()>> },
+    RestoreRollback { request_id: u64, resp: SyncSender<anyhow::Result<()>> },
+    ClearRollback { request_id: u64 },
     ApplyAssignments {
         assignments: Vec<Assignment>,
         generation: u64,
         resp: SyncSender<anyhow::Result<()>>,
+    },
+    AddPeer {
+        node: crate::net::config::NodeConfig,
+        assignment: Assignment,
+        resp: SyncSender<anyhow::Result<()>>,
+    },
+    AddPeerReady {
+        node: crate::net::config::NodeConfig,
+        assignment: Assignment,
+        peer: ConnectedPeer,
+    },
+    AddPeerFailed {
+        node_id: String,
+        error: String,
     },
     Shutdown,
 }
@@ -1114,6 +1176,12 @@ struct RouterState {
     n_layer: u32,
     max_active_requests: usize,
     ping_interval_ms: u64,
+    cluster: crate::net::config::ClusterConfig,
+    model_fingerprints: Vec<ModelFingerprint>,
+    assignment_generation: u64,
+    peer_runtimes: Arc<Mutex<Vec<PeerRuntime>>>,
+    inbound_tx: SyncSender<PeerInbound>,
+    submit_tx: SyncSender<SubmitCmd>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1230,6 +1298,20 @@ fn handle_submit_cmd(
             handle_cancel(request_id, reason, st, active, cancelled, finished, rank_by_node)?;
             Ok(false)
         }
+        SubmitCmd::SaveRollback { request_id, resp } => {
+            let r = handle_rollback(request_id, RollbackKind::Save, st);
+            let _ = resp.send(r);
+            Ok(false)
+        }
+        SubmitCmd::RestoreRollback { request_id, resp } => {
+            let r = handle_rollback(request_id, RollbackKind::Restore, st);
+            let _ = resp.send(r);
+            Ok(false)
+        }
+        SubmitCmd::ClearRollback { request_id } => {
+            let _ = handle_rollback(request_id, RollbackKind::Clear, st);
+            Ok(false)
+        }
         SubmitCmd::ApplyAssignments {
             assignments,
             generation,
@@ -1237,6 +1319,19 @@ fn handle_submit_cmd(
         } => {
             let r = handle_apply_assignments(st, active, finished, rank_by_node, assignments, generation);
             let _ = resp.send(r);
+            Ok(false)
+        }
+        SubmitCmd::AddPeer { node, assignment, resp } => {
+            let r = handle_add_peer(st, active, rank_by_node, node, assignment);
+            let _ = resp.send(r);
+            Ok(false)
+        }
+        SubmitCmd::AddPeerReady { node, assignment, peer } => {
+            handle_add_peer_ready(st, rank_by_node, node, assignment, peer);
+            Ok(false)
+        }
+        SubmitCmd::AddPeerFailed { node_id, error } => {
+            net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
         }
         SubmitCmd::Submit(batch) => {
@@ -1567,6 +1662,90 @@ fn handle_apply_assignments(
     result
 }
 
+fn handle_add_peer(
+    st: &mut RouterState,
+    active: &HashMap<u64, ActiveRequest>,
+    _rank_by_node: &mut HashMap<String, usize>,
+    node: crate::net::config::NodeConfig,
+    assignment: Assignment,
+) -> anyhow::Result<()> {
+    ensure!(active.is_empty(), "cannot add peer while requests are active");
+    if st.peer_senders.contains_key(&node.node_id) {
+        return Ok(());
+    }
+    let cluster = st.cluster.clone();
+    let model_id = st.model_id.clone();
+    let model_fingerprints = st.model_fingerprints.clone();
+    let assignment_generation = st.assignment_generation;
+    let inbound_tx = st.inbound_tx.clone();
+    let stop = st.stop.clone();
+    let submit_tx = st.submit_tx.clone();
+    let node_id = node.node_id.clone();
+    std::thread::Builder::new()
+        .name(format!("head-connect-{node_id}"))
+        .spawn(move || {
+            match connect_peer(&node, &cluster, &model_id, &assignment, 64, assignment_generation, &model_fingerprints, inbound_tx, stop) {
+                Ok(peer) => {
+                    let _ = submit_tx.send(SubmitCmd::AddPeerReady { node, assignment, peer });
+                }
+                Err(e) => {
+                    let _ = submit_tx.send(SubmitCmd::AddPeerFailed { node_id: node.node_id.clone(), error: format!("{e:#}") });
+                }
+            }
+        })
+        .context("spawn head add_peer connect thread")?;
+    Ok(())
+}
+
+fn handle_add_peer_ready(
+    st: &mut RouterState,
+    rank_by_node: &mut HashMap<String, usize>,
+    node: crate::net::config::NodeConfig,
+    assignment: Assignment,
+    peer: ConnectedPeer,
+) {
+    if st.peer_senders.contains_key(&node.node_id) {
+        return;
+    }
+    st.peer_senders.insert(
+        node.node_id.clone(),
+        PeerSender {
+            tx: peer.out_tx.clone(),
+            outbound_depth: peer.outbound_depth.clone(),
+            range: assignment.layers.clone(),
+        },
+    );
+    if !st.ordered_nodes.iter().any(|n| n == &node.node_id) {
+        st.ordered_nodes.push(node.node_id.clone());
+    }
+    st.ordered_nodes.sort_by_key(|n| st.peer_senders.get(n).map(|s| s.range.start).unwrap_or(u32::MAX));
+    *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i,n)|(n.clone(),i)).collect();
+    {
+        let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let pi = &peer.peer_info;
+        stats.peers.insert(
+            node.node_id.clone(),
+            PeerStatsInner {
+                node_id: node.node_id.clone(),
+                address: node.address.clone(),
+                assigned_model: Some(st.model_id.clone()),
+                range: Some(LayerRange { start: assignment.layers.start, end: assignment.layers.end }),
+                connected: true,
+                link: LinkStats::default(),
+                last_heartbeat_unix_ms: None,
+                outbound_queue_depth: 0,
+                has_ple_table: node.capabilities.has_ple_table,
+                caps: pi.caps.clone(),
+                memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                mmap_residency_ratio: None,
+                io_stall_ratio: None,
+                storage_backed: pi.caps.mmap_weights || storage_tier_from_caps(&pi.caps.storage_tier).is_storage_backed(),
+            },
+        );
+    }
+    st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner()).push(peer.runtime);
+}
+
 fn handle_cancel(
     request_id: u64,
     reason: Option<String>,
@@ -1614,6 +1793,23 @@ fn handle_cancel(
         if finished.insert_allow_stale(request_id) {
             emit_head_event(&st, HeadEvent::Cancelled { request_id, reason });
         }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RollbackKind { Save, Restore, Clear }
+
+fn handle_rollback(request_id: u64, kind: RollbackKind, st: &RouterState) -> anyhow::Result<()> {
+    ensure!(request_id != 0, "request_id must be non-zero");
+    let msg = match kind {
+        RollbackKind::Save => ControlMsg::SaveRollback { request_id },
+        RollbackKind::Restore => ControlMsg::RestoreRollback { request_id },
+        RollbackKind::Clear => ControlMsg::ClearRollback { request_id },
+    };
+    let frame = Frame::control(CONTROL_REQUEST_ID, 0, msg).context("encode rollback control")?;
+    for (node_id, sender) in &st.peer_senders {
+        let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, node_id, frame.clone(), &st.stop);
     }
     Ok(())
 }
@@ -2198,6 +2394,7 @@ fn activation_to_boundary(
         layer_start: meta.layer_start,
         n_embd: meta.n_embd,
         flags: BoundaryFlags::default(),
+        draft_tokens: meta.draft_tokens.clone(),
     };
     batch.validate().context("invalid activation boundary")?;
     Ok(batch)
@@ -2222,6 +2419,7 @@ fn boundary_to_activation_frame(
         rope_offset: batch.rope_offset as u32,
         n_embd: batch.n_embd,
         dtype,
+        draft_tokens: batch.draft_tokens.clone(),
     };
     Frame::activation(request_id, seq, meta, data).context("encode activation frame")
 }

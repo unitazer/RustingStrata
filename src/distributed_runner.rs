@@ -34,6 +34,8 @@ pub(crate) struct DistributedRunner<'a> {
     pub(crate) pending_events: Vec<rusting_strata::net::head::HeadEvent>,
     pub(crate) fatal_error: Option<String>,
     pub(crate) ple_prev: [i64; 2],
+    pub(crate) last_draft_tokens: Vec<u32>,
+    pub(crate) mtp_draft_n: usize,
 }
 
 pub(crate) fn alloc_monotonic_request_id(counter: &std::sync::atomic::AtomicU64, active: &mut u64) -> u64 {
@@ -515,6 +517,8 @@ impl<'a> DistributedRunner<'a> {
             pending_events: Vec::new(),
             fatal_error: None,
             ple_prev: [-1, -1],
+        last_draft_tokens: Vec::new(),
+        mtp_draft_n: 4,
         })
     }
 
@@ -563,6 +567,7 @@ impl<'a> DistributedRunner<'a> {
             self.request_id = 0;
             return Err(e.context("local begin_request"));
         }
+        self.local.set_mtp_draft_n(self.mtp_draft_n);
         Ok(rid)
     }
 
@@ -795,9 +800,10 @@ impl<'a> DistributedRunner<'a> {
         let rid = self.begin()?;
         let batch = self.boundary_for_tokens(rid, 0, 0, tokens);
         let out = self.run_local_and_maybe_remote(batch)?;
-        anyhow::ensure!(out.flags.has_logits, "distributed prefill did not produce logits");
+        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed prefill did not produce logits");
         self.pos = tokens.len() as u32;
         self.seq = 1;
+        self.last_draft_tokens = out.draft_tokens.clone();
         Ok(out.x)
     }
 
@@ -809,9 +815,95 @@ impl<'a> DistributedRunner<'a> {
         let pos = self.pos;
         let batch = self.boundary_for_tokens(rid, seq, pos, &[token]);
         let out = self.run_local_and_maybe_remote(batch)?;
-        anyhow::ensure!(out.flags.has_logits, "distributed step did not produce logits");
+        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed step did not produce logits");
         self.pos = self.pos.saturating_add(1);
         self.seq = self.seq.saturating_add(1);
+        self.last_draft_tokens = out.draft_tokens.clone();
         Ok(out.x)
     }
+
+    /// Greedy speculative step using terminal MTP drafts. Returns (accepted_tokens_including_first, logits_after_last_accepted).
+    /// `first_token` is the token already selected from `first_logits`. Drafts were generated after the step that produced
+    /// `first_logits` and predict tokens after `first_token`.
+    pub(crate) fn spec_step_greedy(&mut self, first_token: u32, _first_logits: &[f32]) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+        self.ensure_usable()?;
+        let n_vocab = self.model.cfg.n_vocab;
+        if self.last_draft_tokens.is_empty() || self.mtp_draft_n == 0 {
+            let logits = self.step_token(first_token)?;
+            return Ok((vec![first_token], logits));
+        }
+        let draft = std::mem::take(&mut self.last_draft_tokens);
+        let rid = self.request_id;
+        anyhow::ensure!(rid != 0, "distributed spec step before prefill");
+
+        self.local.save_rollback()?;
+        if let Some(remote) = &self.remote { remote.save_rollback(rid)?; }
+
+        let seq = self.seq;
+        let pos = self.pos;
+        // Feed [first_token, draft...] so logits[i] is after token i and verifies draft[i].
+        let mut batch_tokens = Vec::with_capacity(1 + draft.len());
+        batch_tokens.push(first_token);
+        batch_tokens.extend_from_slice(&draft);
+        let batch = self.boundary_for_tokens(rid, seq, pos, &batch_tokens);
+        let out = match self.run_local_and_maybe_remote(batch) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = self.local.restore_rollback();
+                if let Some(remote) = &self.remote { let _ = remote.restore_rollback(rid); }
+                self.local.clear_rollback();
+                if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+                return Err(e);
+            }
+        };
+        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed spec verify did not produce logits");
+        let logits_all = &out.x;
+        anyhow::ensure!(logits_all.len() >= batch_tokens.len() * n_vocab, "spec logits too small");
+
+        let mut accepted = vec![first_token];
+        let mut accept_n = 0usize;
+        for i in 0..draft.len() {
+            let lg = &logits_all[i * n_vocab..(i + 1) * n_vocab]; // after batch_tokens[i]
+            let pred = argmax_f32_local(lg) as u32;
+            if pred == draft[i] {
+                accepted.push(draft[i]);
+                accept_n += 1;
+            } else {
+                break;
+            }
+        }
+
+        if accept_n == draft.len() {
+            self.pos = self.pos.saturating_add(batch_tokens.len() as u32);
+            self.seq = self.seq.saturating_add(1);
+            self.last_draft_tokens = out.draft_tokens.clone();
+            self.local.clear_rollback();
+            if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+            let final_logits = logits_all[(batch_tokens.len() - 1) * n_vocab..batch_tokens.len() * n_vocab].to_vec();
+            return Ok((accepted, final_logits));
+        }
+
+        // Mismatch: restore and replay accepted prefix (first_token + accepted drafts).
+        self.local.restore_rollback()?;
+        if let Some(remote) = &self.remote { remote.restore_rollback(rid)?; }
+        self.local.clear_rollback();
+        if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+
+        let replay: Vec<u32> = accepted.clone();
+        let batch2 = self.boundary_for_tokens(rid, seq, pos, &replay);
+        let out2 = self.run_local_and_maybe_remote(batch2)?;
+        anyhow::ensure!(out2.flags.has_logits || out2.layer_end >= self.total_layers, "distributed replay did not produce logits");
+        self.pos = self.pos.saturating_add(replay.len() as u32);
+        self.seq = self.seq.saturating_add(1);
+        self.last_draft_tokens = out2.draft_tokens.clone();
+        let n = replay.len();
+        let lg = &out2.x[(n - 1) * n_vocab..n * n_vocab];
+        Ok((accepted, lg.to_vec()))
+    }
+}
+
+fn argmax_f32_local(x: &[f32]) -> usize {
+    let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+    for (i,&v) in x.iter().enumerate() { if v > bv || (v==bv && i<bi) { bv=v; bi=i; } }
+    bi
 }

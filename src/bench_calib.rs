@@ -1540,6 +1540,12 @@ pub(crate) fn decode(
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
+            Runner::Distributed(d) if free && mtp && smp.temp <= 0.0 => {
+                let (toks, lg) = d.spec_step_greedy(next, &logits)?;
+                logits = lg;
+                row = 0;
+                toks
+            }
             Runner::Gpu(g) if free && g.ngram.is_some() => {
                 let (toks, nx) = g.ngram_spec_step(next, smp)?;
                 ahead = Some(nx);

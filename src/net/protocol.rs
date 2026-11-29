@@ -115,6 +115,7 @@ impl Default for NodeMetrics {
 
 /// Metadata for an activation frame. The tensor payload travels as raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActivationMeta {
     pub model_id: String,
     pub session_id: u64,
@@ -125,6 +126,14 @@ pub struct ActivationMeta {
     pub rope_offset: u32,
     pub n_embd: u32,
     pub dtype: DType,
+    /// Greedy draft tokens proposed by terminal stage (MTP/spec). Empty when none.
+    pub draft_tokens: Vec<u32>,
+}
+
+impl Default for ActivationMeta {
+    fn default() -> Self {
+        Self { model_id: String::new(), session_id: 0, layer_start: 0, layer_end: 0, nt: 0, pos: 0, rope_offset: 0, n_embd: 0, dtype: DType::F32, draft_tokens: Vec::new() }
+    }
 }
 
 /// Wire dtype for activation payload elements.
@@ -230,6 +239,15 @@ pub enum ControlMsg {
     Reset {
         #[serde(default)]
         reason: Option<String>,
+    },
+    SaveRollback {
+        request_id: u64,
+    },
+    RestoreRollback {
+        request_id: u64,
+    },
+    ClearRollback {
+        request_id: u64,
     },
 }
 
@@ -490,6 +508,7 @@ mod tests {
             rope_offset: 0,
             n_embd: 4096,
             dtype: DType::F32,
+            draft_tokens: Vec::new(),
         }
     }
 

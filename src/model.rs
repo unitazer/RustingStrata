@@ -104,6 +104,7 @@ impl State {
 }
 
 /// MTP draft state: the KV cache of the nextn block.
+#[derive(Clone)]
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {

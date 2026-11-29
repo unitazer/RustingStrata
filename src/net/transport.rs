@@ -871,6 +871,7 @@ mod tests {
             rope_offset: 0,
             n_embd: 8,
             dtype: DType::F32,
+            draft_tokens: Vec::new(),
         };
         let data: Vec<u8> = (0u8..64).collect();
         let frame = Frame::activation(9, 3, meta.clone(), data.clone()).expect("frame");

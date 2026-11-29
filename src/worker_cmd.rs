@@ -6,6 +6,7 @@ use rusting_strata::net::config::{ClusterConfig, NodeRole};
 use rusting_strata::net::cpu_executor::CpuRangeExecutor;
 use rusting_strata::net::gpu_executor::GpuRangeExecutor;
 use rusting_strata::net::transport::{FramedConnection, HandshakeExpect, HelloParams, accept, bind_listener, server_handshake};
+use rusting_strata::net::executor::StageExecutor;
 use rusting_strata::net::worker::{WorkerRuntimeConfig, spawn_worker_with_factory};
 use rusting_strata::{backend, say};
 use std::path::{Path, PathBuf};
@@ -238,11 +239,35 @@ pub(crate) fn maybe_handle_worker_remote_shutdown(
     Ok(true)
 }
 
+
+fn worker_advertise_addr(bind_addr: &str, listen_addr: &str, head_url: &str) -> String {
+    let bind_host = bind_addr.rsplit(':').next_back().unwrap_or("");
+    let is_wildcard = bind_addr.starts_with("0.0.0.0:") || bind_addr.starts_with("[::]:") || bind_addr == "0.0.0.0" || bind_addr == "[::]";
+    if !is_wildcard {
+        return listen_addr.to_string();
+    }
+    let port = listen_addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(9100);
+    let head_hostport = head_url.trim_start_matches("http://").trim_start_matches("https://").split('/').next().unwrap_or(head_url);
+    let target = if head_hostport.contains(':') { head_hostport.to_string() } else { format!("{head_hostport}:80") };
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect(&target).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                return format!("{}:{}", local.ip(), port);
+            }
+        }
+    }
+    // fallback
+    if let Ok(host) = std::env::var("HOSTNAME") {
+        return format!("{host}:{port}");
+    }
+    listen_addr.to_string()
+}
 pub(crate) fn run_worker(
     model: PathBuf,
+    head: Option<String>,
     addr: String,
     node_id: String,
-    network_config: PathBuf,
+    network_config: Option<PathBuf>,
     allow_remote_shutdown: bool,
     engine: Engine,
 ) -> anyhow::Result<()> {
@@ -263,22 +288,71 @@ pub(crate) fn run_worker(
     }
     engine.ds_env()?;
 
-    let mut cluster = ClusterConfig::from_path(&network_config)?;
-    let node = cluster.node(&node_id).with_context(|| {
-        format!("node {node_id:?} not found in {}", network_config.display())
-    })?.clone();
-    anyhow::ensure!(
-        node.role == NodeRole::Worker,
-        "node {node_id:?} has role {:?}, but `worker` command requires a worker node",
-        node.role
-    );
     anyhow::ensure!(model.exists(), "model not found: {}", model.display());
-
-    let model_spec_cfg = worker_select_model_spec(&cluster, &node, &model)?;
-    let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     let g_raw = Gguf::open(&model)?;
     let cfg_model = ModelConfig::from_gguf(&g_raw)?;
     let model_fingerprint = g_raw.weight_fingerprint();
+
+    // Bind early so head can connect back during auto-discovery registration.
+    let mut cluster = if let Some(nc) = &network_config { ClusterConfig::from_path(nc)? } else { ClusterConfig::default() };
+    if cluster.cluster_id.is_empty() { cluster.cluster_id = "auto".to_string(); }
+    let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
+    let listen_addr = listener.local_addr().context("worker listener local addr")?.to_string();
+
+    let (mut cluster, node, assigned_range) = if let Some(nc) = &network_config {
+        let _ = nc;
+        let node = cluster.node(&node_id).with_context(|| format!("node {node_id:?} not found in network config"))?.clone();
+        anyhow::ensure!(node.role == NodeRole::Worker, "node {node_id:?} has role {:?}, but `worker` command requires a worker node", node.role);
+        (cluster, node, None::<rusting_strata::net::protocol::LayerRange>)
+    } else {
+        let head_addr = head.as_deref().context("either --network-config or --head is required")?;
+        let head_url = if head_addr.starts_with("http://") || head_addr.starts_with("https://") { head_addr.to_string() } else { format!("http://{head_addr}") };
+        let register_url = format!("{}/api/worker/register", head_url.trim_end_matches('/'));
+        let advertise_addr = worker_advertise_addr(&addr, &listen_addr, &head_url);
+        let reg_body = serde_json::json!({
+            "node_id": node_id,
+            "addr": advertise_addr,
+            "model_fingerprint": model_fingerprint,
+            "caps": { "cpu_executor": true, "has_gpu": engine.gpu },
+        });
+        let resp: serde_json::Value = {
+            let s = serde_json::to_string(&reg_body)?;
+            let r = ureq::post(&register_url).header("Content-Type","application/json").send(s.as_bytes())
+                .map_err(|e| anyhow::anyhow!("worker register failed: {e}"))?;
+            let mut body = r.into_body();
+            let txt = body.read_to_string().map_err(|e| anyhow::anyhow!("worker register response: {e}"))?;
+            serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker register json: {e}"))?
+        };
+        if resp["ok"].as_bool() != Some(true) {
+            anyhow::bail!("worker register rejected: {}", resp);
+        }
+        let model_id_resp = resp["model_id"].as_str().unwrap_or("model").to_string();
+        let total_layers_resp = resp["total_layers"].as_u64().unwrap_or(cfg_model.n_layer as u64) as u32;
+        let a = &resp["assignment"];
+        let range = rusting_strata::net::protocol::LayerRange { start: a["start"].as_u64().unwrap_or(0) as u32, end: a["end"].as_u64().unwrap_or(total_layers_resp as u64) as u32 };
+        cluster.models.push(rusting_strata::net::config::ModelSpec {
+            model_id: model_id_resp.clone(),
+            path_hint: Some(model.clone()),
+            n_layer: total_layers_resp,
+            n_embd: cfg_model.n_embd as u32,
+            arch: cfg_model.arch.clone(),
+            n_embd_ple: cfg_model.n_embd_ple as u32,
+            ..Default::default()
+        });
+        let node = rusting_strata::net::config::NodeConfig {
+            node_id: node_id.clone(),
+            role: NodeRole::Worker,
+            address: advertise_addr.clone(),
+            capabilities: rusting_strata::net::config::NodeCapabilities::default(),
+            ..Default::default()
+        };
+        cluster.nodes.push(node.clone());
+        say!("worker auto-discovery: registered with {head_url} as {node_id}, assignment {}..{} (advertise {advertise_addr})", range.start, range.end);
+        (cluster, node, Some(range))
+    };
+
+    let model_spec_cfg = worker_select_model_spec(&cluster, &node, &model)?;
+    let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     worker_validate_model_compat(model_spec_cfg, &g_raw, &cfg_model, &model_fingerprint)?;
     let model_id = if model_spec_cfg_id == "auto" {
         model.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
@@ -331,7 +405,9 @@ pub(crate) fn run_worker(
     let ple_layers = rusting_strata::net::partition::model_effective_ple_layers(m);
     let require_rank0_ple = rusting_strata::net::partition::model_requires_ple(m);
     let local_has_ple_table = rusting_strata::net::partition::model_has_ple_table(m);
-    let range = if let Some(r) = worker_range_from_extra(&node)? {
+    let range = if let Some(r) = assigned_range {
+        r
+    } else if let Some(r) = worker_range_from_extra(&node)? {
         anyhow::ensure!(
             r.end <= total_layers,
             "configured layer range {}..{} exceeds model layers {}",
@@ -596,8 +672,11 @@ pub(crate) fn run_worker(
             .num_threads(n)
             .build_global();
     }
-    let exec = CpuRangeExecutor::new(m, range.clone(), mem_budget)
+    let mut exec = CpuRangeExecutor::new(m, range.clone(), mem_budget)
         .with_context(|| format!("failed to create CPU range executor for {}..{}", range.start, range.end))?;
+    if range.end == total_layers && m.cfg.n_nextn > 0 {
+        exec.set_mtp_draft_n(4);
+    }
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
     let reload_mem_budget = mem_budget;
@@ -619,12 +698,16 @@ pub(crate) fn run_worker(
             if let Some(n) = cpu_threads {
                 let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
             }
-            CpuRangeExecutor::new(m, new_range.clone(), reload_mem_budget).with_context(|| {
-                format!(
-                    "failed to reload CPU range executor for layers {}..{}",
-                    new_range.start, new_range.end
-                )
-            })
+            {
+                let mut ex = CpuRangeExecutor::new(m, new_range.clone(), reload_mem_budget).with_context(|| {
+                    format!(
+                        "failed to reload CPU range executor for layers {}..{}",
+                        new_range.start, new_range.end
+                    )
+                })?;
+                if new_range.end == total_layers && m.cfg.n_nextn > 0 { ex.set_mtp_draft_n(4); }
+                Ok(ex)
+            }
         });
     say!(
         "worker backend: cpu threads {} mem_budget_mb {}",

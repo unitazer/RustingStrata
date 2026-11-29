@@ -119,6 +119,7 @@ pub(crate) struct Serving {
     pub(crate) slot_dir: Option<PathBuf>,
     pub(crate) network: Option<(rusting_strata::net::config::ClusterConfig, String)>,
     pub(crate) allow_remote_shutdown: bool,
+    pub(crate) distributed_head: std::sync::Mutex<Option<std::sync::Arc<rusting_strata::net::head::HeadRuntime>>>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -178,6 +179,11 @@ impl Serving {
             && e.parallel > 1
         {
             return self.serve_distributed_slots(l, e);
+        }
+        if let Some(l) = l.as_deref()
+            && let Runner::Distributed(r) = &l.r
+        {
+            *self.distributed_head.lock().unwrap() = r.remote.clone();
         }
         let rx = self.rx.lock().unwrap();
         let mut last = Instant::now();
@@ -691,6 +697,7 @@ impl Serving {
         }
         if let Runner::Distributed(r) = &mut l.r {
             r.scheduler = None;
+            *self.distributed_head.lock().unwrap() = r.remote.clone();
         }
         let pool: Arc<Mutex<Vec<Box<DistributedRunner<'_>>>>> = Arc::new(Mutex::new(pool_runners));
         let rx = self.rx.lock().unwrap();
@@ -1579,6 +1586,8 @@ pub(crate) fn build_distributed_runner<'a>(
         pending_events: Vec::new(),
         fatal_error: None,
         ple_prev: [-1, -1],
+        last_draft_tokens: Vec::new(),
+        mtp_draft_n: 4,
     })
 }
 
@@ -2011,6 +2020,53 @@ pub(crate) fn handle(
             say!("remote shutdown requested via /api/shutdown");
             s.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             send(&mut w, "200 OK", json!({"ok": true, "message": "shutting down"}))
+        }
+        ("POST", "/api/worker/register") => {
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let node_id = v["node_id"].as_str().unwrap_or("worker").to_string();
+            let addr = v["addr"].as_str().unwrap_or("").to_string();
+            if addr.is_empty() {
+                return send(&mut w, "400 Bad Request", json!({"error":{"message":"addr required"}}));
+            }
+            let Some((cluster, _head_node_id)) = s.network.clone() else {
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"head not running in networked mode"}}));
+            };
+            let hr = s.distributed_head.lock().unwrap().clone();
+            let Some(hr) = hr else {
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"distributed head runtime not ready"}}));
+            };
+            let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
+            let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
+            let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
+                let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
+                n.node_id = node_id.clone();
+                n.role = rusting_strata::net::config::NodeRole::Worker;
+                n
+            });
+            node_cfg.address = addr.clone();
+            node_cfg.node_id = node_id.clone();
+            node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
+            let mut nodes = cluster.nodes.clone();
+            if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
+            else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
+            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                .map(|n| rusting_strata::net::partition::NodePartitionSpec {
+                    node_id: n.node_id.clone(),
+                    weight: worker_node_weight(n),
+                    max_layers: None,
+                    has_ple_table: n.capabilities.has_ple_table,
+                }).collect();
+            let assignment = rusting_strata::net::partition::bootstrap_contiguous(total_layers, &specs)
+                .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id));
+            let Some(assignment) = assignment else {
+                return send(&mut w, "500 Internal Server Error", json!({"error":{"message":"could not compute assignment"}}));
+            };
+            let a = rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: assignment.rank, layers: assignment.layers.clone() };
+            if let Err(e) = hr.add_peer(node_cfg, a.clone()) {
+                say!("worker register: add_peer {}: {e:#}", node_id);
+            }
+            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": a.layers.start, "end": a.layers.end, "rank": a.rank}}))
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {

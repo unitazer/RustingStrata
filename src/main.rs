@@ -1695,17 +1695,22 @@ pub(crate) enum Cmd {
     },
     /// Run a worker node for distributed pipeline inference (Phase 5A CLI/config surface; runtime wiring in 5B).
     Worker {
+        /// Model GGUF path (local on this worker).
         #[arg(long)]
         model: PathBuf,
-        /// Address to listen on for worker/control connections.
+        /// Head/API endpoint to register with for auto-discovery (e.g. 192.168.1.10:8080 or 192.168.1.10:9100).
+        /// When set, --network-config is optional.
+        #[arg(long)]
+        head: Option<String>,
+        /// Address to listen on for worker/control connections (legacy/config mode).
         #[arg(long, default_value = "0.0.0.0:9100")]
         addr: String,
-        /// This node's id in --network-config.
+        /// This node's id. Defaults to hostname.
         #[arg(long)]
-        node_id: String,
-        /// Networked cluster config (TOML or JSON).
+        node_id: Option<String>,
+        /// Networked cluster config (TOML or JSON). Optional when --head is used.
         #[arg(long)]
-        network_config: PathBuf,
+        network_config: Option<PathBuf>,
         /// Allow remote shutdown via HTTP POST /shutdown on the worker listen port. Disabled by default.
         #[arg(long, default_value_t = false)]
         allow_remote_shutdown: bool,
@@ -3946,6 +3951,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 slot_dir: host.slot_save_path,
                 network: net.clone(),
                 allow_remote_shutdown: host.allow_remote_shutdown,
+                distributed_head: std::sync::Mutex::new(None),
             };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
@@ -4061,6 +4067,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Worker {
             model,
+            head,
             addr,
             node_id,
             network_config,
@@ -4068,7 +4075,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine,
         } => {
             term::live(true);
-            run_worker(model, addr, node_id, network_config, allow_remote_shutdown, engine)?;
+            let node_id = node_id.unwrap_or_else(|| {
+                std::env::var("HOSTNAME").ok().or_else(|| {
+                    std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string())
+                }).unwrap_or_else(|| "worker".to_string())
+            });
+            run_worker(model, head, addr, node_id, network_config, allow_remote_shutdown, engine)?;
         }
     }
     Ok(())

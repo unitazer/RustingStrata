@@ -1,7 +1,7 @@
 use anyhow::{anyhow, ensure};
 use std::time::Instant;
 
-use crate::model::{LayerState, Model, State};
+use crate::model::{LayerState, Model, Mtp, State};
 use crate::net::executor::{BoundaryBatch, ExecutorStats, RequestState, StageExecutor};
 use crate::net::protocol::LayerRange;
 
@@ -9,6 +9,18 @@ use crate::net::protocol::LayerRange;
 ///
 /// Supports normal, HC, and PLE models. The executor owns per-request runtime
 /// state for its layer range and executes imported boundaries token-by-token.
+#[derive(Clone)]
+struct CpuRollback {
+    layers: Vec<LayerState>,
+    mtp: Option<Mtp>,
+    ple_hist: Vec<f32>,
+    request: RequestState,
+    last_batch: Option<BoundaryBatch>,
+    output_x: Option<Vec<f32>>,
+    output_logits: Option<Vec<f32>>,
+    draft_tokens: Vec<u32>,
+}
+
 pub struct CpuRangeExecutor<'a> {
     model: &'a Model<'a>,
     range: LayerRange,
@@ -20,6 +32,11 @@ pub struct CpuRangeExecutor<'a> {
     output_logits: Option<Vec<f32>>,
     ple_hist: Vec<f32>,
     memory_budget_bytes: usize,
+    mtp: Option<Mtp>,
+    mtp_draft_n: usize,
+    draft_tokens: Vec<u32>,
+    rollback: Option<CpuRollback>,
+    last_hid: Option<Vec<f32>>,
 }
 
 impl<'a> CpuRangeExecutor<'a> {
@@ -27,6 +44,11 @@ impl<'a> CpuRangeExecutor<'a> {
         Self::validate_range(model, &range)?;
         let layers = State::layers_for_range(&model.cfg, range.start as usize, range.end as usize);
         let ple_hist = Self::new_ple_hist(model);
+        let mtp = if range.end == model.cfg.n_layer as u32 && model.cfg.n_nextn > 0 {
+            Some(Mtp::default())
+        } else {
+            None
+        };
         let exec = Self {
             model,
             range,
@@ -38,6 +60,11 @@ impl<'a> CpuRangeExecutor<'a> {
             output_logits: None,
             ple_hist,
             memory_budget_bytes,
+            mtp,
+            mtp_draft_n: 0,
+            draft_tokens: Vec::new(),
+            rollback: None,
+            last_hid: None,
         };
         exec.ensure_memory_budget()?;
         Ok(exec)
@@ -141,8 +168,10 @@ impl<'a> CpuRangeExecutor<'a> {
         }
 
         self.output_logits = None;
+        self.draft_tokens.clear();
         if self.is_last_part() {
             let mut logits_out = Vec::with_capacity(nt_usize * self.model.cfg.n_vocab);
+            let mut last_hid = None;
             for t in 0..nt_usize {
                 let (mut x, emb_slice, pos, rope_pos) = {
                     let batch = self.last_batch.as_ref().unwrap();
@@ -162,11 +191,14 @@ impl<'a> CpuRangeExecutor<'a> {
                     emb_slice,
                     Some(&mut self.ple_hist),
                 )?;
+                if t + 1 == nt_usize { last_hid = Some(x.clone()); }
                 let logits = self.model.output_logits(&x)?;
                 logits_out.extend_from_slice(&logits);
             }
             self.output_x = None;
+            self.last_hid = last_hid;
             self.output_logits = Some(logits_out);
+            self.generate_mtp_drafts()?;
         } else {
             let mut out = vec![0.0f32; nt_usize * width];
             for t in 0..nt_usize {
@@ -215,6 +247,11 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
         self.last_batch = None;
         self.output_x = None;
         self.output_logits = None;
+        self.draft_tokens.clear();
+        self.rollback = None;
+        if self.is_last_part() && self.model.cfg.n_nextn > 0 {
+            self.mtp = Some(Mtp::default());
+        }
         self.stats.requests_started = self.stats.requests_started.saturating_add(1);
         self.ensure_memory_budget()?;
         Ok(())
@@ -269,6 +306,7 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
             out.rope_offset = last.rope_offset;
             out.mrope_pos = last.mrope_pos.clone();
             out.flags.has_mrope = last.flags.has_mrope;
+            out.draft_tokens = std::mem::take(&mut self.draft_tokens);
             return Ok(out);
         }
         let x = self.output_x.clone().ok_or_else(|| anyhow!("no hidden output produced"))?;
@@ -285,6 +323,8 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
             self.last_batch = None;
             self.output_x = None;
             self.output_logits = None;
+            self.draft_tokens.clear();
+            self.rollback = None;
             self.stats.requests_cancelled = self.stats.requests_cancelled.saturating_add(1);
         }
         Ok(())
@@ -299,12 +339,91 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
         self.last_batch = None;
         self.output_x = None;
         self.output_logits = None;
+        self.draft_tokens.clear();
+        self.rollback = None;
+        self.last_hid = None;
+        if self.is_last_part() && self.model.cfg.n_nextn > 0 {
+            self.mtp = Some(Mtp::default());
+        }
         Ok(())
     }
 
     fn stats(&self) -> ExecutorStats {
         self.stats.clone()
     }
+
+    fn take_draft_tokens(&mut self) -> Vec<u32> { std::mem::take(&mut self.draft_tokens) }
+
+    fn set_mtp_draft_n(&mut self, n: usize) { self.mtp_draft_n = n; }
+
+    fn save_rollback(&mut self) -> anyhow::Result<()> {
+        self.rollback = Some(CpuRollback {
+            layers: self.layers.clone(),
+            mtp: self.mtp.clone(),
+            ple_hist: self.ple_hist.clone(),
+            request: self.request.clone(),
+            last_batch: self.last_batch.clone(),
+            output_x: self.output_x.clone(),
+            output_logits: self.output_logits.clone(),
+            draft_tokens: self.draft_tokens.clone(),
+        });
+        Ok(())
+    }
+
+    fn restore_rollback(&mut self) -> anyhow::Result<()> {
+        let rb = self.rollback.clone().ok_or_else(|| anyhow!("no rollback snapshot"))?;
+        self.layers = rb.layers;
+        self.mtp = rb.mtp;
+        self.ple_hist = rb.ple_hist;
+        self.request = rb.request;
+        self.last_batch = rb.last_batch;
+        self.output_x = rb.output_x;
+        self.output_logits = rb.output_logits;
+        self.draft_tokens = rb.draft_tokens;
+        self.last_hid = None;
+        Ok(())
+    }
+
+    fn clear_rollback(&mut self) { self.rollback = None; }
+}
+
+impl<'a> CpuRangeExecutor<'a> {
+    fn generate_mtp_drafts(&mut self) -> anyhow::Result<()> {
+        if self.mtp_draft_n == 0 { return Ok(()); }
+        let Some(mtp) = self.mtp.as_mut() else { return Ok(()); };
+        let Some(hid) = self.last_hid.as_ref() else { return Ok(()); };
+        let Some(logits) = self.output_logits.as_ref() else { return Ok(()); };
+        let n_vocab = self.model.cfg.n_vocab;
+        if logits.len() < n_vocab { return Ok(()); }
+        let last_logits = &logits[logits.len()-n_vocab..];
+        let mut token = argmax_f32(last_logits) as u32;
+        // Sync MTP pos to current output position (pos of token being predicted).
+        let cur_pos = {
+            let b = self.last_batch.as_ref().ok_or_else(|| anyhow!("no batch"))?;
+            (b.pos + b.nt) as usize
+        };
+        if mtp.pos != cur_pos { mtp.pos = cur_pos; }
+        let mut hid_cur = hid.clone();
+        let mut drafts = Vec::with_capacity(self.mtp_draft_n);
+        for _ in 0..self.mtp_draft_n {
+            let (dl, nh) = self.model.mtp_step(mtp, &hid_cur, token);
+            let dt = argmax_f32(&dl) as u32;
+            drafts.push(dt);
+            token = dt;
+            hid_cur = nh;
+        }
+        self.draft_tokens = drafts;
+        Ok(())
+    }
+}
+
+fn argmax_f32(x: &[f32]) -> usize {
+    let mut bi = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &v) in x.iter().enumerate() {
+        if v > bv || (v == bv && i < bi) { bv = v; bi = i; }
+    }
+    bi
 }
 
 fn rope_pos_for(batch: &BoundaryBatch, pos: usize) -> [i32; 4] {

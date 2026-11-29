@@ -534,6 +534,7 @@ fn tx_loop(
 }
 
 #[derive(Debug)]
+#[derive(Clone)]
 struct RequestEntry {
     expected_seq: u64,
     last_seen: Instant,
@@ -545,6 +546,7 @@ struct ComputeState<E: StageExecutor> {
     reload: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
     active_requests: HashMap<u64, RequestEntry>,
+    rollback_requests: HashMap<u64, RequestEntry>,
     retired: RecentRequestIds,
     assigned_model: Option<String>,
     assigned_range: Option<LayerRange>,
@@ -564,6 +566,7 @@ impl<E: StageExecutor> ComputeState<E> {
             reload,
             cfg,
             active_requests: HashMap::new(),
+            rollback_requests: HashMap::new(),
             retired: RecentRequestIds::default(),
             assigned_model: None,
             assigned_range: None,
@@ -911,6 +914,25 @@ fn handle_control<E: StageExecutor>(
             clear_active_requests_at_boundary(st)?;
             Ok(())
         }
+        ControlMsg::SaveRollback { request_id } => {
+            if let Some(entry) = st.active_requests.get(&request_id).cloned() {
+                st.rollback_requests.insert(request_id, entry);
+            }
+            if let Ok(ex) = st.executor_mut(request_id) { ex.save_rollback()?; }
+            Ok(())
+        }
+        ControlMsg::RestoreRollback { request_id } => {
+            if let Ok(ex) = st.executor_mut(request_id) { ex.restore_rollback()?; }
+            if let Some(entry) = st.rollback_requests.get(&request_id).cloned() {
+                st.active_requests.insert(request_id, entry);
+            }
+            Ok(())
+        }
+        ControlMsg::ClearRollback { request_id } => {
+            st.rollback_requests.remove(&request_id);
+            if let Ok(ex) = st.executor_mut(request_id) { ex.clear_rollback(); }
+            Ok(())
+        }
         ControlMsg::Hello { .. }
         | ControlMsg::HelloAck { .. }
         | ControlMsg::Activation { .. } => {
@@ -1182,6 +1204,7 @@ fn activation_to_boundary(
         layer_start: meta.layer_start,
         n_embd: meta.n_embd,
         flags: BoundaryFlags::default(),
+        draft_tokens: meta.draft_tokens.clone(),
     };
     batch.validate().context("invalid activation boundary")?;
     Ok(batch)
@@ -1206,6 +1229,7 @@ fn boundary_to_activation_frame(
         rope_offset: batch.rope_offset as u32,
         n_embd: batch.n_embd,
         dtype,
+        draft_tokens: batch.draft_tokens.clone(),
     };
     Frame::activation(request_id, seq, meta, data).context("encode activation frame")
 }
@@ -1490,6 +1514,7 @@ mod tests {
             rope_offset: 0,
             n_embd: 4,
             dtype: DType::F32,
+            draft_tokens: Vec::new(),
         };
         let mut data = Vec::new();
         for v in [0.1f32, 0.2, 0.3, 0.4] {
@@ -1862,6 +1887,7 @@ mod tests {
             rope_offset: 0,
             n_embd: 4,
             dtype: DType::F32,
+            draft_tokens: Vec::new(),
         };
         let mut data = Vec::new();
         for v in [0.1f32, 0.2, 0.3, 0.4] {
