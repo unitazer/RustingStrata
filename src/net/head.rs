@@ -6,7 +6,7 @@ use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange,
 use crate::net::telemetry::{BandwidthEstimator, LinkStats};
 use crate::net::transport::{client_handshake, FramedConnection, HandshakeExpect, HelloParams};
 use anyhow::{anyhow, bail, ensure, Context};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,54 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_QUEUE_CAP: usize = 2;
 const CONTROL_REQUEST_ID: u64 = 0;
+const RECENT_REQUEST_RETENTION: usize = 8192;
+
+#[derive(Debug, Default)]
+struct RecentRequestIds {
+    order: VecDeque<u64>,
+    ids: HashSet<u64>,
+}
+
+impl RecentRequestIds {
+    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
+        self.ids.contains(id.borrow())
+    }
+
+    fn insert(&mut self, id: u64) -> bool {
+        if self.ids.insert(id) {
+            self.order.push_back(id);
+            self.prune();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
+        let id = *id.borrow();
+        if !self.ids.remove(&id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|x| *x == id) {
+            self.order.remove(pos);
+        }
+        true
+    }
+
+    fn prune(&mut self) {
+        while self.order.len() > RECENT_REQUEST_RETENTION {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&old);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
 
 /// Head runtime configuration.
 #[derive(Debug, Clone)]
@@ -905,8 +953,8 @@ struct RouterState {
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
-    let mut cancelled: HashSet<u64> = HashSet::new();
-    let mut finished: HashSet<u64> = HashSet::new();
+    let mut cancelled = RecentRequestIds::default();
+    let mut finished = RecentRequestIds::default();
     let mut ping_nonce: u64 = 1;
     let mut last_ping = Instant::now();
     let mut rank_by_node: HashMap<String, usize> = st
@@ -975,8 +1023,8 @@ fn handle_submit_cmd(
     cmd: SubmitCmd,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &mut HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
     rank_by_node: &mut HashMap<String, usize>,
 ) -> anyhow::Result<bool> {
     match cmd {
@@ -1008,8 +1056,8 @@ fn handle_submit(
     batch: BoundaryBatch,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &RecentRequestIds,
+    finished: &mut RecentRequestIds,
 ) -> anyhow::Result<()> {
     if finished.contains(&batch.request_id) {
         return Ok(());
@@ -1157,7 +1205,7 @@ fn handle_submit(
 fn handle_apply_assignments(
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    finished: &mut HashSet<u64>,
+    finished: &mut RecentRequestIds,
     rank_by_node: &mut HashMap<String, usize>,
     assignments: Vec<Assignment>,
     generation: u64,
@@ -1285,8 +1333,8 @@ fn handle_cancel(
     reason: Option<String>,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &mut HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
     _rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     if finished.contains(&request_id) {
@@ -1327,8 +1375,8 @@ fn handle_peer_inbound(
     msg: PeerInbound,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &mut HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
     rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     match msg {
@@ -1353,8 +1401,8 @@ fn handle_peer_frame(
     frame: Frame,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &mut HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
     rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     match frame {
@@ -1484,8 +1532,8 @@ fn handle_peer_control(
     msg: ControlMsg,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &mut HashSet<u64>,
-    finished: &mut HashSet<u64>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
 ) -> anyhow::Result<()> {
     match msg {
         ControlMsg::Pong { nonce, sent_unix_ms, .. } => {
@@ -1672,7 +1720,7 @@ fn mark_peer_disconnected(st: &mut RouterState, peer_id: &str, reason: &str) {
 fn fail_requests_for_peer(
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    finished: &mut HashSet<u64>,
+    finished: &mut RecentRequestIds,
     peer_id: &str,
     reason: &str,
 ) {
@@ -2676,5 +2724,20 @@ mod tests {
         let _ = head.join();
         wh0.shutdown();
         let _ = wh0.join();
+    }
+
+    #[test]
+    fn recent_request_ids_prunes_oldest() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.insert(id));
+        }
+        assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
+        for id in 1..=10 {
+            assert!(!ids.contains(id), "old id {id} should be pruned");
+        }
+        for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "recent id {id} should be retained");
+        }
     }
 }

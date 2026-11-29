@@ -4,7 +4,7 @@ use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange}
 use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
 use crate::net::transport::FramedConnection;
 use anyhow::{anyhow, bail, ensure, Context};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,54 @@ use std::time::Instant;
 
 const DEFAULT_QUEUE_CAP: usize = 2;
 const CONTROL_REQUEST_ID: u64 = 0;
+const RECENT_REQUEST_RETENTION: usize = 8192;
+
+#[derive(Debug, Default)]
+struct RecentRequestIds {
+    order: VecDeque<u64>,
+    ids: HashSet<u64>,
+}
+
+impl RecentRequestIds {
+    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
+        self.ids.contains(id.borrow())
+    }
+
+    fn insert(&mut self, id: u64) -> bool {
+        if self.ids.insert(id) {
+            self.order.push_back(id);
+            self.prune();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
+        let id = *id.borrow();
+        if !self.ids.remove(&id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|x| *x == id) {
+            self.order.remove(pos);
+        }
+        true
+    }
+
+    fn prune(&mut self) {
+        while self.order.len() > RECENT_REQUEST_RETENTION {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&old);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
 
 /// Runtime tuning for a worker pipeline.
 #[derive(Debug, Clone)]
@@ -473,7 +521,7 @@ struct ComputeState<E: StageExecutor> {
     reload: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
     active_requests: HashMap<u64, RequestEntry>,
-    cancelled: HashSet<u64>,
+    cancelled: RecentRequestIds,
     assigned_model: Option<String>,
     assigned_range: Option<LayerRange>,
     next_control_seq: u64,
@@ -491,7 +539,7 @@ impl<E: StageExecutor> ComputeState<E> {
             reload,
             cfg,
             active_requests: HashMap::new(),
-            cancelled: HashSet::new(),
+            cancelled: RecentRequestIds::default(),
             assigned_model: None,
             assigned_range: None,
             next_control_seq: 1,
@@ -1944,5 +1992,20 @@ mod tests {
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn recent_request_ids_prunes_oldest() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.insert(id));
+        }
+        assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
+        for id in 1..=10 {
+            assert!(!ids.contains(id), "old id {id} should be pruned");
+        }
+        for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "recent id {id} should be retained");
+        }
     }
 }
