@@ -1,4 +1,5 @@
 use crate::net::config::TransportConfig;
+use crate::net::debug::net_dbg;
 use crate::net::protocol::{
     ControlMsg, Frame, FrameHeader, HEADER_LEN, MAX_FRAME_LEN, ModelFingerprint, PROTOCOL_VERSION,
 };
@@ -152,10 +153,22 @@ pub fn connect<A: ToSocketAddrs>(addr: A, cfg: &TransportConfig) -> anyhow::Resu
         .context("resolve connect address")?
         .next()
         .ok_or_else(|| anyhow!("no socket addresses resolved"))?;
+    net_dbg!("connect start peer={addr}");
     let timeout = Duration::from_millis(cfg.connect_timeout_ms.max(1));
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .with_context(|| format!("connect {addr}"))?;
-    apply_tcp_tuning(&stream, cfg)?;
+    let stream = match TcpStream::connect_timeout(&addr, timeout)
+        .with_context(|| format!("connect {addr}"))
+    {
+        Ok(stream) => stream,
+        Err(e) => {
+            net_dbg!("connect failure peer={addr} err={e:#}");
+            return Err(e);
+        }
+    };
+    if let Err(e) = apply_tcp_tuning(&stream, cfg) {
+        net_dbg!("connect tuning failure peer={addr} err={e:#}");
+        return Err(e);
+    }
+    net_dbg!("connect open peer={addr}");
     Ok(stream)
 }
 
@@ -167,8 +180,18 @@ pub fn bind_listener<A: ToSocketAddrs>(addr: A) -> anyhow::Result<TcpListener> {
 
 /// Accepts a connection and applies transport tuning.
 pub fn accept(listener: &TcpListener, cfg: &TransportConfig) -> anyhow::Result<(TcpStream, SocketAddr)> {
-    let (stream, addr) = listener.accept().context("accept TCP connection")?;
-    apply_tcp_tuning(&stream, cfg)?;
+    let (stream, addr) = match listener.accept().context("accept TCP connection") {
+        Ok(v) => v,
+        Err(e) => {
+            net_dbg!("accept failure err={e:#}");
+            return Err(e);
+        }
+    };
+    if let Err(e) = apply_tcp_tuning(&stream, cfg) {
+        net_dbg!("accept tuning failure peer={addr} err={e:#}");
+        return Err(e);
+    }
+    net_dbg!("connection open peer={addr}");
     Ok((stream, addr))
 }
 
@@ -242,17 +265,43 @@ impl FramedConnection {
     pub fn read_frame(&mut self) -> anyhow::Result<Option<Frame>> {
         let mut header_bytes = [0u8; HEADER_LEN];
         match read_exact_or_eof(&mut self.stream, &mut header_bytes) {
-            Ok(ReadStatus::Eof) => return Ok(None),
+            Ok(ReadStatus::Eof) => {
+                let peer = self.stream.peer_addr().ok();
+                net_dbg!("connection close peer={peer:?} reason=clean_eof");
+                return Ok(None);
+            }
             Ok(ReadStatus::Filled) => {}
-            Err(e) => return Err(e).context("read frame header"),
+            Err(e) => {
+                let peer = self.stream.peer_addr().ok();
+                let err = e.context("read frame header");
+                net_dbg!("frame rx error peer={peer:?} err={err:#}");
+                return Err(err);
+            }
         }
-        let header = FrameHeader::decode(&header_bytes)?;
-        ensure!(
-            header.len <= self.max_frame_len,
-            "frame length {} exceeds connection max {}",
-            header.len,
-            self.max_frame_len
-        );
+        let header = match FrameHeader::decode(&header_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                let peer = self.stream.peer_addr().ok();
+                net_dbg!("frame rx error peer={peer:?} err={e:#}");
+                return Err(e);
+            }
+        };
+        if header.len > self.max_frame_len {
+            let peer = self.stream.peer_addr().ok();
+            let err = anyhow!(
+                "frame length {} exceeds connection max {}",
+                header.len,
+                self.max_frame_len
+            );
+            net_dbg!(
+                "frame rx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={err:#}",
+                header.kind,
+                header.request_id,
+                header.seq,
+                header.len.saturating_sub(HEADER_LEN as u32),
+            );
+            return Err(err);
+        }
         let payload_len = header.len as usize - HEADER_LEN;
         let mut payload = self.acquire_buf();
         payload.clear();
@@ -261,40 +310,108 @@ impl FramedConnection {
         }
         payload.resize(payload_len, 0);
         if let Err(e) = self.stream.read_exact(&mut payload).context("read frame payload") {
+            let peer = self.stream.peer_addr().ok();
+            net_dbg!(
+                "frame rx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={e:#}",
+                header.kind,
+                header.request_id,
+                header.seq,
+                payload_len,
+            );
             self.recycle_buf(payload);
             return Err(e);
         }
         let frame = match Frame::from_header_and_payload(header, payload) {
             Ok(frame) => frame,
-            Err(e) => return Err(e),
+            Err(e) => {
+                let peer = self.stream.peer_addr().ok();
+                net_dbg!(
+                    "frame rx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={e:#}",
+                    header.kind,
+                    header.request_id,
+                    header.seq,
+                    payload_len,
+                );
+                return Err(e);
+            }
         };
+        if crate::net::debug::enabled() {
+            let peer = self.stream.peer_addr().ok();
+            net_dbg!(
+                "frame rx peer={peer:?} kind={:?} request_id={} seq={} payload_len={}",
+                frame.header().kind,
+                frame.header().request_id,
+                frame.header().seq,
+                frame.header().len.saturating_sub(HEADER_LEN as u32),
+            );
+        }
         Ok(Some(frame))
     }
 
     /// Writes one frame. Activation frames are written directly from their payload to avoid an extra copy.
     pub fn write_frame(&mut self, frame: &Frame) -> anyhow::Result<()> {
-        ensure!(
-            frame.header().len <= self.max_frame_len,
-            "frame length {} exceeds connection max {}",
-            frame.header().len,
-            self.max_frame_len
-        );
-        match frame {
+        let hdr = *frame.header();
+        if hdr.len > self.max_frame_len {
+            let err = anyhow!(
+                "frame length {} exceeds connection max {}",
+                hdr.len,
+                self.max_frame_len
+            );
+            if crate::net::debug::enabled() {
+                let peer = self.stream.peer_addr().ok();
+                net_dbg!(
+                    "frame tx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={err:#}",
+                    hdr.kind,
+                    hdr.request_id,
+                    hdr.seq,
+                    hdr.len.saturating_sub(HEADER_LEN as u32),
+                );
+            }
+            return Err(err);
+        }
+        let write_res: anyhow::Result<()> = (|| match frame {
             Frame::Activation { header, payload, .. } => {
                 let mut header_bytes = [0u8; HEADER_LEN];
                 let mut h = *header;
                 h.len = crate::net::protocol::checked_frame_len(payload.len())?;
                 h.encode(&mut header_bytes);
-                self.stream.write_all(&header_bytes).context("write frame header")?;
-                self.stream.write_all(payload).context("write activation payload")?;
+                self.stream
+                    .write_all(&header_bytes)
+                    .context("write frame header")?;
+                self.stream
+                    .write_all(payload)
+                    .context("write activation payload")?;
+                Ok(())
             }
             Frame::Control { .. } => {
                 self.write_buf.clear();
                 frame.write_to(&mut self.write_buf).context("encode frame")?;
-                self.stream.write_all(&self.write_buf).context("write frame")?;
+                self.stream
+                    .write_all(&self.write_buf)
+                    .context("write frame")?;
+                Ok(())
+            }
+        })();
+        if crate::net::debug::enabled() {
+            let peer = self.stream.peer_addr().ok();
+            match &write_res {
+                Ok(()) => net_dbg!(
+                    "frame tx peer={peer:?} kind={:?} request_id={} seq={} payload_len={}",
+                    hdr.kind,
+                    hdr.request_id,
+                    hdr.seq,
+                    hdr.len.saturating_sub(HEADER_LEN as u32),
+                ),
+                Err(e) => net_dbg!(
+                    "frame tx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={e:#}",
+                    hdr.kind,
+                    hdr.request_id,
+                    hdr.seq,
+                    hdr.len.saturating_sub(HEADER_LEN as u32),
+                ),
             }
         }
-        Ok(())
+        write_res
     }
 
     pub fn write_frame_flush(&mut self, frame: &Frame) -> anyhow::Result<()> {
@@ -403,56 +520,74 @@ pub fn client_handshake(
     local: &HelloParams,
     expect: &HandshakeExpect,
 ) -> anyhow::Result<PeerInfo> {
-    let hello = Frame::control(0, 0, local.to_control()).context("encode hello")?;
-    conn.write_frame_flush(&hello).context("send hello")?;
+    let peer = conn.peer_addr().ok();
+    net_dbg!("handshake start side=client local={} peer={peer:?}", local.node_id);
+    let result: anyhow::Result<PeerInfo> = (|| {
+        let hello = Frame::control(0, 0, local.to_control()).context("encode hello")?;
+        conn.write_frame_flush(&hello).context("send hello")?;
 
-    let frame = conn
-        .read_frame()
-        .context("read hello ack")?
-        .ok_or_else(|| anyhow!("clean EOF while waiting for HelloAck"))?;
-    let Frame::Control {
-        msg:
-            ControlMsg::HelloAck {
+        let frame = conn
+            .read_frame()
+            .context("read hello ack")?
+            .ok_or_else(|| anyhow!("clean EOF while waiting for HelloAck"))?;
+        let Frame::Control {
+            msg:
+                ControlMsg::HelloAck {
+                    node_id,
+                    protocol,
+                    accepted,
+                    reason,
+                    has_ple_table,
+                    model_fingerprints,
+                },
+            ..
+        } = frame
+        else {
+            bail!("expected HelloAck control frame");
+        };
+        if !accepted {
+            bail!(
+                "handshake rejected by {}: {}",
                 node_id,
-                protocol,
-                accepted,
-                reason,
-                has_ple_table,
-                model_fingerprints,
-            },
-        ..
-    } = frame
-    else {
-        bail!("expected HelloAck control frame");
-    };
-    if !accepted {
-        bail!(
-            "handshake rejected by {}: {}",
-            node_id,
-            reason.unwrap_or_else(|| "no reason".to_string())
+                reason.unwrap_or_else(|| "no reason".to_string())
+            );
+        }
+        let expected_protocol = if expect.expected_protocol == 0 {
+            PROTOCOL_VERSION
+        } else {
+            expect.expected_protocol
+        };
+        ensure!(
+            protocol == expected_protocol,
+            "protocol mismatch from {node_id}: got {protocol}, expected {expected_protocol}"
         );
+        if expect.require_ple_table {
+            ensure!(has_ple_table, "peer {node_id} missing required PLE table capability");
+        }
+        validate_model_fingerprints(&node_id, &model_fingerprints, &expect.expected_model_fingerprints)?;
+        Ok(PeerInfo {
+            node_id,
+            protocol,
+            models: Vec::new(),
+            max_frame_len: 0,
+            has_ple_table,
+            model_fingerprints,
+        })
+    })();
+    match &result {
+        Ok(info) => net_dbg!(
+            "handshake success side=client local={} peer={} protocol={} has_ple_table={}",
+            local.node_id,
+            info.node_id,
+            info.protocol,
+            info.has_ple_table
+        ),
+        Err(e) => net_dbg!(
+            "handshake failure side=client local={} peer={peer:?} err={e:#}",
+            local.node_id
+        ),
     }
-    let expected_protocol = if expect.expected_protocol == 0 {
-        PROTOCOL_VERSION
-    } else {
-        expect.expected_protocol
-    };
-    ensure!(
-        protocol == expected_protocol,
-        "protocol mismatch from {node_id}: got {protocol}, expected {expected_protocol}"
-    );
-    if expect.require_ple_table {
-        ensure!(has_ple_table, "peer {node_id} missing required PLE table capability");
-    }
-    validate_model_fingerprints(&node_id, &model_fingerprints, &expect.expected_model_fingerprints)?;
-    Ok(PeerInfo {
-        node_id,
-        protocol,
-        models: Vec::new(),
-        max_frame_len: 0,
-        has_ple_table,
-        model_fingerprints,
-    })
+    result
 }
 
 /// Server-side handshake: receive Hello, validate, send HelloAck.
@@ -461,65 +596,83 @@ pub fn server_handshake(
     local: &HelloParams,
     expect: &HandshakeExpect,
 ) -> anyhow::Result<PeerInfo> {
-    let frame = conn
-        .read_frame()
-        .context("read hello")?
-        .ok_or_else(|| anyhow!("clean EOF while waiting for Hello"))?;
-    let Frame::Control {
-        msg:
-            ControlMsg::Hello {
-                node_id,
-                protocol,
-                models,
-                max_frame_len,
-                has_ple_table,
-                model_fingerprints,
+    let peer = conn.peer_addr().ok();
+    net_dbg!("handshake start side=server local={} peer={peer:?}", local.node_id);
+    let result: anyhow::Result<PeerInfo> = (|| {
+        let frame = conn
+            .read_frame()
+            .context("read hello")?
+            .ok_or_else(|| anyhow!("clean EOF while waiting for Hello"))?;
+        let Frame::Control {
+            msg:
+                ControlMsg::Hello {
+                    node_id,
+                    protocol,
+                    models,
+                    max_frame_len,
+                    has_ple_table,
+                    model_fingerprints,
+                },
+            ..
+        } = frame
+        else {
+            bail!("expected Hello control frame");
+        };
+
+        let validation = validate_peer(
+            protocol,
+            &models,
+            max_frame_len,
+            has_ple_table,
+            &model_fingerprints,
+            expect,
+            &node_id,
+        );
+        let ack = match &validation {
+            Ok(()) => ControlMsg::HelloAck {
+                node_id: local.node_id.clone(),
+                protocol: PROTOCOL_VERSION,
+                accepted: true,
+                reason: None,
+                has_ple_table: local.has_ple_table,
+                model_fingerprints: local.model_fingerprints.clone(),
             },
-        ..
-    } = frame
-    else {
-        bail!("expected Hello control frame");
-    };
+            Err(e) => ControlMsg::HelloAck {
+                node_id: local.node_id.clone(),
+                protocol: PROTOCOL_VERSION,
+                accepted: false,
+                reason: Some(format!("{e:#}")),
+                has_ple_table: local.has_ple_table,
+                model_fingerprints: local.model_fingerprints.clone(),
+            },
+        };
+        let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
+        conn.write_frame_flush(&ack_frame).context("send hello ack")?;
+        validation?;
 
-    let validation = validate_peer(
-        protocol,
-        &models,
-        max_frame_len,
-        has_ple_table,
-        &model_fingerprints,
-        expect,
-        &node_id,
-    );
-    let ack = match &validation {
-        Ok(()) => ControlMsg::HelloAck {
-            node_id: local.node_id.clone(),
-            protocol: PROTOCOL_VERSION,
-            accepted: true,
-            reason: None,
-            has_ple_table: local.has_ple_table,
-            model_fingerprints: local.model_fingerprints.clone(),
-        },
-        Err(e) => ControlMsg::HelloAck {
-            node_id: local.node_id.clone(),
-            protocol: PROTOCOL_VERSION,
-            accepted: false,
-            reason: Some(format!("{e:#}")),
-            has_ple_table: local.has_ple_table,
-            model_fingerprints: local.model_fingerprints.clone(),
-        },
-    };
-    let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
-    conn.write_frame_flush(&ack_frame).context("send hello ack")?;
-    validation?;
-
-    Ok(PeerInfo {
-        node_id,
-        protocol,
-        models,
-        max_frame_len,
-        has_ple_table,
-        model_fingerprints,
-    })
+        Ok(PeerInfo {
+            node_id,
+            protocol,
+            models,
+            max_frame_len,
+            has_ple_table,
+            model_fingerprints,
+        })
+    })();
+    match &result {
+        Ok(info) => net_dbg!(
+            "handshake success side=server local={} peer={} protocol={} has_ple_table={}",
+            local.node_id,
+            info.node_id,
+            info.protocol,
+            info.has_ple_table
+        ),
+        Err(e) => net_dbg!(
+            "handshake failure side=server local={} peer={peer:?} err={e:#}",
+            local.node_id
+        ),
+    }
+    result
 }
 
 fn validate_peer(
@@ -608,6 +761,14 @@ pub fn send_ping(
     sent_unix_ms: u64,
     payload_bytes: u32,
 ) -> anyhow::Result<()> {
+    net_dbg!(
+        "ping tx request_id={} seq={} nonce={} sent_unix_ms={} payload_bytes={}",
+        request_id,
+        seq,
+        nonce,
+        sent_unix_ms,
+        payload_bytes
+    );
     send_control(
         conn,
         request_id,
@@ -625,6 +786,14 @@ pub fn send_pong(
     sent_unix_ms: u64,
     echoed_unix_ms: u64,
 ) -> anyhow::Result<()> {
+    net_dbg!(
+        "pong tx request_id={} seq={} nonce={} sent_unix_ms={} echoed_unix_ms={}",
+        request_id,
+        seq,
+        nonce,
+        sent_unix_ms,
+        echoed_unix_ms
+    );
     send_control(
         conn,
         request_id,
@@ -846,7 +1015,7 @@ mod tests {
             models: vec!["m1".into()],
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
-            model_fingerprints: vec![fp.clone()],
+            model_fingerprints: vec![bad_fp.clone()],
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -949,7 +1118,8 @@ mod tests {
             require_ple_table: false,
             expected_model_fingerprints: vec![fp.clone()],
         };
-        let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
+        let server_expect = expect.clone();
+        let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &server_expect));
         let peer = client_handshake(&mut c, &client_hello, &expect).expect("client");
         assert_eq!(peer.node_id, "server");
         assert_eq!(peer.model_fingerprints, vec![fp.clone()]);

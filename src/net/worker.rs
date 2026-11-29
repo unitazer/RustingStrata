@@ -1,3 +1,4 @@
+use crate::net::debug::net_dbg;
 use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor, BOUNDARY_VERSION};
 use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
 use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
@@ -326,11 +327,13 @@ fn rx_loop(
                 }
             }
             Ok(None) => {
+                net_dbg!("worker rx connection close reason=eof");
                 let _ = send_inbound(&in_tx, &shared, InboundMsg::Eof);
                 break;
             }
             Err(e) => {
                 let msg = format!("{e:#}");
+                net_dbg!("worker rx connection error err={msg}");
                 shared.record_error(format!("rx: {msg}"));
                 let _ = send_inbound(&in_tx, &shared, InboundMsg::RxError(msg));
                 break;
@@ -441,7 +444,9 @@ fn tx_loop(
                         }
                     }
                     Err(e) => {
-                        shared.record_error(format!("tx: {e:#}"));
+                        let msg = format!("{e:#}");
+                        net_dbg!("worker tx connection error err={msg}");
+                        shared.record_error(format!("tx: {msg}"));
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -572,6 +577,14 @@ fn handle_control<E: StageExecutor>(
             sent_unix_ms,
             ..
         } => {
+            net_dbg!(
+                "ping rx node={} request_id={} seq={} nonce={} sent_unix_ms={}",
+                st.cfg.node_id,
+                request_id,
+                seq,
+                nonce,
+                sent_unix_ms
+            );
             let echoed_unix_ms = now_unix_ms();
             let pong = Frame::control(
                 request_id,
@@ -583,6 +596,14 @@ fn handle_control<E: StageExecutor>(
                 },
             )
             .context("encode pong")?;
+            net_dbg!(
+                "pong tx node={} request_id={} seq={} nonce={} echoed_unix_ms={}",
+                st.cfg.node_id,
+                request_id,
+                seq,
+                nonce,
+                echoed_unix_ms
+            );
             send_outbound(out_tx, shared, OutboundMsg::Frame(pong)).map_err(|_| anyhow!("outbound queue closed"))?;
             // RTT sample: best-effort from local wall clock delta.
             let now = now_unix_ms();
@@ -593,7 +614,13 @@ fn handle_control<E: StageExecutor>(
             }
             Ok(())
         }
-        ControlMsg::Heartbeat { .. } => {
+        ControlMsg::Heartbeat { node_id, unix_ms } => {
+            net_dbg!(
+                "heartbeat rx node={} peer={} unix_ms={}",
+                st.cfg.node_id,
+                node_id,
+                unix_ms
+            );
             let ack = Frame::control(
                 CONTROL_REQUEST_ID,
                 st.alloc_control_seq(),
@@ -603,13 +630,27 @@ fn handle_control<E: StageExecutor>(
                 },
             )
             .context("encode heartbeat ack")?;
+            net_dbg!("heartbeat tx node={}", st.cfg.node_id);
             send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
             Ok(())
         }
         ControlMsg::Cancel { request_id, reason } => {
+            net_dbg!(
+                "cancel rx node={} request_id={} reason={:?}",
+                st.cfg.node_id,
+                request_id,
+                reason
+            );
             st.cancelled.insert(request_id);
             st.active_requests.remove(&request_id);
-            st.executor.cancel(request_id).with_context(|| format!("cancel request {request_id}"))?;
+            if let Err(e) = st.executor.cancel(request_id).with_context(|| format!("cancel request {request_id}")) {
+                net_dbg!(
+                    "cancel error node={} request_id={} err={e:#}",
+                    st.cfg.node_id,
+                    request_id
+                );
+                return Err(e);
+            }
             let ack = Frame::control(
                 request_id,
                 st.alloc_control_seq(),
@@ -619,15 +660,42 @@ fn handle_control<E: StageExecutor>(
                 },
             )
             .context("encode cancel ack")?;
+            net_dbg!("cancel ack tx node={} request_id={}", st.cfg.node_id, request_id);
             send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
             Ok(())
         }
         ControlMsg::Assignment {
             model_id,
-            generation: _,
+            generation,
             range,
         } => {
-            apply_assignment(st, shared, model_id, range)?;
+            net_dbg!(
+                "assignment received node={} model={} generation={} range={}..{}",
+                st.cfg.node_id,
+                model_id,
+                generation,
+                range.start,
+                range.end
+            );
+            if let Err(e) = apply_assignment(st, shared, model_id.clone(), range.clone()) {
+                net_dbg!(
+                    "assignment rejected node={} model={} generation={} range={}..{} err={e:#}",
+                    st.cfg.node_id,
+                    model_id,
+                    generation,
+                    range.start,
+                    range.end
+                );
+                return Err(e);
+            }
+            net_dbg!(
+                "assignment applied node={} model={} generation={} range={}..{}",
+                st.cfg.node_id,
+                model_id,
+                generation,
+                range.start,
+                range.end
+            );
             Ok(())
         }
         ControlMsg::Error { code, message } => {
@@ -732,22 +800,68 @@ fn apply_assignment<E: StageExecutor>(
                 )
             }
         );
-        clear_active_requests_at_boundary(st)?;
-        let factory = st.reload.as_mut().expect("reload factory checked above");
-        let mut new_executor = factory(range.clone()).with_context(|| {
-            format!("reload executor for assignment {}..{}", range.start, range.end)
-        })?;
-        let new_range = new_executor.range();
-        ensure!(
-            new_range == range,
-            "reloaded executor range {}..{} does not match assignment {}..{}",
-            new_range.start,
-            new_range.end,
+        net_dbg!(
+            "repartition reload start node={} model={} old={}..{} new={}..{}",
+            st.cfg.node_id,
+            model_id,
+            current_range.start,
+            current_range.end,
             range.start,
             range.end
         );
-        new_executor.reset()?;
+        clear_active_requests_at_boundary(st)?;
+        let factory = st.reload.as_mut().expect("reload factory checked above");
+        let mut new_executor = match factory(range.clone()).with_context(|| {
+            format!("reload executor for assignment {}..{}", range.start, range.end)
+        }) {
+            Ok(ex) => ex,
+            Err(e) => {
+                net_dbg!(
+                    "repartition reload failure node={} model={} range={}..{} err={e:#}",
+                    st.cfg.node_id,
+                    model_id,
+                    range.start,
+                    range.end
+                );
+                return Err(e);
+            }
+        };
+        let new_range = new_executor.range();
+        if new_range != range {
+            let err = anyhow!(
+                "reloaded executor range {}..{} does not match assignment {}..{}",
+                new_range.start,
+                new_range.end,
+                range.start,
+                range.end
+            );
+            net_dbg!(
+                "repartition reload failure node={} model={} range={}..{} err={err:#}",
+                st.cfg.node_id,
+                model_id,
+                range.start,
+                range.end
+            );
+            return Err(err);
+        }
+        if let Err(e) = new_executor.reset() {
+            net_dbg!(
+                "repartition reload failure node={} model={} range={}..{} err={e:#}",
+                st.cfg.node_id,
+                model_id,
+                range.start,
+                range.end
+            );
+            return Err(e);
+        }
         st.executor = new_executor;
+        net_dbg!(
+            "repartition reload success node={} model={} range={}..{}",
+            st.cfg.node_id,
+            model_id,
+            range.start,
+            range.end
+        );
     } else if !st.active_requests.is_empty() && st.assigned_range.as_ref() != Some(&range) {
         clear_active_requests_at_boundary(st)?;
     }
@@ -812,12 +926,38 @@ fn handle_activation<E: StageExecutor>(
 
     let batch = activation_to_boundary(request_id, seq, &meta, data)?;
     st.executor.import_boundary(&batch)?;
-    if batch.nt == 1 {
-        st.executor.decode_step()?;
+    net_dbg!(
+        "compute step start node={} request_id={} seq={} nt={} pos={}",
+        st.cfg.node_id,
+        request_id,
+        seq,
+        batch.nt,
+        batch.pos
+    );
+    let step_res = if batch.nt == 1 {
+        st.executor.decode_step()
     } else {
-        st.executor.prefill_step(batch.nt)?;
+        st.executor.prefill_step(batch.nt)
+    };
+    if let Err(e) = step_res {
+        net_dbg!(
+            "compute step error node={} request_id={} seq={} nt={} err={e:#}",
+            st.cfg.node_id,
+            request_id,
+            seq,
+            batch.nt
+        );
+        return Err(e);
     }
+    net_dbg!(
+        "compute step end node={} request_id={} seq={} nt={}",
+        st.cfg.node_id,
+        request_id,
+        seq,
+        batch.nt
+    );
     if st.cancelled.contains(&request_id) {
+        net_dbg!("cancel observed node={} request_id={} seq={}", st.cfg.node_id, request_id, seq);
         st.executor.cancel(request_id)?;
         st.active_requests.remove(&request_id);
         return Ok(());

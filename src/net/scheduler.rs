@@ -1,4 +1,5 @@
 use crate::net::config::SchedulerConfig;
+use crate::net::debug::net_dbg;
 use crate::net::partition::{
     bootstrap_contiguous, plan_incremental_rebalance, validate_contiguous_assignments, Assignment,
     MoveCostEstimate, NodePartitionSpec, RebalanceBoundary, RebalanceMove, RebalancePlan,
@@ -299,6 +300,20 @@ impl Scheduler {
                 node_id: None,
                 detail: "provisional bootstrap assignment from live/static capacity".to_string(),
             });
+            net_dbg!(
+                "scheduler evaluate decision provisional_bootstrap=true triggers={} capacity_updates={} assignments={}",
+                triggers.len(),
+                capacity_updates.len(),
+                target.len()
+            );
+            for t in &triggers {
+                net_dbg!(
+                    "scheduler trigger kind={:?} node={:?} detail={}",
+                    t.kind,
+                    t.node_id,
+                    t.detail
+                );
+            }
             return Ok(SchedulerDecision {
                 target_assignments: target,
                 plan,
@@ -352,6 +367,22 @@ impl Scheduler {
             });
         }
 
+        net_dbg!(
+            "scheduler evaluate decision provisional_bootstrap=false has_changes={} moves={} triggers={} capacity_updates={} deferred={}",
+            !plan.moves.is_empty(),
+            plan.moves.len(),
+            triggers.len(),
+            capacity_updates.len(),
+            in_cooldown && !has_hard_pressure && plan.moves.is_empty() && !triggers.is_empty()
+        );
+        for t in &triggers {
+            net_dbg!(
+                "scheduler trigger kind={:?} node={:?} detail={}",
+                t.kind,
+                t.node_id,
+                t.detail
+            );
+        }
         self.last_target = target.clone();
         Ok(SchedulerDecision {
             target_assignments: target,

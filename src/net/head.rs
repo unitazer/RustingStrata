@@ -1,4 +1,5 @@
 use crate::net::config::{ClusterConfig, NodeRole, TransportConfig};
+use crate::net::debug::net_dbg;
 use crate::net::executor::{BoundaryBatch, BoundaryFlags, BOUNDARY_VERSION};
 use crate::net::partition::{
     bootstrap_contiguous, validate_contiguous_assignments, Assignment, NodePartitionSpec,
@@ -342,6 +343,13 @@ impl HeadRuntime {
         ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
         batch.validate().context("invalid boundary batch")?;
         ensure!(batch.request_id != 0, "request_id must be non-zero");
+        net_dbg!(
+            "head request submit request_id={} seq={} layer_start={} layer_end={}",
+            batch.request_id,
+            batch.seq,
+            batch.layer_start,
+            batch.layer_end
+        );
         self.submit_tx
             .try_send(SubmitCmd::Submit(batch))
             .map_err(|e| match e {
@@ -353,6 +361,7 @@ impl HeadRuntime {
     /// Cancels a request across the pipeline.
     pub fn cancel(&self, request_id: u64, reason: Option<String>) -> anyhow::Result<()> {
         ensure!(request_id != 0, "request_id must be non-zero");
+        net_dbg!("head request cancel request_id={} reason={:?}", request_id, reason);
         self.submit_tx
             .try_send(SubmitCmd::Cancel { request_id, reason })
             .map_err(|e| match e {
@@ -621,6 +630,14 @@ fn connect_peer(
     .context("encode assignment")?;
     conn.write_frame_flush(&assign_frame)
         .with_context(|| format!("send assignment to {}", node.node_id))?;
+    net_dbg!(
+        "assignment sent peer={} model={} generation={} range={}..{}",
+        node.node_id,
+        model_id,
+        assignment_generation,
+        range.start,
+        range.end
+    );
 
     let tx_conn = conn.try_clone().context("clone peer connection for tx")?;
     let rx_conn = conn;
@@ -707,11 +724,13 @@ fn peer_rx_loop(
                 }
             }
             Ok(None) => {
+                net_dbg!("head peer connection close peer={} reason=eof", peer_id);
                 let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Eof { peer_id: peer_id.clone() });
                 break;
             }
             Err(e) => {
                 let err = format!("{e:#}");
+                net_dbg!("head peer connection error peer={} err={err}", peer_id);
                 {
                     let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
                     st.connected = false;
@@ -752,7 +771,7 @@ fn send_peer_inbound(
 fn peer_tx_loop(
     mut conn: FramedConnection,
     out_rx: Receiver<PeerOutbound>,
-    _peer_id: String,
+    peer_id: String,
     stats: Arc<Mutex<PeerStatsInner>>,
     outbound_depth: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -773,6 +792,7 @@ fn peer_tx_loop(
                 let len = frame.header().len as u64;
                 if let Err(e) = conn.write_frame(&frame) {
                     let err = format!("{e:#}");
+                    net_dbg!("head peer tx connection error peer={} err={err}", peer_id);
                     let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
                     st.connected = false;
                     st.link.last_error = Some(format!("tx: {err}"));
@@ -963,73 +983,98 @@ fn handle_apply_assignments(
     assignments: Vec<Assignment>,
     generation: u64,
 ) -> anyhow::Result<()> {
-    ensure!(
-        active.is_empty(),
-        "cannot apply assignments while requests are active (request boundary required)"
+    net_dbg!(
+        "head assignment apply start model={} generation={} assignments={}",
+        st.model_id,
+        generation,
+        assignments.len()
     );
-    validate_contiguous_assignments(&assignments, st.n_layer)
-        .context("invalid contiguous assignments")?;
-    let new_nodes: HashSet<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
-    let cur_nodes: HashSet<String> = st.peer_senders.keys().cloned().collect();
-    ensure!(
-        new_nodes == cur_nodes,
-        "dynamic membership changes are not supported"
-    );
+    let result: anyhow::Result<()> = (|| {
+        ensure!(
+            active.is_empty(),
+            "cannot apply assignments while requests are active (request boundary required)"
+        );
+        validate_contiguous_assignments(&assignments, st.n_layer)
+            .context("invalid contiguous assignments")?;
+        let new_nodes: HashSet<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
+        let cur_nodes: HashSet<String> = st.peer_senders.keys().cloned().collect();
+        ensure!(
+            new_nodes == cur_nodes,
+            "dynamic membership changes are not supported"
+        );
 
-    for a in &assignments {
-        let frame = Frame::control(
-            CONTROL_REQUEST_ID,
-            0,
-            ControlMsg::Assignment {
-                model_id: st.model_id.clone(),
+        for a in &assignments {
+            let frame = Frame::control(
+                CONTROL_REQUEST_ID,
+                0,
+                ControlMsg::Assignment {
+                    model_id: st.model_id.clone(),
+                    generation,
+                    range: LayerRange {
+                        start: a.layers.start,
+                        end: a.layers.end,
+                    },
+                },
+            )
+            .context("encode reassignment")?;
+            let sender = st
+                .peer_senders
+                .get(&a.node_id)
+                .ok_or_else(|| anyhow!("missing sender for node {}", a.node_id))?;
+            send_peer_frame(
+                &sender.tx,
+                &sender.outbound_depth,
+                &st.stats,
+                &a.node_id,
+                frame,
+                &st.stop,
+            )
+            .with_context(|| format!("send reassignment to {}", a.node_id))?;
+            net_dbg!(
+                "assignment sent peer={} model={} generation={} range={}..{}",
+                a.node_id,
+                st.model_id,
                 generation,
-                range: LayerRange {
+                a.layers.start,
+                a.layers.end
+            );
+        }
+
+        let mut new_ordered = Vec::with_capacity(assignments.len());
+        for a in &assignments {
+            let sender = st
+                .peer_senders
+                .get_mut(&a.node_id)
+                .ok_or_else(|| anyhow!("missing peer sender for assignment node {}", a.node_id))?;
+            sender.range = a.layers.start..a.layers.end;
+            new_ordered.push(a.node_id.clone());
+        }
+        st.ordered_nodes = new_ordered;
+        rank_by_node.clear();
+        for (i, n) in st.ordered_nodes.iter().enumerate() {
+            rank_by_node.insert(n.clone(), i);
+        }
+        let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+        for a in &assignments {
+            if let Some(p) = stats.peers.get_mut(&a.node_id) {
+                p.assigned_model = Some(st.model_id.clone());
+                p.range = Some(LayerRange {
                     start: a.layers.start,
                     end: a.layers.end,
-                },
-            },
-        )
-        .context("encode reassignment")?;
-        let sender = st
-            .peer_senders
-            .get(&a.node_id)
-            .ok_or_else(|| anyhow!("missing sender for node {}", a.node_id))?;
-        send_peer_frame(
-            &sender.tx,
-            &sender.outbound_depth,
-            &st.stats,
-            &a.node_id,
-            frame,
-            &st.stop,
-        )
-        .with_context(|| format!("send reassignment to {}", a.node_id))?;
-    }
-
-    let mut new_ordered = Vec::with_capacity(assignments.len());
-    for a in &assignments {
-        let sender = st
-            .peer_senders
-            .get_mut(&a.node_id)
-            .ok_or_else(|| anyhow!("missing peer sender for assignment node {}", a.node_id))?;
-        sender.range = a.layers.start..a.layers.end;
-        new_ordered.push(a.node_id.clone());
-    }
-    st.ordered_nodes = new_ordered;
-    rank_by_node.clear();
-    for (i, n) in st.ordered_nodes.iter().enumerate() {
-        rank_by_node.insert(n.clone(), i);
-    }
-    let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
-    for a in &assignments {
-        if let Some(p) = stats.peers.get_mut(&a.node_id) {
-            p.assigned_model = Some(st.model_id.clone());
-            p.range = Some(LayerRange {
-                start: a.layers.start,
-                end: a.layers.end,
-            });
+                });
+            }
         }
+        Ok(())
+    })();
+    match &result {
+        Ok(()) => net_dbg!("head assignment apply success model={} generation={}", st.model_id, generation),
+        Err(e) => net_dbg!(
+            "head assignment apply failure model={} generation={} err={e:#}",
+            st.model_id,
+            generation
+        ),
     }
-    Ok(())
+    result
 }
 
 fn handle_cancel(
@@ -1044,6 +1089,7 @@ fn handle_cancel(
     active.remove(&request_id);
     if !was_cancelled {
         // Broadcast cancel to all peers - simple and safe for contiguous pipeline.
+        net_dbg!("head cancel broadcast request_id={} reason={:?}", request_id, reason);
         let frame = Frame::control(
             CONTROL_REQUEST_ID,
             0,
@@ -1113,6 +1159,12 @@ fn handle_peer_frame(
                 req.done = true;
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
+                net_dbg!(
+                    "head request terminal request_id={} seq={} layer_end={}",
+                    request_id,
+                    seq,
+                    boundary_layer
+                );
                 let _ = st.event_tx.try_send(HeadEvent::Terminal { request_id, seq, batch });
                 return Ok(());
             }
@@ -1145,9 +1197,16 @@ fn handle_peer_control(
     cancelled: &mut HashSet<u64>,
 ) -> anyhow::Result<()> {
     match msg {
-        ControlMsg::Pong { sent_unix_ms, .. } => {
+        ControlMsg::Pong { nonce, sent_unix_ms, .. } => {
             let now = now_unix_ms();
             let rtt_s = if now >= sent_unix_ms { (now - sent_unix_ms) as f64 / 1000.0 } else { 0.0 };
+            net_dbg!(
+                "pong rx peer={} nonce={} sent_unix_ms={} rtt_ms={:.3}",
+                peer_id,
+                nonce,
+                sent_unix_ms,
+                rtt_s * 1000.0
+            );
             let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = stats.peers.get_mut(&peer_id) {
                 let mut tracker = LatencyTracker::new(0.2, 128);
@@ -1165,7 +1224,8 @@ fn handle_peer_control(
             }
             Ok(())
         }
-        ControlMsg::Heartbeat { unix_ms, .. } => {
+        ControlMsg::Heartbeat { node_id, unix_ms } => {
+            net_dbg!("heartbeat rx peer={} node={} unix_ms={}", peer_id, node_id, unix_ms);
             let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = stats.peers.get_mut(&peer_id) {
                 p.last_heartbeat_unix_ms = Some(unix_ms);
@@ -1193,9 +1253,17 @@ fn handle_peer_control(
                     p.link.last_error = Some(format!("{code}: {message}"));
                 }
             }
+            net_dbg!(
+                "head peer error peer={} request_id={} code={} message={}",
+                peer_id,
+                request_id,
+                code,
+                message
+            );
             if request_id != 0 {
                 if active.remove(&request_id).is_some() {
                     cancelled.remove(&request_id);
+                    net_dbg!("head request error request_id={} code={} message={}", request_id, code, message);
                     let _ = st.event_tx.try_send(HeadEvent::Error { request_id, code, message });
                 }
             } else {
@@ -1203,16 +1271,19 @@ fn handle_peer_control(
                 let ids: Vec<u64> = active.keys().copied().collect();
                 for rid in ids {
                     active.remove(&rid);
+                    let msg = format!("peer {peer_id}: {message}");
+                    net_dbg!("head request error request_id={} code={} message={}", rid, code, msg);
                     let _ = st.event_tx.try_send(HeadEvent::Error {
                         request_id: rid,
                         code,
-                        message: format!("peer {peer_id}: {message}"),
+                        message: msg,
                     });
                 }
             }
             Ok(())
         }
         ControlMsg::Cancel { request_id, reason } => {
+            net_dbg!("head cancel received peer={} request_id={} reason={:?}", peer_id, request_id, reason);
             if request_id != 0 {
                 active.remove(&request_id);
                 cancelled.insert(request_id);
@@ -1302,15 +1373,17 @@ fn maybe_send_pings(st: &mut RouterState, nonce: &mut u64, last_ping: &mut Insta
     *last_ping = Instant::now();
     let sent_unix_ms = now_unix_ms();
     for (peer_id, sender) in &st.peer_senders {
+        let n = *nonce;
         let frame = match Frame::control(
             CONTROL_REQUEST_ID,
-            *nonce,
-            ControlMsg::Ping { nonce: *nonce, sent_unix_ms, payload_bytes: 0 },
+            n,
+            ControlMsg::Ping { nonce: n, sent_unix_ms, payload_bytes: 0 },
         ) {
             Ok(f) => f,
             Err(_) => continue,
         };
         *nonce = nonce.saturating_add(1);
+        net_dbg!("ping tx peer={} nonce={} sent_unix_ms={}", peer_id, n, sent_unix_ms);
         let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, peer_id, frame, &st.stop);
     }
 }

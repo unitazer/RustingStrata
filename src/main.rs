@@ -772,10 +772,22 @@ impl<'a> DistributedRunner<'a> {
             out.seq,
             out.layer_end
         );
+        if rusting_strata::net::debug::enabled() {
+            say!(
+                "net: head request submit remote request_id={} seq={} layer_start={} layer_end={}",
+                out.request_id,
+                out.seq,
+                out.layer_start,
+                out.layer_end
+            );
+        }
         remote.submit(out.clone()).context("submit to remote head runtime")?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                if rusting_strata::net::debug::enabled() {
+                    say!("net: head request cancel request_id={} reason=client_disconnected", out.request_id);
+                }
                 let _ = remote.cancel(out.request_id, Some("client disconnected".into()));
                 anyhow::bail!("client closed the connection");
             }
@@ -791,16 +803,25 @@ impl<'a> DistributedRunner<'a> {
             match ev {
                 rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, batch: out_batch } => {
                     if request_id == out.request_id && seq == out.seq {
+                        if rusting_strata::net::debug::enabled() {
+                            say!("net: head request terminal request_id={} seq={}", request_id, seq);
+                        }
                         return Ok(out_batch);
                     }
                 }
                 rusting_strata::net::head::HeadEvent::Cancelled { request_id, reason } if request_id == out.request_id => {
+                    if rusting_strata::net::debug::enabled() {
+                        say!("net: head request cancel request_id={} reason={:?}", request_id, reason);
+                    }
                     anyhow::bail!(
                         "distributed request {request_id} cancelled: {}",
                         reason.unwrap_or_else(|| "cancelled".into())
                     );
                 }
                 rusting_strata::net::head::HeadEvent::Error { request_id, code, message } if request_id == out.request_id => {
+                    if rusting_strata::net::debug::enabled() {
+                        say!("net: head request error request_id={} code={} message={}", request_id, code, message);
+                    }
                     anyhow::bail!("distributed request {request_id} error {code}: {message}");
                 }
                 _ => {}
@@ -3084,8 +3105,14 @@ fn run_worker(
                     })
                 });
             say!("worker runtime: listening on {addr}, waiting for head connection (GPU executor)");
+            if rusting_strata::net::debug::enabled() {
+                say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
+            }
             let (stream, peer_addr) = accept(&listener, &cluster.transport)?;
             say!("worker: accepted connection from {peer_addr}");
+            if rusting_strata::net::debug::enabled() {
+                say!("net: connection open node={} peer={peer_addr}", node_id);
+            }
             let mut conn = FramedConnection::from_stream(stream, cluster.transport.max_frame_len);
             let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
                 .with_context(|| format!("handshake failed from {peer_addr}"))?;
@@ -3094,8 +3121,16 @@ fn run_worker(
                 .context("spawn worker runtime")?;
             let res = handle.join();
             match res {
-                Ok(()) => say!("worker: connection from {} closed", peer.node_id),
+                Ok(()) => {
+                    if rusting_strata::net::debug::enabled() {
+                        say!("net: connection close node={} peer={} reason=session_end", node_id, peer.node_id);
+                    }
+                    say!("worker: connection from {} closed", peer.node_id)
+                }
                 Err(e) => {
+                    if rusting_strata::net::debug::enabled() {
+                        say!("net: connection error node={} peer={} err={e:#}", node_id, peer.node_id);
+                    }
                     say!("worker: runtime error from {}: {e:#}", peer.node_id);
                     return Err(e);
                 }
@@ -3155,8 +3190,14 @@ fn run_worker(
         mem_budget / (1024 * 1024)
     );
     say!("worker runtime: listening on {addr}, waiting for head connection (CPU executor)");
+    if rusting_strata::net::debug::enabled() {
+        say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
+    }
     let (stream, peer_addr) = accept(&listener, &cluster.transport)?;
     say!("worker: accepted connection from {peer_addr}");
+    if rusting_strata::net::debug::enabled() {
+        say!("net: connection open node={} peer={peer_addr}", node_id);
+    }
     let mut conn = FramedConnection::from_stream(stream, cluster.transport.max_frame_len);
     let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
         .with_context(|| format!("handshake failed from {peer_addr}"))?;
@@ -3165,8 +3206,16 @@ fn run_worker(
         .context("spawn worker runtime")?;
     let res = handle.join();
     match res {
-        Ok(()) => say!("worker: connection from {} closed", peer.node_id),
+        Ok(()) => {
+            if rusting_strata::net::debug::enabled() {
+                say!("net: connection close node={} peer={} reason=session_end", node_id, peer.node_id);
+            }
+            say!("worker: connection from {} closed", peer.node_id)
+        }
         Err(e) => {
+            if rusting_strata::net::debug::enabled() {
+                say!("net: connection error node={} peer={} err={e:#}", node_id, peer.node_id);
+            }
             say!("worker: runtime error from {}: {e:#}", peer.node_id);
             return Err(e);
         }
