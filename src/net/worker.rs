@@ -608,20 +608,31 @@ fn compute_loop<E: StageExecutor>(
                 }
                 InboundMsg::Frame(frame) => {
                     let req_id = frame.header().request_id;
+                    let is_assignment_control = matches!(
+                        frame,
+                        Frame::Control {
+                            msg: ControlMsg::Assignment { .. },
+                            ..
+                        }
+                    );
                     if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
                         let msg = format!("{e:#}");
                         shared.record_error(format!("compute: {msg}"));
-                        let active_ids: Vec<u64> = st.active_requests.keys().copied().collect();
-                        for rid in active_ids {
-                            let _ = st.executor.cancel(rid);
-                            st.active_requests.remove(&rid);
-                            st.retired.insert_allow_stale(rid);
+                        if is_assignment_control {
+                            let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
+                        } else {
+                            let active_ids: Vec<u64> = st.active_requests.keys().copied().collect();
+                            for rid in active_ids {
+                                let _ = st.executor.cancel(rid);
+                                st.active_requests.remove(&rid);
+                                st.retired.insert_allow_stale(rid);
+                            }
+                            if req_id != 0 {
+                                st.retired.insert_allow_stale(req_id);
+                            }
+                            let _ = st.executor.reset();
+                            let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                         }
-                        if req_id != 0 {
-                            st.retired.insert_allow_stale(req_id);
-                        }
-                        let _ = st.executor.reset();
-                        let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                     }
                     shared.set_executor_stats(st.executor.stats());
                 }
@@ -1916,12 +1927,93 @@ mod tests {
         }
         assert!(saw_error, "expected reload failure error");
 
-        send_activation(&mut head, 11, 0, 0);
+        send_activation(&mut head, 10, 1, 1);
         let out = recv_activation(&mut head);
-        assert_eq!(out.header().request_id, 11);
+        assert_eq!(out.header().request_id, 10);
+        assert_eq!(out.header().seq, 1);
         assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
         let snap = handle.stats();
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
+        assert_eq!(snap.executor.requests_started, 1);
+        assert_eq!(snap.executor.requests_cancelled, 0);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_rejected_reload_preserves_active_inflight_request() {
+        let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let factory: ExecutorReloadFactory<MockExecutor> = Box::new(move |range| {
+            reloads2.fetch_add(1, AtomicOrdering::Relaxed);
+            if range.start == 2 {
+                bail!("mock reload failure");
+            }
+            Ok(MockExecutor::new(range))
+        });
+        let mut cfg = test_cfg("wr-fail-active");
+        cfg.expected_range = None;
+        let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
+
+        let assign1 = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign1");
+        head.write_frame(&assign1).expect("write assign1");
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        let bad_assign = Frame::control(
+            0,
+            2,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 2,
+                range: LayerRange { start: 2, end: 4 },
+            },
+        )
+        .expect("bad assign");
+        head.write_frame(&bad_assign).expect("write bad assign");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                msg: ControlMsg::Error { message, .. },
+                ..
+            } = f
+            {
+                assert!(message.contains("mock reload failure"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected reload failure error");
+
+        send_activation(&mut head, 10, 1, 1);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+        assert_eq!(out.header().seq, 1);
+
+        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        let snap = handle.stats();
+        assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
+        assert_eq!(snap.executor.requests_started, 1);
+        assert_eq!(snap.executor.requests_cancelled, 0);
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
