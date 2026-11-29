@@ -618,20 +618,40 @@ fn compute_loop<E: StageExecutor>(
                     if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
                         let msg = format!("{e:#}");
                         shared.record_error(format!("compute: {msg}"));
-                        if is_assignment_control {
+                        let boundary_clear_failure = e
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<BoundaryClearResetFailure>());
+                        if is_assignment_control && boundary_clear_failure.is_none() {
                             let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                         } else {
-                            let active_ids: Vec<u64> = st.active_requests.keys().copied().collect();
-                            for rid in active_ids {
-                                let _ = st.executor.cancel(rid);
-                                st.active_requests.remove(&rid);
-                                st.retired.insert_allow_stale(rid);
+                            let mut affected: Vec<u64> = st.active_requests.keys().copied().collect();
+                            if let Some(failure) = boundary_clear_failure {
+                                for rid in &failure.request_ids {
+                                    if !affected.contains(rid) {
+                                        affected.push(*rid);
+                                    }
+                                }
                             }
-                            if req_id != 0 {
-                                st.retired.insert_allow_stale(req_id);
+                            for rid in &affected {
+                                let _ = st.executor.cancel(*rid);
+                                st.active_requests.remove(rid);
+                                st.retired.insert_allow_stale(*rid);
+                                let _ = send_error_frame(
+                                    &out_tx,
+                                    &shared,
+                                    &mut st,
+                                    *rid,
+                                    500,
+                                    msg.clone(),
+                                );
+                            }
+                            if !affected.contains(&req_id) {
+                                if req_id != 0 {
+                                    st.retired.insert_allow_stale(req_id);
+                                }
+                                let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                             }
                             let _ = st.executor.reset();
-                            let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                         }
                     }
                     shared.set_executor_stats(st.executor.stats());
@@ -901,14 +921,39 @@ fn executor_compatible_with_assignment<E: StageExecutor>(executor: &E, range: &L
     ex_range.start <= range.start && ex_range.end >= range.end
 }
 
+#[derive(Debug)]
+struct BoundaryClearResetFailure {
+    request_ids: Vec<u64>,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for BoundaryClearResetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "boundary clear reset failed: {:#}", self.source)
+    }
+}
+
+impl std::error::Error for BoundaryClearResetFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>) -> anyhow::Result<()> {
     let ids: Vec<u64> = st.active_requests.keys().copied().collect();
+    for request_id in &ids {
+        let _ = st.executor.cancel(*request_id);
+    }
+    if let Err(e) = st.executor.reset() {
+        return Err(anyhow::Error::new(BoundaryClearResetFailure {
+            request_ids: ids,
+            source: e,
+        }));
+    }
     for request_id in ids {
-        let _ = st.executor.cancel(request_id);
         st.active_requests.remove(&request_id);
         st.retired.insert_allow_stale(request_id);
     }
-    st.executor.reset()?;
     Ok(())
 }
 
@@ -1293,7 +1338,7 @@ mod tests {
         accept, bind_listener, client_handshake, server_handshake, FramedConnection, HandshakeExpect,
         HelloParams,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -1321,6 +1366,7 @@ mod tests {
         fail_on_decode: bool,
         decode_delay_ms: u64,
         cancelled: Arc<AtomicUsize>,
+        fail_reset: Arc<AtomicBool>,
     }
 
     impl MockExecutor {
@@ -1334,6 +1380,7 @@ mod tests {
                 fail_on_decode: false,
                 decode_delay_ms: 0,
                 cancelled: Arc::new(AtomicUsize::new(0)),
+                fail_reset: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -1393,6 +1440,9 @@ mod tests {
             Ok(())
         }
         fn reset(&mut self) -> anyhow::Result<()> {
+            if self.fail_reset.load(AtomicOrdering::Relaxed) {
+                bail!("mock reset failure");
+            }
             self.active = None;
             Ok(())
         }
@@ -1936,6 +1986,76 @@ mod tests {
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
         assert_eq!(snap.executor.requests_started, 1);
         assert_eq!(snap.executor.requests_cancelled, 0);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_boundary_clear_reset_failure_sends_terminal_error() {
+        let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let fail_reset = initial.fail_reset.clone();
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let factory: ExecutorReloadFactory<MockExecutor> = Box::new(move |range| {
+            reloads2.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(MockExecutor::new(range))
+        });
+        let mut cfg = test_cfg("wr-boundary-reset-fail");
+        cfg.expected_range = None;
+        let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
+
+        let assign1 = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign1");
+        head.write_frame(&assign1).expect("write assign1");
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        fail_reset.store(true, AtomicOrdering::Relaxed);
+        let assign2 = Frame::control(
+            0,
+            2,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 2,
+                range: LayerRange { start: 2, end: 4 },
+            },
+        )
+        .expect("assign2");
+        head.write_frame(&assign2).expect("write assign2");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_terminal_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                header,
+                msg: ControlMsg::Error { code, message },
+            } = f
+            {
+                if header.request_id == 10 {
+                    assert_eq!(code, 500);
+                    assert!(message.contains("mock reset failure"), "{message}");
+                    saw_terminal_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_terminal_error, "expected terminal error for active request");
+        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
