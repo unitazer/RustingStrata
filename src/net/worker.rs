@@ -649,9 +649,22 @@ fn compute_loop<E: StageExecutor>(
                                 if req_id != 0 {
                                     st.retired.insert_allow_stale(req_id);
                                 }
-                                let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
+                                let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg.clone());
                             }
-                            let _ = st.executor.reset();
+                            if boundary_clear_failure.is_some() {
+                                shared.record_error(format!(
+                                    "fatal executor reset failure; worker stopping: {msg}"
+                                ));
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if let Err(reset_err) = st.executor.reset() {
+                                shared.record_error(format!(
+                                    "fatal executor reset failure after compute error; worker stopping: {reset_err:#}"
+                                ));
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                     shared.set_executor_stats(st.executor.stats());
@@ -855,13 +868,7 @@ fn handle_control<E: StageExecutor>(
         ControlMsg::Metrics { .. } => Ok(()),
         ControlMsg::Reset { reason } => {
             net_dbg!("reset rx node={} reason={:?}", st.cfg.node_id, reason);
-            let ids: Vec<u64> = st.active_requests.keys().copied().collect();
-            for request_id in ids {
-                let _ = st.executor.cancel(request_id);
-                st.active_requests.remove(&request_id);
-                st.retired.insert_allow_stale(request_id);
-            }
-            st.executor.reset()?;
+            clear_active_requests_at_boundary(st)?;
             Ok(())
         }
         ControlMsg::Hello { .. }
@@ -2057,9 +2064,104 @@ mod tests {
         assert!(saw_terminal_error, "expected terminal error for active request");
         assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
 
+        let mut closed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match head.read_frame() {
+                Ok(None) | Err(_) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        assert!(
+            closed,
+            "worker should fail closed after boundary-clear reset failure"
+        );
+
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
-        let _ = handle.join();
+        handle.join().expect("worker join");
+    }
+
+    #[test]
+    fn worker_reset_failure_terminalizes_requests_and_fails_closed() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let fail_reset = exec.fail_reset.clone();
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w-reset-fail"));
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        fail_reset.store(true, AtomicOrdering::Relaxed);
+        let reset = Frame::control(
+            0,
+            2,
+            ControlMsg::Reset {
+                reason: Some("test reset".to_string()),
+            },
+        )
+        .expect("reset");
+        head.write_frame(&reset).expect("write reset");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_terminal_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                header,
+                msg: ControlMsg::Error { code, message },
+            } = f
+            {
+                if header.request_id == 10 {
+                    assert_eq!(code, 500);
+                    assert!(message.contains("mock reset failure"), "{message}");
+                    saw_terminal_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_terminal_error,
+            "expected terminal error for active request on reset failure"
+        );
+
+        let mut closed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match head.read_frame() {
+                Ok(None) | Err(_) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        assert!(
+            closed,
+            "worker should fail closed after reset failure"
+        );
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        handle.join().expect("worker join");
     }
 
     #[test]
