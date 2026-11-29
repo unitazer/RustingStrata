@@ -21,25 +21,30 @@ const RECENT_REQUEST_RETENTION: usize = 8192;
 struct RecentRequestIds {
     order: VecDeque<u64>,
     ids: HashSet<u64>,
+    pruned_floor: u64,
 }
 
 impl RecentRequestIds {
     fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
-        self.ids.contains(id.borrow())
+        let id = *id.borrow();
+        id <= self.pruned_floor || self.ids.contains(&id)
     }
 
     fn insert(&mut self, id: u64) -> bool {
-        if self.ids.insert(id) {
-            self.order.push_back(id);
-            self.prune();
-            true
-        } else {
-            false
+        if id <= self.pruned_floor || self.ids.contains(&id) {
+            return false;
         }
+        self.ids.insert(id);
+        self.order.push_back(id);
+        self.prune();
+        true
     }
 
     fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
+        if id <= self.pruned_floor {
+            return false;
+        }
         if !self.ids.remove(&id) {
             return false;
         }
@@ -55,6 +60,9 @@ impl RecentRequestIds {
                 break;
             };
             self.ids.remove(&old);
+            if old > self.pruned_floor {
+                self.pruned_floor = old;
+            }
         }
     }
 
@@ -1415,9 +1423,23 @@ fn handle_peer_frame(
             let Some(req) = active.get_mut(&request_id) else {
                 return Ok(());
             };
-            // Validate ordering/light sanity.
-            if seq + 1 != req.next_seq && req.next_seq != 0 && seq != req.next_seq.saturating_sub(1) {
-                // Worker emits same seq as input; next_seq tracks expected submit seq, so allow match on last.
+            let inflight_seq = req.next_seq.saturating_sub(1);
+            let expected_rank = req.last_stage;
+            let Some(&sender_rank) = rank_by_node.get(&peer_id) else {
+                return Ok(());
+            };
+            if seq != inflight_seq || sender_rank != expected_rank || req.done {
+                net_dbg!(
+                    "head drop activation request_id={} seq={} peer={} sender_rank={} expected_seq={} expected_rank={} done={}",
+                    request_id,
+                    seq,
+                    peer_id,
+                    sender_rank,
+                    inflight_seq,
+                    expected_rank,
+                    req.done
+                );
+                return Ok(());
             }
             let mut batch = match activation_to_boundary(request_id, seq, &meta, &payload[data_offset..]) {
                 Ok(b) => b,
@@ -2734,10 +2756,102 @@ mod tests {
         }
         assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
         for id in 1..=10 {
-            assert!(!ids.contains(id), "old id {id} should be pruned");
+            assert!(ids.contains(id), "pruned id {id} should be guarded by floor");
+            assert!(!ids.insert(id), "pruned id {id} must not be reinserted");
         }
         for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "recent id {id} should be retained");
         }
+    }
+
+    #[test]
+    fn head_drops_stale_response_seq_and_keeps_router_alive() {
+        use crate::net::transport::FramedConnection;
+
+        let listener = bind_listener("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let worker_jh = thread::spawn(move || -> anyhow::Result<()> {
+            let (stream, _) = accept(&listener, &TransportConfig::default())?;
+            stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
+            let hello = HelloParams {
+                node_id: "w0".to_string(),
+                models: vec!["m".to_string()],
+                max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
+                model_fingerprints: Vec::new(),
+                caps: crate::net::protocol::NodeWireCaps::default(),
+            };
+            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
+
+            let mut saw_assignment = false;
+            let mut saw_activation = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !saw_activation {
+                match conn.read_frame() {
+                    Ok(Some(Frame::Control { msg: ControlMsg::Assignment { .. }, .. })) => {
+                        saw_assignment = true;
+                    }
+                    Ok(Some(Frame::Activation { header, meta, .. })) if saw_assignment => {
+                        let bad = BoundaryBatch::hidden(
+                            header.request_id,
+                            header.seq.saturating_add(1),
+                            1,
+                            0,
+                            4,
+                            LayerRange { start: 0, end: 2 },
+                            vec![9.0, 9.0, 9.0, 9.0],
+                        );
+                        let bad_frame = boundary_to_activation_frame(
+                            header.request_id,
+                            bad.seq,
+                            &meta.model_id,
+                            meta.session_id,
+                            &bad,
+                            meta.dtype,
+                        )?;
+                        conn.write_frame(&bad_frame)?;
+
+                        let good = BoundaryBatch::hidden(
+                            header.request_id,
+                            header.seq,
+                            1,
+                            0,
+                            4,
+                            LayerRange { start: 0, end: 2 },
+                            vec![1.0, 2.0, 3.0, 4.0],
+                        );
+                        let good_frame = boundary_to_activation_frame(
+                            header.request_id,
+                            good.seq,
+                            &meta.model_id,
+                            meta.session_id,
+                            &good,
+                            meta.dtype,
+                        )?;
+                        conn.write_frame(&good_frame)?;
+                        saw_activation = true;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        });
+
+        let cluster = make_cluster("m", 2, &[("w0", &addr, LayerRange { start: 0, end: 2 })]);
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head"))
+            .expect("connect head");
+
+        let batch = BoundaryBatch::hidden(88, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch).expect("submit");
+        let out = recv_terminal(&head, 88);
+        assert_eq!(out.seq, 0);
+        assert_eq!(out.x, vec![1.0, 2.0, 3.0, 4.0]);
+
+        head.shutdown();
+        let _ = head.join();
+        worker_jh.join().expect("worker join").expect("worker ok");
     }
 }

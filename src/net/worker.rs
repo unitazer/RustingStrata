@@ -19,31 +19,22 @@ const RECENT_REQUEST_RETENTION: usize = 8192;
 struct RecentRequestIds {
     order: VecDeque<u64>,
     ids: HashSet<u64>,
+    pruned_floor: u64,
 }
 
 impl RecentRequestIds {
     fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
-        self.ids.contains(id.borrow())
+        let id = *id.borrow();
+        id <= self.pruned_floor || self.ids.contains(&id)
     }
 
     fn insert(&mut self, id: u64) -> bool {
-        if self.ids.insert(id) {
-            self.order.push_back(id);
-            self.prune();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
-        let id = *id.borrow();
-        if !self.ids.remove(&id) {
+        if id <= self.pruned_floor || self.ids.contains(&id) {
             return false;
         }
-        if let Some(pos) = self.order.iter().position(|x| *x == id) {
-            self.order.remove(pos);
-        }
+        self.ids.insert(id);
+        self.order.push_back(id);
+        self.prune();
         true
     }
 
@@ -53,6 +44,9 @@ impl RecentRequestIds {
                 break;
             };
             self.ids.remove(&old);
+            if old > self.pruned_floor {
+                self.pruned_floor = old;
+            }
         }
     }
 
@@ -521,7 +515,7 @@ struct ComputeState<E: StageExecutor> {
     reload: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
     active_requests: HashMap<u64, RequestEntry>,
-    cancelled: RecentRequestIds,
+    retired: RecentRequestIds,
     assigned_model: Option<String>,
     assigned_range: Option<LayerRange>,
     next_control_seq: u64,
@@ -539,7 +533,7 @@ impl<E: StageExecutor> ComputeState<E> {
             reload,
             cfg,
             active_requests: HashMap::new(),
-            cancelled: RecentRequestIds::default(),
+            retired: RecentRequestIds::default(),
             assigned_model: None,
             assigned_range: None,
             next_control_seq: 1,
@@ -591,10 +585,10 @@ fn compute_loop<E: StageExecutor>(
                         for rid in active_ids {
                             let _ = st.executor.cancel(rid);
                             st.active_requests.remove(&rid);
-                            st.cancelled.remove(&rid);
+                            st.retired.insert(rid);
                         }
                         if req_id != 0 {
-                            st.cancelled.remove(&req_id);
+                            st.retired.insert(req_id);
                         }
                         let _ = st.executor.reset();
                         let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
@@ -714,7 +708,9 @@ fn handle_control<E: StageExecutor>(
             if ack {
                 return Ok(());
             }
-            st.cancelled.insert(request_id);
+            if !st.retired.insert(request_id) {
+                return Ok(());
+            }
             st.active_requests.remove(&request_id);
             if let Err(e) = st
                 .executor
@@ -848,7 +844,7 @@ fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>)
     for request_id in ids {
         let _ = st.executor.cancel(request_id);
         st.active_requests.remove(&request_id);
-        st.cancelled.remove(&request_id);
+        st.retired.insert(request_id);
     }
     st.executor.reset()?;
     Ok(())
@@ -961,7 +957,7 @@ fn handle_activation<E: StageExecutor>(
     out_tx: &SyncSender<OutboundMsg>,
 ) -> anyhow::Result<()> {
     ensure!(request_id != 0, "activation request_id must be non-zero");
-    if st.cancelled.contains(&request_id) {
+    if st.retired.contains(&request_id) {
         return Ok(());
     }
     if let Some(assigned) = &st.assigned_model {
@@ -983,7 +979,7 @@ fn handle_activation<E: StageExecutor>(
         for old in old_ids {
             let _ = st.executor.cancel(old);
             st.active_requests.remove(&old);
-            st.cancelled.remove(&old);
+            st.retired.insert(old);
             let frame = Frame::control(
                 old,
                 st.alloc_control_seq(),
@@ -1047,7 +1043,7 @@ fn handle_activation<E: StageExecutor>(
         seq,
         batch.nt
     );
-    if st.cancelled.contains(&request_id) {
+    if st.retired.contains(&request_id) {
         net_dbg!("cancel observed node={} request_id={} seq={}", st.cfg.node_id, request_id, seq);
         st.executor.cancel(request_id)?;
         st.active_requests.remove(&request_id);
@@ -2002,10 +1998,148 @@ mod tests {
         }
         assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
         for id in 1..=10 {
-            assert!(!ids.contains(id), "old id {id} should be pruned");
+            assert!(ids.contains(id), "pruned id {id} should be guarded by floor");
+            assert!(!ids.insert(id), "pruned id {id} must not be reinserted");
         }
         for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "recent id {id} should be retained");
         }
+    }
+
+    #[test]
+    fn worker_superseded_request_not_resurrected_by_late_activation() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.decode_delay_ms = 50;
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w-sup-res"));
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 1, 0, 0);
+        send_activation(&mut head, 2, 0, 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_req2 = false;
+        while std::time::Instant::now() < deadline && !saw_req2 {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Activation { header, .. } = f {
+                if header.request_id == 2 {
+                    saw_req2 = true;
+                }
+            }
+        }
+        assert!(saw_req2, "expected request 2 activation");
+
+        // Late activation for superseded request 1 must not supersede request 2.
+        send_activation(&mut head, 1, 5, 0);
+        send_activation(&mut head, 2, 1, 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_req2_seq1 = false;
+        let mut saw_req1_again = false;
+        while std::time::Instant::now() < deadline && !saw_req2_seq1 {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            match f {
+                Frame::Activation { header, .. } if header.request_id == 2 && header.seq == 1 => {
+                    saw_req2_seq1 = true;
+                }
+                Frame::Activation { header, .. } if header.request_id == 1 => {
+                    saw_req1_again = true;
+                }
+                Frame::Control { msg: ControlMsg::Cancel { request_id: 2, .. }, .. } => {
+                    panic!("request 2 was incorrectly superseded");
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_req2_seq1, "request 2 should continue after late request 1 activation");
+        assert!(!saw_req1_again, "superseded request 1 must not execute again");
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_cancelled_request_not_resurrected_by_late_activation() {
+        let mut exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec.decode_delay_ms = 50;
+        let (mut head, handle) = loopback_worker(exec, test_cfg("w-cancel-res"));
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        send_activation(&mut head, 1, 0, 0);
+        let cancel = Frame::control(
+            0,
+            2,
+            ControlMsg::Cancel {
+                request_id: 1,
+                reason: Some("stop".into()),
+                ack: false,
+            },
+        )
+        .expect("cancel");
+        head.write_frame(&cancel).expect("write cancel");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_cancel_ack = false;
+        while std::time::Instant::now() < deadline && !saw_cancel_ack {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control { msg: ControlMsg::Cancel { request_id, .. }, .. } = f {
+                if request_id == 1 {
+                    saw_cancel_ack = true;
+                }
+            }
+        }
+        assert!(saw_cancel_ack, "expected cancel ack");
+
+        send_activation(&mut head, 1, 1, 1);
+        send_activation(&mut head, 2, 0, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_req2 = false;
+        let mut saw_req1 = false;
+        while std::time::Instant::now() < deadline && !saw_req2 {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            match f {
+                Frame::Activation { header, .. } if header.request_id == 2 => saw_req2 = true,
+                Frame::Activation { header, .. } if header.request_id == 1 => saw_req1 = true,
+                _ => {}
+            }
+        }
+        assert!(saw_req2, "request 2 should execute");
+        assert!(!saw_req1, "cancelled request 1 must not resurrect");
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
     }
 }
