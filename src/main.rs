@@ -332,16 +332,16 @@ struct Hosting {
 }
 
 type LocalReloadFactory<'a> =
-    Box<dyn FnMut(rusting_strata::net::protocol::LayerRange) -> anyhow::Result<Box<dyn rusting_strata::net::executor::StageExecutor + 'a>> + 'a>;
+    Box<dyn FnMut(rusting_strata::net::protocol::LayerRange) -> anyhow::Result<Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>> + Send + 'a>;
 
 struct DistributedRunner<'a> {
     model: &'a Model<'a>,
-    local: Box<dyn rusting_strata::net::executor::StageExecutor + 'a>,
-    remote: Option<rusting_strata::net::head::HeadRuntime>,
+    local: Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>,
+    remote: Option<std::sync::Arc<rusting_strata::net::head::HeadRuntime>>,
     total_layers: u32,
     n_embd: u32,
     request_id: u64,
-    request_id_alloc: u64,
+    request_id_alloc: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pos: u32,
     seq: u64,
     next_seq: u64,
@@ -361,18 +361,23 @@ struct DistributedRunner<'a> {
     local_storage_tier: rusting_strata::net::config::StorageTier,
     pending_events: Vec<rusting_strata::net::head::HeadEvent>,
     fatal_error: Option<String>,
+    ple_prev: [i64; 2],
 }
 
-fn alloc_monotonic_request_id(counter: &mut u64, active: &mut u64) -> u64 {
-    let next = counter.saturating_add(1);
-    *counter = if next == 0 { 1 } else { next };
-    *active = *counter;
-    *active
+fn alloc_monotonic_request_id(counter: &std::sync::atomic::AtomicU64, active: &mut u64) -> u64 {
+    loop {
+        let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
+        let next = if cur == u64::MAX { 1 } else { cur + 1 };
+        if counter.compare_exchange(cur, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+            *active = next;
+            return next;
+        }
+    }
 }
 
 impl<'a> DistributedRunner<'a> {
     fn next_request_id(&mut self) -> u64 {
-        alloc_monotonic_request_id(&mut self.request_id_alloc, &mut self.request_id)
+        alloc_monotonic_request_id(&self.request_id_alloc, &mut self.request_id)
     }
 
     fn ensure_usable(&self) -> anyhow::Result<()> {
@@ -644,7 +649,7 @@ impl<'a> DistributedRunner<'a> {
             return Ok("none");
         }
 
-        let mut new_local: Option<Box<dyn rusting_strata::net::executor::StageExecutor + 'a>> = None;
+        let mut new_local: Option<Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>> = None;
         if local_changed {
             let mut reload = self.local_reload.take();
             let built = if let Some(factory) = reload.as_mut() {
@@ -785,16 +790,7 @@ impl<'a> DistributedRunner<'a> {
         }
         if let Some(remote) = self.remote.as_ref() {
             let _ = remote.cancel(request_id, Some(reason.to_string()));
-            while let Ok(Some(ev)) = remote.try_recv_event() {
-                let ev_request_id = match &ev {
-                    rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
-                    | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
-                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id,
-                };
-                if ev_request_id != request_id && kept.len() < 128 {
-                    kept.push(ev);
-                }
-            }
+            while remote.try_recv_event_for(request_id).ok().flatten().is_some() {}
         }
         if let Err(e) = self.local.reset() {
             self.pending_events = kept;
@@ -808,6 +804,48 @@ impl<'a> DistributedRunner<'a> {
         self.request_id = 0;
     }
 
+    fn fork_request_runner(&mut self) -> anyhow::Result<Self> {
+        self.ensure_usable()?;
+        let range = rusting_strata::net::protocol::LayerRange {
+            start: self.scheduler_local_range.start,
+            end: self.scheduler_local_range.end,
+        };
+        let local = if let Some(reload) = self.local_reload.as_mut() {
+            reload(range.clone())?
+        } else {
+            anyhow::bail!("distributed runner cannot fork: no local reload factory");
+        };
+        Ok(Self {
+            model: self.model,
+            local,
+            remote: self.remote.clone(),
+            total_layers: self.total_layers,
+            n_embd: self.n_embd,
+            request_id: 0,
+            request_id_alloc: self.request_id_alloc.clone(),
+            pos: 0,
+            seq: 0,
+            next_seq: 1,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scheduler: None, // avoid concurrent repartition decisions; primary runner handles them
+            scheduler_assignments: self.scheduler_assignments.clone(),
+            scheduler_model_id: self.scheduler_model_id.clone(),
+            scheduler_node_id: self.scheduler_node_id.clone(),
+            scheduler_local_range: self.scheduler_local_range.clone(),
+            network_stats: self.network_stats.clone(),
+            local_reload: None, // forks are leaf runners
+            assignment_generation: self.assignment_generation,
+            ple_layers: self.ple_layers.clone(),
+            require_rank0_ple: self.require_rank0_ple,
+            local_has_ple_table: self.local_has_ple_table,
+            local_storage_backed: self.local_storage_backed,
+            local_storage_tier: self.local_storage_tier,
+            pending_events: Vec::new(),
+            fatal_error: None,
+            ple_prev: [-1, -1],
+        })
+    }
+
     fn begin(&mut self) -> anyhow::Result<u64> {
         self.ensure_usable()?;
         let old_rid = self.request_id;
@@ -815,14 +853,15 @@ impl<'a> DistributedRunner<'a> {
         self.pos = 0;
         self.seq = 0;
         self.next_seq = 1;
+        self.ple_prev = [-1, -1];
         self.cancelled
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.pending_events.clear();
         if let Some(remote) = self.remote.as_ref() {
             if old_rid != 0 {
                 let _ = remote.cancel(old_rid, Some("superseded".into()));
+                while remote.try_recv_event_for(old_rid).ok().flatten().is_some() {}
             }
-            while remote.try_recv_event().ok().flatten().is_some() {}
         }
         if let Err(e) = self.evaluate_scheduler_boundary(rid) {
             if let Err(reset_err) = self.local.reset() {
@@ -855,12 +894,30 @@ impl<'a> DistributedRunner<'a> {
         Ok(rid)
     }
 
-    fn boundary_for_tokens(&self, request_id: u64, seq: u64, pos: u32, tokens: &[u32]) -> rusting_strata::net::executor::BoundaryBatch {
-        let mut x = Vec::with_capacity(tokens.len() * self.n_embd as usize);
+    fn boundary_for_tokens(&mut self, request_id: u64, seq: u64, pos: u32, tokens: &[u32]) -> rusting_strata::net::executor::BoundaryBatch {
+        let hc = self.model.cfg.hc_n.max(1);
+        let width = self.n_embd as usize * hc;
+        let mut x = Vec::with_capacity(tokens.len() * width);
+        let mut emb_all = if self.model.cfg.n_embd_ple > 0 {
+            Some(Vec::with_capacity(tokens.len() * self.n_embd as usize))
+        } else {
+            None
+        };
         for &t in tokens {
-            x.extend_from_slice(&self.model.embed(t));
+            let e = self.model.embed(t);
+            if hc > 1 {
+                for _ in 0..hc {
+                    x.extend_from_slice(&e);
+                }
+            } else {
+                x.extend_from_slice(&e);
+            }
+            if let Some(emb_all) = emb_all.as_mut() {
+                let emb = self.model.ple_embed(&mut self.ple_prev, t);
+                emb_all.extend_from_slice(&emb);
+            }
         }
-        rusting_strata::net::executor::BoundaryBatch::hidden(
+        let mut batch = rusting_strata::net::executor::BoundaryBatch::hidden(
             request_id,
             seq,
             tokens.len() as u32,
@@ -868,7 +925,12 @@ impl<'a> DistributedRunner<'a> {
             self.n_embd,
             rusting_strata::net::protocol::LayerRange { start: 0, end: 0 },
             x,
-        )
+        );
+        if let Some(emb) = emb_all {
+            batch.emb = Some(emb);
+            batch.flags.has_emb = true;
+        }
+        batch
     }
 
     fn run_local_and_maybe_remote(
@@ -983,7 +1045,7 @@ impl<'a> DistributedRunner<'a> {
                     .remote
                     .as_ref()
                     .expect("checked above")
-                    .recv_event_timeout(Duration::from_millis(100))
+                    .recv_event_timeout_for(out.request_id, Duration::from_millis(100))
                     .context("recv remote head event");
                 let ev = match recv {
                     Ok(ev) => ev,
@@ -1016,12 +1078,7 @@ impl<'a> DistributedRunner<'a> {
                     }
                 };
                 if !is_match {
-                    let ev_request_id = match &ev {
-                        rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
-                        | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
-                        | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id,
-                    };
-                    if ev_request_id == out.request_id && pending.len() < 128 {
+                    if pending.len() < 128 {
                         pending.push(ev);
                     }
                     continue;
@@ -1192,8 +1249,9 @@ impl Runner<'_> {
                 d.ensure_usable()?;
                 d.pending_events.clear();
                 if let Some(remote) = &d.remote {
-                    let _ = remote.cancel(d.request_id, Some("reset".into()));
-                    while remote.try_recv_event().ok().flatten().is_some() {}
+                    let rid = d.request_id;
+                    let _ = remote.cancel(rid, Some("reset".into()));
+                    while remote.try_recv_event_for(rid).ok().flatten().is_some() {}
                 }
                 d.pos = 0;
                 d.seq = 0;
@@ -2941,6 +2999,7 @@ fn worker_bootstrap_range(
     total_layers: u32,
     ple_layers: &[u32],
     require_rank0_ple: bool,
+    local_has_ple_table: bool,
 ) -> anyhow::Result<rusting_strata::net::protocol::LayerRange> {
     use rusting_strata::net::config::NodeRole;
     use rusting_strata::net::partition::{
@@ -2955,7 +3014,7 @@ fn worker_bootstrap_range(
             node_id: n.node_id.clone(),
             weight: worker_node_weight(n),
             max_layers: None,
-            has_ple_table: n.capabilities.has_ple_table,
+            has_ple_table: n.capabilities.has_ple_table || local_has_ple_table,
         })
         .collect();
     anyhow::ensure!(
@@ -3185,7 +3244,7 @@ fn run_worker(
         );
         r
     } else {
-        worker_bootstrap_range(&cluster, &node_id, total_layers, &ple_layers, require_rank0_ple)?
+        worker_bootstrap_range(&cluster, &node_id, total_layers, &ple_layers, require_rank0_ple, local_has_ple_table)?
     };
     if !ple_layers.is_empty()
         && rusting_strata::net::partition::range_contains_ple_layers(
@@ -3216,12 +3275,8 @@ fn run_worker(
         total_layers
     );
 
-    let unsupported_reason = if m.cfg.hc_n != 0 {
-        Some(format!("hyper-connection models (hc_n={})", m.cfg.hc_n))
-    } else if m.cfg.mhc_streams != 0 {
+    let unsupported_reason = if m.cfg.mhc_streams != 0 {
         Some(format!("mHC models (mhc_streams={})", m.cfg.mhc_streams))
-    } else if m.cfg.n_embd_ple != 0 {
-        Some(format!("PLE models (n_embd_ple={})", m.cfg.n_embd_ple))
     } else {
         None
     };
@@ -4749,8 +4804,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     "--network-config node {nid:?} must have role head for serve"
                 );
                 anyhow::ensure!(
-                    host.parallel == 1,
-                    "distributed serve supports --parallel 1 only (got {})",
+                    (1..=255).contains(&host.parallel),
+                    "distributed serve supports --parallel 1..=255 (got {})",
                     host.parallel
                 );
                 say!(
@@ -7298,6 +7353,12 @@ impl Serving {
         {
             return self.serve_slots(l, e);
         }
+        if let Some(l) = l.as_deref_mut()
+            && matches!(&l.r, Runner::Distributed(_))
+            && e.parallel > 1
+        {
+            return self.serve_distributed_slots(l, e);
+        }
         let rx = self.rx.lock().unwrap();
         let mut last = Instant::now();
         loop {
@@ -7764,6 +7825,151 @@ impl Sched {
 }
 
 impl Serving {
+    /// Concurrent distributed requests (`--parallel > 1` with `Runner::Distributed`).
+    /// Each request gets its own DistributedRunner (own local executor/KV, shared HeadRuntime).
+    fn serve_distributed_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
+        use std::sync::{Arc, Mutex};
+        let tok = &*l.tok;
+        let tpl = l.tpl;
+        let name = l.name.clone();
+        let path = l.path.clone();
+        let slots_n = e.parallel.max(1);
+
+        let mut forked: Vec<Box<DistributedRunner<'_>>> = Vec::with_capacity(slots_n);
+        {
+            let Runner::Distributed(primary) = &mut l.r else {
+                unreachable!("serve_distributed_slots requires DistributedRunner")
+            };
+            for _ in 0..slots_n {
+                match primary.fork_request_runner() {
+                    Ok(rn) => forked.push(Box::new(rn)),
+                    Err(err) => {
+                        say!("distributed parallel slot fork failed: {err:#}");
+                        break;
+                    }
+                }
+            }
+        }
+        // Keep l.r valid by swapping in one fork; put old primary + rest in pool.
+        let (primary_box, mut pool_runners) = if let Some(temp) = forked.pop() {
+            let old = std::mem::replace(&mut l.r, Runner::Distributed(temp));
+            let Runner::Distributed(pb) = old else { unreachable!() };
+            (pb, forked)
+        } else {
+            // Only 1 slot requested - shouldn't happen since we check parallel>1, but be safe.
+            let mut extra = {
+                let Runner::Distributed(primary) = &mut l.r else { unreachable!() };
+                Box::new(primary.fork_request_runner().expect("fork distributed runner"))
+            };
+            let old = std::mem::replace(&mut l.r, Runner::Distributed(extra));
+            let Runner::Distributed(pb) = old else { unreachable!() };
+            (pb, Vec::new())
+        };
+        pool_runners.push(primary_box);
+        for r in &mut pool_runners {
+            r.scheduler = None;
+        }
+        if let Runner::Distributed(r) = &mut l.r {
+            r.scheduler = None;
+        }
+        let pool: Arc<Mutex<Vec<Box<DistributedRunner<'_>>>>> = Arc::new(Mutex::new(pool_runners));
+        let rx = self.rx.lock().unwrap();
+        let mut last = Instant::now();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let next_res: Arc<Mutex<Option<Next>>> = Arc::new(Mutex::new(None));
+        let ret = std::thread::scope(|sc| {
+            loop {
+                if let Some(n) = next_res.lock().unwrap().take() {
+                    break n;
+                }
+                let parked = self.parked.lock().unwrap().take();
+                let (c, q, i, hold) =
+                    match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(200)), Ok) {
+                        Ok(x) => x,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stopped() => {
+                            say!("stopped");
+                            break Next::Stop;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            if self.idle.is_some_and(|d| last.elapsed() >= d)
+                                && active.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+                        {
+                            break Next::Idle;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Next::Stop,
+                    };
+                let chat = self.wants_model(&q);
+                if chat
+                    && let Some(p) = self
+                        .other(&q, Some(path.as_path()))
+                        .or_else(|| self.asleep.lock().unwrap().clone())
+                {
+                    *self.parked.lock().unwrap() = Some((c, q, i, hold));
+                    while active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                            }
+                    break Next::Wake(p);
+                }
+                loop {
+                    if next_res.lock().unwrap().is_some() {
+                        break;
+                    }
+                    if pool.lock().unwrap().is_empty() {
+                        std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                    }
+                    break;
+                }
+                if let Some(n) = next_res.lock().unwrap().take() {
+                    break n;
+                }
+                let runner = { pool.lock().unwrap().pop() };
+                let Some(runner) = runner else {
+                    *self.parked.lock().unwrap() = Some((c, q, i, hold));
+                    continue;
+                };
+                active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (pool_c, active_c, next_c) = (pool.clone(), active.clone(), next_res.clone());
+                let serving = self;
+                let name_c = name.clone();
+                let path_c = path.clone();
+                let t = sc.spawn(move || {
+                    let mut local_next = None;
+                    let mut l2 = Loaded {
+                        r: Runner::Distributed(runner),
+                        tok,
+                        tpl,
+                        name: name_c,
+                        path: path_c,
+                    };
+                    let res = handle(c, q, Some(&mut l2), e, serving, i, &mut local_next);
+                    if let Err(err) = res {
+                        say!("request {i}: {err:#}");
+                        serve::exit_if_gpu_dead(&err);
+                    }
+                    if let Some((p, w)) = local_next {
+                        *next_c.lock().unwrap() = Some(Next::Load(p, w));
+                    }
+                    if let Runner::Distributed(d) = l2.r {
+                        pool_c.lock().unwrap().push(d);
+                    }
+                    active_c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    serving.waiting.fetch_sub(1, Relaxed);
+                });
+                if chat {
+                    last = Instant::now();
+                }
+            }
+        });
+        // scope joins threads
+        let mut p = pool.lock().unwrap();
+        if let Some(runner) = p.pop() {
+            l.r = Runner::Distributed(runner);
+        }
+        ret
+    }
+
     /// `serve` with several slots (`--parallel`): each request runs `handle` on its own thread and sends its model
     /// work here, where prefills run one at a time (the decoding slots run between its chunks) and the decode steps of
     /// up to `TMAX` slots share a forward.
@@ -8261,7 +8467,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table,
+                    has_ple_table: n.capabilities.has_ple_table || local_model_has_ple,
                 });
             }
             _ => {}
@@ -8323,12 +8529,8 @@ fn build_distributed_runner<'a>(
         .map(|b| b.saturating_sub(node.memory.reserve_bytes) as usize)
         .unwrap_or(0);
     let range = LayerRange { start: local_a.layers.start, end: local_a.layers.end };
-    let unsupported_reason = if m.cfg.hc_n != 0 {
-        Some(format!("hyper-connection models (hc_n={})", m.cfg.hc_n))
-    } else if m.cfg.mhc_streams != 0 {
+    let unsupported_reason = if m.cfg.mhc_streams != 0 {
         Some(format!("mHC models (mhc_streams={})", m.cfg.mhc_streams))
-    } else if m.cfg.n_embd_ple != 0 {
-        Some(format!("PLE models (n_embd_ple={})", m.cfg.n_embd_ple))
     } else {
         None
     };
@@ -8431,17 +8633,21 @@ fn build_distributed_runner<'a>(
             .node(node_id)
             .is_some_and(|n| n.capabilities.has_ple_table)
             || local_model_has_ple;
-        Some(HeadRuntime::connect_with_assignments(
+        Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
             &cluster,
             hr_cfg,
             &model_spec.model_id,
             total_layers,
             remote_assignments,
-        )?)
+        )?))
     };
-    let scheduler = remote
-        .as_ref()
-        .map(|_| rusting_strata::net::scheduler::Scheduler::new(cluster.scheduler.clone()));
+    let scheduler = if engine.parallel > 1 {
+        None
+    } else {
+        remote
+            .as_ref()
+            .map(|_| rusting_strata::net::scheduler::Scheduler::new(cluster.scheduler.clone()))
+    };
 
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
@@ -8531,7 +8737,7 @@ fn build_distributed_runner<'a>(
         total_layers,
         n_embd: m.cfg.n_embd as u32,
         request_id: 0,
-        request_id_alloc: 0,
+        request_id_alloc: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         pos: 0,
         seq: 0,
         next_seq: 1,
@@ -8552,6 +8758,7 @@ fn build_distributed_runner<'a>(
         local_storage_tier: node.capabilities.storage_tier,
         pending_events: Vec::new(),
         fatal_error: None,
+        ple_prev: [-1, -1],
     })
 }
 
@@ -8592,8 +8799,8 @@ fn serve_model(
             "distributed serve does not support model architecture {arch:?} in this MVP"
         );
         anyhow::ensure!(
-            engine.parallel == 1,
-            "distributed serve supports --parallel 1 only"
+            (1..=255).contains(&engine.parallel),
+            "distributed serve supports --parallel 1..=255 only"
         );
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
         m = engine.load_inference_model(&g, aux_g.as_ref())?;

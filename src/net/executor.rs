@@ -209,7 +209,7 @@ impl Default for StateSnapshot {
 /// Implementations own the runtime state needed for their range and expose a
 /// boundary-based step interface. GPU and CPU implementations may have
 /// different internal storage, but must honor the same boundary contract.
-pub trait StageExecutor {
+pub trait StageExecutor: Send {
     /// Contiguous layer range owned by this executor.
     fn range(&self) -> LayerRange;
 

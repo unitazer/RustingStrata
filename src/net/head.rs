@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DEFAULT_QUEUE_CAP: usize = 2;
+const DEFAULT_QUEUE_CAP: usize = 64;
 const CONTROL_REQUEST_ID: u64 = 0;
 const RECENT_REQUEST_RETENTION: usize = 8192;
 const MAX_EVENT_STASH: usize = 1024;
@@ -141,6 +141,14 @@ pub enum HeadEvent {
         code: u16,
         message: String,
     },
+}
+
+pub fn head_event_request_id(ev: &HeadEvent) -> u64 {
+    match ev {
+        HeadEvent::Terminal { request_id, .. }
+        | HeadEvent::Cancelled { request_id, .. }
+        | HeadEvent::Error { request_id, .. } => *request_id,
+    }
 }
 
 /// Snapshot of one peer as seen by head.
@@ -290,8 +298,17 @@ impl HeadRuntime {
                 )?;
             }
         }
-        validate_contiguous_assignments(&assignments, n_layer)
-            .context("invalid contiguous assignments")?;
+        let mut expected_start: Option<u32> = None;
+        for (idx, a) in assignments.iter().enumerate() {
+            let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
+            ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
+            ensure!(!a.is_empty(), "empty layer range for node {}", a.node_id);
+            if let Some(s) = expected_start {
+                ensure!(a.layers.start == s, "gap/overlap at rank {}: expected start {}, got {}", a.rank, s, a.layers.start);
+            }
+            ensure!(a.layers.end <= n_layer, "range end {} exceeds total_layers {} for node {}", a.layers.end, n_layer, a.node_id);
+            expected_start = Some(a.layers.end);
+        }
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
         let event_stash = Arc::new(Mutex::new(VecDeque::new()));
@@ -510,6 +527,47 @@ impl HeadRuntime {
         }
     }
 
+    /// Receive an event for `request_id`, stashing other requests' events.
+    pub fn recv_event_timeout_for(&self, request_id: u64, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ev) = {
+                let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+                stash.iter().position(|ev| head_event_request_id(ev) == request_id).map(|pos| stash.remove(pos).unwrap())
+            } {
+                return Ok(Some(ev));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let wait = std::cmp::min(Duration::from_millis(10), deadline.saturating_duration_since(now));
+            let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
+            match rx.recv_timeout(wait) {
+                Ok(ev) => {
+                    if head_event_request_id(&ev) == request_id {
+                        return Ok(Some(ev));
+                    }
+                    drop(rx);
+                    let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+                    stash.push_back(ev);
+                    if stash.len() > 4096 {
+                        stash.pop_front();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    drop(rx);
+                    let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = stash.iter().position(|ev| head_event_request_id(ev) == request_id) {
+                        return Ok(Some(stash.remove(pos).unwrap()));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     pub fn try_recv_event(&self) -> anyhow::Result<Option<HeadEvent>> {
         if let Some(ev) = self.pop_stashed_event() {
             return Ok(Some(ev));
@@ -521,6 +579,44 @@ impl HeadRuntime {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 drop(rx);
                 Ok(self.pop_stashed_event())
+            }
+        }
+    }
+
+    /// Receive an event for `request_id`, stashing events for other requests.
+    pub fn try_recv_event_for(&self, request_id: u64) -> anyhow::Result<Option<HeadEvent>> {
+        // Check stash first.
+        {
+            let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = stash.iter().position(|ev| head_event_request_id(ev) == request_id) {
+                return Ok(Some(stash.remove(pos).unwrap()));
+            }
+        }
+        // Drain rx, stash non-matching.
+        let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if head_event_request_id(&ev) == request_id {
+                        return Ok(Some(ev));
+                    }
+                    drop(rx);
+                    let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+                    stash.push_back(ev);
+                    if stash.len() > 1024 {
+                        stash.pop_front();
+                    }
+                    return Ok(None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    drop(rx);
+                    let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = stash.iter().position(|ev| head_event_request_id(ev) == request_id) {
+                        return Ok(Some(stash.remove(pos).unwrap()));
+                    }
+                    return Ok(None);
+                }
             }
         }
     }
@@ -1157,6 +1253,7 @@ fn handle_submit(
     cancelled: &RecentRequestIds,
     finished: &mut RecentRequestIds,
 ) -> anyhow::Result<()> {
+    net_dbg!("head handle_submit enter request_id={} seq={} layer_end={}", batch.request_id, batch.seq, batch.layer_end);
     if let Some(existing) = active.get(&batch.request_id) {
         let expected_seq = existing.next_seq;
         let done = existing.done;
@@ -1259,15 +1356,15 @@ fn handle_submit(
         return Ok(());
     };
     let expected_start = sender.range.start;
-    if batch.layer_start != expected_start {
+    if batch.layer_end != expected_start {
         active.remove(&batch.request_id);
         if finished.insert_allow_stale(batch.request_id) {
             emit_head_event(&st, HeadEvent::Error {
                 request_id: batch.request_id,
                 code: 400,
                 message: format!(
-                    "submit batch layer_start {} does not match rank0 start {}",
-                    batch.layer_start, expected_start
+                    "submit batch layer_end {} does not match rank0 start {}",
+                    batch.layer_end, expected_start
                 ),
             });
         }
@@ -1295,6 +1392,7 @@ fn handle_submit(
         }
     };
     let sender = st.peer_senders.get(&rank0).expect("checked above");
+    net_dbg!("head handle_submit send request_id={} seq={} peer={}", batch.request_id, batch.seq, rank0);
     if let Err(e) =
         send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, &rank0, frame, &st.stop)
     {
@@ -1335,8 +1433,17 @@ fn handle_apply_assignments(
             active.is_empty(),
             "cannot apply assignments while requests are active (request boundary required)"
         );
-        validate_contiguous_assignments(&assignments, st.n_layer)
-            .context("invalid contiguous assignments")?;
+        let mut expected_start: Option<u32> = None;
+        for (idx, a) in assignments.iter().enumerate() {
+            let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
+            ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
+            ensure!(!a.is_empty(), "empty layer range for node {}", a.node_id);
+            if let Some(s) = expected_start {
+                ensure!(a.layers.start == s, "gap/overlap at rank {}: expected start {}, got {}", a.rank, s, a.layers.start);
+            }
+            ensure!(a.layers.end <= st.n_layer, "range end {} exceeds total_layers {} for node {}", a.layers.end, st.n_layer, a.node_id);
+            expected_start = Some(a.layers.end);
+        }
         let new_nodes: HashSet<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
         let cur_nodes: HashSet<String> = st.peer_senders.keys().cloned().collect();
         ensure!(
@@ -1618,18 +1725,19 @@ fn handle_peer_frame(
             };
             let boundary_layer = batch.layer_end;
             if boundary_layer >= st.n_layer {
-                req.done = true;
-                active.remove(&request_id);
-                cancelled.remove(&request_id);
-                if finished.insert_allow_stale(request_id) {
-                    net_dbg!(
-                        "head request terminal request_id={} seq={} layer_end={}",
-                        request_id,
-                        seq,
-                        boundary_layer
-                    );
-                    emit_head_event(&st, HeadEvent::Terminal { request_id, seq, batch });
+                req.done = false;
+                if cancelled.contains(&request_id) {
+                    active.remove(&request_id);
+                    return Ok(());
                 }
+                batch.flags.has_logits = true;
+                net_dbg!(
+                    "head request terminal request_id={} seq={} layer_end={}",
+                    request_id,
+                    seq,
+                    boundary_layer
+                );
+                emit_head_event(&st, HeadEvent::Terminal { request_id, seq, batch });
                 return Ok(());
             }
             let Some(next_node) = find_node_for_layer_start(&st.peer_senders, boundary_layer) else {
@@ -1948,18 +2056,31 @@ fn send_peer_frame(
             }
         }
     }
-    match tx.try_send(PeerOutbound::Frame(frame)) {
-        Ok(()) => {
-            let d = depth.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = st.peers.get_mut(peer_id) {
-                p.outbound_queue_depth = d as usize;
-                p.link.queue_depth = d as u32;
-            }
-            Ok(())
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let mut msg = PeerOutbound::Frame(frame);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("peer {peer_id} outbound stopped");
         }
-        Err(TrySendError::Full(_)) => bail!("peer {peer_id} outbound queue full (backpressure)"),
-        Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
+        match tx.try_send(msg) {
+            Ok(()) => {
+                let d = depth.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = st.peers.get_mut(peer_id) {
+                    p.outbound_queue_depth = d as usize;
+                    p.link.queue_depth = d as u32;
+                }
+                return Ok(());
+            }
+            Err(TrySendError::Full(m)) => {
+                if Instant::now() >= deadline {
+                    bail!("peer {peer_id} outbound queue full (backpressure)");
+                }
+                msg = m;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
+        }
     }
 }
 

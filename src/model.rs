@@ -669,7 +669,7 @@ impl<'a> Model<'a> {
     /// `layers` holds runtime state for exactly that range, in range order.
     /// This is the CPU range-execution primitive used by `CpuRangeExecutor`.
     /// It preserves the same per-layer math as `Model::step_embed_h` for
-    /// supported normal (non-hc, non-mhc, non-PLE) architectures.
+    /// supported normal, HC, and PLE architectures.
     pub fn forward_range(
         &self,
         start: usize,
@@ -678,6 +678,20 @@ impl<'a> Model<'a> {
         layers: &mut [LayerState],
         kv_pos: usize,
         rope_pos: [i32; 4],
+    ) -> anyhow::Result<()> {
+        self.forward_range_with_ple(start, end, x, layers, kv_pos, rope_pos, None, None)
+    }
+
+    pub fn forward_range_with_ple(
+        &self,
+        start: usize,
+        end: usize,
+        x: &mut [f32],
+        layers: &mut [LayerState],
+        kv_pos: usize,
+        rope_pos: [i32; 4],
+        emb: Option<&[f32]>,
+        ple_hist: Option<&mut [f32]>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             start <= end && end <= self.cfg.n_layer,
@@ -691,31 +705,64 @@ impl<'a> Model<'a> {
             end - start
         );
         anyhow::ensure!(
-            self.cfg.hc_n == 0,
-            "CPU range execution is unsupported for hyper-connection models (hc_n={}); use the full-model path",
-            self.cfg.hc_n
-        );
-        anyhow::ensure!(
             self.cfg.mhc_streams == 0,
             "CPU range execution is unsupported for mHC models (mhc_streams={}); use the full-model path",
             self.cfg.mhc_streams
         );
+        if self.cfg.hc_n > 0 {
+            let expected = self.cfg.hc_n * self.cfg.n_embd;
+            anyhow::ensure!(
+                x.len() == expected,
+                "HC range x width {} != hc_n*n_embd {}",
+                x.len(),
+                expected
+            );
+            let mut owned_hist;
+            let hist = if self.cfg.n_embd_ple > 0 {
+                if let Some(h) = ple_hist {
+                    h
+                } else {
+                    owned_hist = vec![0f32; PLE_HIST * self.cfg.hc_n * self.cfg.n_embd];
+                    &mut owned_hist
+                }
+            } else {
+                owned_hist = Vec::new();
+                &mut owned_hist
+            };
+            for (i, il) in (start..end).enumerate() {
+                if self.w.layer(il, "ple_key.weight").is_ok() {
+                    let emb = emb.with_context(|| format!("missing PLE emb for layer {il}"))?;
+                    anyhow::ensure!(emb.len() == self.cfg.n_embd, "PLE emb width {} != n_embd {}", emb.len(), self.cfg.n_embd);
+                    self.ple(il, x, emb, hist);
+                }
+                let (h, inj) = self.hc_read(x, &format!("blk.{il}.hc_attn_"));
+                let mix = match &mut layers[i] {
+                    LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
+                    LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                };
+                Self::hc_write(x, &mix, &inj);
+                let (h, inj) = self.hc_read(x, &format!("blk.{il}.hc_ffn_"));
+                Self::hc_write(x, &self.moe(il, &h), &inj);
+            }
+            return Ok(());
+        }
         anyhow::ensure!(
             self.cfg.n_embd_ple == 0,
-            "CPU range execution is unsupported for PLE models (n_embd_ple={}); use the full-model path",
+            "CPU range execution is unsupported for non-HC PLE models (n_embd_ple={}); use the full-model path",
             self.cfg.n_embd_ple
         );
         self.run_block_range(start, end, x, layers, kv_pos, rope_pos);
         Ok(())
     }
 
-    /// Compute logits from a final hidden state for normal (non-hc) models.
+    /// Compute logits from a final hidden state.
     pub fn output_logits(&self, x: &[f32]) -> anyhow::Result<Vec<f32>> {
-        anyhow::ensure!(
-            self.cfg.hc_n == 0,
-            "output_logits is unsupported for hyper-connection models (hc_n={})",
-            self.cfg.hc_n
-        );
+        if self.cfg.hc_n > 0 {
+            let expected = self.cfg.hc_n * self.cfg.n_embd;
+            anyhow::ensure!(x.len() == expected, "HC output x width {} != hc_n*n_embd {}", x.len(), expected);
+            let (h, _) = self.hc_read(x, "output_hc_");
+            return Ok(self.mv(&self.w.get("output.weight").unwrap(), &h));
+        }
         let norm = self
             .w
             .get("output_norm.weight")

@@ -5,12 +5,10 @@ use crate::model::{LayerState, Model, State};
 use crate::net::executor::{BoundaryBatch, ExecutorStats, RequestState, StageExecutor};
 use crate::net::protocol::LayerRange;
 
-/// CPU-backed contiguous range executor for normal (non-hc, non-mHC, non-PLE)
-/// main-engine models.
+/// CPU-backed contiguous range executor for main-engine models.
 ///
-/// The executor owns per-request runtime state for its layer range and executes
-/// imported boundaries token-by-token, preserving the same per-layer CPU math as
-/// `Model::forward_range` / `Model::step_embed_h`.
+/// Supports normal, HC, and PLE models. The executor owns per-request runtime
+/// state for its layer range and executes imported boundaries token-by-token.
 pub struct CpuRangeExecutor<'a> {
     model: &'a Model<'a>,
     range: LayerRange,
@@ -20,17 +18,15 @@ pub struct CpuRangeExecutor<'a> {
     last_batch: Option<BoundaryBatch>,
     output_x: Option<Vec<f32>>,
     output_logits: Option<Vec<f32>>,
+    ple_hist: Vec<f32>,
     memory_budget_bytes: usize,
 }
 
 impl<'a> CpuRangeExecutor<'a> {
-    /// Create a CPU executor for `range` over `model`.
-    ///
-    /// `memory_budget_bytes == 0` means no explicit executor-local budget beyond
-    /// process limits; callers on 8GB-class nodes should provide a cap.
     pub fn new(model: &'a Model<'a>, range: LayerRange, memory_budget_bytes: usize) -> anyhow::Result<Self> {
         Self::validate_range(model, &range)?;
         let layers = State::layers_for_range(&model.cfg, range.start as usize, range.end as usize);
+        let ple_hist = Self::new_ple_hist(model);
         let exec = Self {
             model,
             range,
@@ -40,10 +36,19 @@ impl<'a> CpuRangeExecutor<'a> {
             last_batch: None,
             output_x: None,
             output_logits: None,
+            ple_hist,
             memory_budget_bytes,
         };
         exec.ensure_memory_budget()?;
         Ok(exec)
+    }
+
+    fn new_ple_hist(model: &Model<'_>) -> Vec<f32> {
+        if model.cfg.n_embd_ple > 0 {
+            vec![0f32; 9 * model.cfg.hc_n.max(1) * model.cfg.n_embd]
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn set_memory_budget_bytes(&mut self, bytes: usize) -> anyhow::Result<()> {
@@ -55,9 +60,6 @@ impl<'a> CpuRangeExecutor<'a> {
         self.memory_budget_bytes
     }
 
-    /// Approximate executor-local state bytes for owned layers (KV/recurrent and
-    /// transient output buffers). This excludes the mmapped model weights, which
-    /// are shared with the process page cache.
     pub fn estimated_state_bytes(&self) -> usize {
         let layers: usize = self.layers.iter().map(layer_state_bytes).sum();
         let out_x = self.output_x.as_ref().map(|v| v.capacity() * std::mem::size_of::<f32>()).unwrap_or(0);
@@ -67,15 +69,15 @@ impl<'a> CpuRangeExecutor<'a> {
             .map(|v| v.capacity() * std::mem::size_of::<f32>())
             .unwrap_or(0);
         let last = self.last_batch.as_ref().map(boundary_batch_bytes).unwrap_or(0);
-        layers + out_x + out_logits + last
+        let ple = self.ple_hist.capacity() * std::mem::size_of::<f32>();
+        layers + out_x + out_logits + last + ple
     }
 
     fn validate_range(model: &Model<'_>, range: &LayerRange) -> anyhow::Result<()> {
         ensure!(range.end > range.start, "empty layer range {}..{}", range.start, range.end);
         ensure!(range.end as usize <= model.cfg.n_layer, "layer range {}..{} out of bounds for {} layers", range.start, range.end, model.cfg.n_layer);
-        ensure!(model.cfg.hc_n == 0, "CpuRangeExecutor unsupported for hyper-connection models (hc_n={})", model.cfg.hc_n);
         ensure!(model.cfg.mhc_streams == 0, "CpuRangeExecutor unsupported for mHC models (mhc_streams={})", model.cfg.mhc_streams);
-        ensure!(model.cfg.n_embd_ple == 0, "CpuRangeExecutor unsupported for PLE models (n_embd_ple={})", model.cfg.n_embd_ple);
+        ensure!(model.cfg.hc_n > 0 || model.cfg.n_embd_ple == 0, "CpuRangeExecutor unsupported for non-HC PLE models (n_embd_ple={})", model.cfg.n_embd_ple);
         Ok(())
     }
 
@@ -107,7 +109,11 @@ impl<'a> CpuRangeExecutor<'a> {
     }
 
     fn hidden_width(&self) -> usize {
-        self.model.cfg.n_embd
+        if self.model.cfg.hc_n > 0 {
+            self.model.cfg.hc_n * self.model.cfg.n_embd
+        } else {
+            self.model.cfg.n_embd
+        }
     }
 
     fn is_last_part(&self) -> bool {
@@ -116,41 +122,45 @@ impl<'a> CpuRangeExecutor<'a> {
 
     fn reset_layers(&mut self) {
         self.layers = State::layers_for_range(&self.model.cfg, self.range.start as usize, self.range.end as usize);
+        self.ple_hist = Self::new_ple_hist(self.model);
     }
 
     fn run_imported(&mut self, nt: u32) -> anyhow::Result<()> {
         let t0 = Instant::now();
         let nt_usize = nt as usize;
         let width = self.hidden_width();
-        let (batch_pos, batch_len, has_emb_flag, emb_present) = {
+        let emb_width = self.model.cfg.n_embd;
+        let (batch_pos, batch_len, has_emb_flag, emb_present, emb_len) = {
             let batch = self.last_batch.as_ref().ok_or_else(|| anyhow!("no boundary imported"))?;
-            (batch.pos, batch.x.len(), batch.flags.has_emb, batch.emb.is_some())
+            (batch.pos, batch.x.len(), batch.flags.has_emb, batch.emb.is_some(), batch.emb.as_ref().map(|e| e.len()).unwrap_or(0))
         };
         ensure!(batch_len == nt_usize * width, "boundary x: got {}, expected {}", batch_len, nt_usize * width);
         if has_emb_flag || emb_present {
             ensure!(self.model.cfg.n_embd_ple > 0, "boundary emb supplied but model has no PLE/emb path");
+            ensure!(emb_len == nt_usize * emb_width, "boundary emb: got {}, expected {}", emb_len, nt_usize * emb_width);
         }
 
         self.output_logits = None;
         if self.is_last_part() {
             let mut logits_out = Vec::with_capacity(nt_usize * self.model.cfg.n_vocab);
             for t in 0..nt_usize {
-                let mut x = {
+                let (mut x, emb_slice, pos, rope_pos) = {
                     let batch = self.last_batch.as_ref().unwrap();
-                    batch.x[t * width..(t + 1) * width].to_vec()
+                    let x = batch.x[t * width..(t + 1) * width].to_vec();
+                    let emb = batch.emb.as_ref().map(|e| &e[t * emb_width..(t + 1) * emb_width]);
+                    let pos = batch.pos as usize + t;
+                    let rope_pos = rope_pos_for(batch, pos);
+                    (x, emb, pos, rope_pos)
                 };
-                let pos = batch_pos as usize + t;
-                let rope_pos = {
-                    let batch = self.last_batch.as_ref().unwrap();
-                    rope_pos_for(batch, pos)
-                };
-                self.model.forward_range(
+                self.model.forward_range_with_ple(
                     self.range.start as usize,
                     self.range.end as usize,
                     &mut x,
                     &mut self.layers,
                     pos,
                     rope_pos,
+                    emb_slice,
+                    Some(&mut self.ple_hist),
                 )?;
                 let logits = self.model.output_logits(&x)?;
                 logits_out.extend_from_slice(&logits);
@@ -160,22 +170,23 @@ impl<'a> CpuRangeExecutor<'a> {
         } else {
             let mut out = vec![0.0f32; nt_usize * width];
             for t in 0..nt_usize {
-                let mut x = {
+                let (mut x, emb_slice, pos, rope_pos) = {
                     let batch = self.last_batch.as_ref().unwrap();
-                    batch.x[t * width..(t + 1) * width].to_vec()
+                    let x = batch.x[t * width..(t + 1) * width].to_vec();
+                    let emb = batch.emb.as_ref().map(|e| &e[t * emb_width..(t + 1) * emb_width]);
+                    let pos = batch.pos as usize + t;
+                    let rope_pos = rope_pos_for(batch, pos);
+                    (x, emb, pos, rope_pos)
                 };
-                let pos = batch_pos as usize + t;
-                let rope_pos = {
-                    let batch = self.last_batch.as_ref().unwrap();
-                    rope_pos_for(batch, pos)
-                };
-                self.model.forward_range(
+                self.model.forward_range_with_ple(
                     self.range.start as usize,
                     self.range.end as usize,
                     &mut x,
                     &mut self.layers,
                     pos,
                     rope_pos,
+                    emb_slice,
+                    Some(&mut self.ple_hist),
                 )?;
                 out[t * width..(t + 1) * width].copy_from_slice(&x);
             }
@@ -502,11 +513,7 @@ mod tests {
         assert!(CpuRangeExecutor::new(&m, LayerRange { start: 0, end: 3 }, 0).is_err());
 
         m.cfg.hc_n = 1;
-        let err = match CpuRangeExecutor::new(&m, LayerRange { start: 0, end: 1 }, 0) {
-            Ok(_) => panic!("expected hc_n error"),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("hc_n"), "{err}");
+        assert!(CpuRangeExecutor::new(&m, LayerRange { start: 0, end: 1 }, 0).is_ok());
 
         m.cfg.hc_n = 0;
         m.cfg.mhc_streams = 2;

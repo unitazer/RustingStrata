@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-const DEFAULT_QUEUE_CAP: usize = 2;
+const DEFAULT_QUEUE_CAP: usize = 64;
 const CONTROL_REQUEST_ID: u64 = 0;
 const RECENT_REQUEST_RETENTION: usize = 8192;
 
@@ -140,7 +140,6 @@ impl WorkerHandle {
     }
 
     pub fn join(mut self) -> anyhow::Result<()> {
-        self.shutdown();
         let mut first_err: Option<anyhow::Error> = None;
         for j in [self.rx.take(), self.compute.take(), self.tx.take()] {
             if let Some(j) = j {
@@ -450,7 +449,7 @@ fn send_outbound(
     shared: &Shared,
     mut msg: OutboundMsg,
 ) -> anyhow::Result<()> {
-    let deadline = Instant::now() + std::time::Duration::from_millis(100);
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             bail!("outbound queue closed");
@@ -541,7 +540,8 @@ struct RequestEntry {
 }
 
 struct ComputeState<E: StageExecutor> {
-    executor: E,
+    executors: HashMap<u64, E>,
+    idle: Vec<E>,
     reload: Option<ExecutorReloadFactory<E>>,
     cfg: WorkerRuntimeConfig,
     active_requests: HashMap<u64, RequestEntry>,
@@ -559,7 +559,8 @@ impl<E: StageExecutor> ComputeState<E> {
         cfg: WorkerRuntimeConfig,
     ) -> Self {
         Self {
-            executor,
+            executors: HashMap::new(),
+            idle: vec![executor],
             reload,
             cfg,
             active_requests: HashMap::new(),
@@ -575,6 +576,68 @@ impl<E: StageExecutor> ComputeState<E> {
         let s = self.next_control_seq;
         self.next_control_seq = self.next_control_seq.saturating_add(1);
         s
+    }
+
+    fn current_range(&self) -> anyhow::Result<LayerRange> {
+        if let Some(r) = &self.assigned_range {
+            return Ok(r.clone());
+        }
+        if let Some((_, e)) = self.executors.iter().next() {
+            return Ok(e.range());
+        }
+        if let Some(e) = self.idle.first() {
+            return Ok(e.range());
+        }
+        anyhow::bail!("no executor available to determine range")
+    }
+
+    fn ensure_executor(&mut self, request_id: u64) -> anyhow::Result<()> {
+        if self.executors.contains_key(&request_id) {
+            return Ok(());
+        }
+        let range = self.current_range()?;
+        let exec = if let Some(e) = self.idle.pop() {
+            if e.range() == range {
+                e
+            } else if let Some(factory) = self.reload.as_mut() {
+                factory(range)?
+            } else {
+                anyhow::bail!("no executor factory for range change/reload")
+            }
+        } else if let Some(factory) = self.reload.as_mut() {
+            factory(range)?
+        } else {
+            anyhow::bail!("no idle executor and no reload factory for concurrent request {}", request_id);
+        };
+        self.executors.insert(request_id, exec);
+        Ok(())
+    }
+
+    fn executor_mut(&mut self, request_id: u64) -> anyhow::Result<&mut E> {
+        self.ensure_executor(request_id)?;
+        self.executors.get_mut(&request_id).ok_or_else(|| anyhow!("missing executor for request {}", request_id))
+    }
+
+    fn retire_request(&mut self, request_id: u64, cancel: bool) {
+        self.active_requests.remove(&request_id);
+        if let Some(mut ex) = self.executors.remove(&request_id) {
+            if cancel {
+                let _ = ex.cancel(request_id);
+            }
+            let _ = ex.reset();
+            self.idle.push(ex);
+        }
+        self.retired.insert_allow_stale(request_id);
+    }
+
+    fn any_executor_stats(&self) -> ExecutorStats {
+        if let Some((_, e)) = self.executors.iter().next() {
+            return e.stats();
+        }
+        if let Some(e) = self.idle.first() {
+            return e.stats();
+        }
+        ExecutorStats::default()
     }
 }
 
@@ -633,9 +696,6 @@ fn compute_loop<E: StageExecutor>(
                                 }
                             }
                             for rid in &affected {
-                                let _ = st.executor.cancel(*rid);
-                                st.active_requests.remove(rid);
-                                st.retired.insert_allow_stale(*rid);
                                 let _ = send_error_frame(
                                     &out_tx,
                                     &shared,
@@ -644,6 +704,7 @@ fn compute_loop<E: StageExecutor>(
                                     500,
                                     msg.clone(),
                                 );
+                                st.retire_request(*rid, true);
                             }
                             if !affected.contains(&req_id) {
                                 if req_id != 0 {
@@ -658,16 +719,9 @@ fn compute_loop<E: StageExecutor>(
                                 stop.store(true, Ordering::Relaxed);
                                 break;
                             }
-                            if let Err(reset_err) = st.executor.reset() {
-                                shared.record_error(format!(
-                                    "fatal executor reset failure after compute error; worker stopping: {reset_err:#}"
-                                ));
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
                         }
                     }
-                    shared.set_executor_stats(st.executor.stats());
+                    shared.set_executor_stats(st.any_executor_stats());
                 }
             },
             Err(RecvTimeoutError::Timeout) => {}
@@ -784,7 +838,7 @@ fn handle_control<E: StageExecutor>(
             if ack {
                 return Ok(());
             }
-            let was_active = st.active_requests.remove(&request_id).is_some();
+            let was_active = st.active_requests.contains_key(&request_id);
             if !was_active && st.retired.is_stale_unknown(request_id) {
                 bail!(
                     "request {} id below retention window; cancel rejected",
@@ -794,21 +848,7 @@ fn handle_control<E: StageExecutor>(
             if !was_active && !st.retired.insert_allow_stale(request_id) {
                 return Ok(());
             }
-            if was_active {
-                st.retired.insert_allow_stale(request_id);
-            }
-            if let Err(e) = st
-                .executor
-                .cancel(request_id)
-                .with_context(|| format!("cancel request {request_id}"))
-            {
-                net_dbg!(
-                    "cancel error node={} request_id={} err={e:#}",
-                    st.cfg.node_id,
-                    request_id
-                );
-                return Err(e);
-            }
+            st.retire_request(request_id, was_active);
             let ack_frame = Frame::control(
                 request_id,
                 st.alloc_control_seq(),
@@ -949,17 +989,24 @@ impl std::error::Error for BoundaryClearResetFailure {
 fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>) -> anyhow::Result<()> {
     let ids: Vec<u64> = st.active_requests.keys().copied().collect();
     for request_id in &ids {
-        let _ = st.executor.cancel(*request_id);
+        if let Some(ex) = st.executors.get_mut(request_id) {
+            let _ = ex.cancel(*request_id);
+        }
     }
-    if let Err(e) = st.executor.reset() {
-        return Err(anyhow::Error::new(BoundaryClearResetFailure {
-            request_ids: ids,
-            source: e,
-        }));
-    }
-    for request_id in ids {
-        st.active_requests.remove(&request_id);
-        st.retired.insert_allow_stale(request_id);
+    for request_id in &ids {
+        if let Some(mut ex) = st.executors.remove(request_id) {
+            if let Err(e) = ex.reset() {
+                st.active_requests.remove(request_id);
+                st.retired.insert_allow_stale(*request_id);
+                return Err(anyhow::Error::new(BoundaryClearResetFailure {
+                    request_ids: ids.clone(),
+                    source: e,
+                }));
+            }
+            st.idle.push(ex);
+        }
+        st.active_requests.remove(request_id);
+        st.retired.insert_allow_stale(*request_id);
     }
     Ok(())
 }
@@ -971,23 +1018,12 @@ fn apply_assignment<E: StageExecutor>(
     range: LayerRange,
 ) -> anyhow::Result<()> {
     validate_assignment_policy(&st.cfg, &model_id, &range)?;
-    let current_range = st.executor.range();
+    let current_range = st.current_range()?;
     if current_range != range {
-        let compatible = executor_compatible_with_assignment(&st.executor, &range);
         ensure!(
             st.reload.is_some(),
-            "{}",
-            if compatible {
-                format!(
-                    "assignment range {}..{} differs from executor range {}..{} and no reload factory configured",
-                    range.start, range.end, current_range.start, current_range.end
-                )
-            } else {
-                format!(
-                    "executor range {}..{} incompatible with assignment {}..{} and no reload factory configured",
-                    current_range.start, current_range.end, range.start, range.end
-                )
-            }
+            "assignment range {}..{} differs from executor range {}..{} and no reload factory configured",
+            range.start, range.end, current_range.start, current_range.end
         );
         net_dbg!(
             "repartition reload start node={} model={} old={}..{} new={}..{}",
@@ -999,67 +1035,33 @@ fn apply_assignment<E: StageExecutor>(
             range.end
         );
         let factory = st.reload.as_mut().expect("reload factory checked above");
-        let mut new_executor = match factory(range.clone()).with_context(|| {
+        let mut new_executor = factory(range.clone()).with_context(|| {
             format!("reload executor for assignment {}..{}", range.start, range.end)
-        }) {
-            Ok(ex) => ex,
-            Err(e) => {
-                net_dbg!(
-                    "repartition reload failure node={} model={} range={}..{} err={e:#}",
-                    st.cfg.node_id,
-                    model_id,
-                    range.start,
-                    range.end
-                );
-                return Err(e);
-            }
-        };
+        })?;
         let new_range = new_executor.range();
-        if new_range != range {
-            let err = anyhow!(
-                "reloaded executor range {}..{} does not match assignment {}..{}",
-                new_range.start,
-                new_range.end,
-                range.start,
-                range.end
-            );
-            net_dbg!(
-                "repartition reload failure node={} model={} range={}..{} err={err:#}",
-                st.cfg.node_id,
-                model_id,
-                range.start,
-                range.end
-            );
-            return Err(err);
-        }
-        if let Err(e) = new_executor.reset().with_context(|| {
+        ensure!(
+            new_range == range,
+            "reloaded executor range {}..{} does not match assignment {}..{}",
+            new_range.start, new_range.end, range.start, range.end
+        );
+        new_executor.reset().with_context(|| {
             format!("reset reloaded executor for assignment {}..{}", range.start, range.end)
-        }) {
-            net_dbg!(
-                "repartition reload failure node={} model={} range={}..{} err={e:#}",
-                st.cfg.node_id,
-                model_id,
-                range.start,
-                range.end
-            );
-            return Err(e);
-        }
+        })?;
         clear_active_requests_at_boundary(st)?;
-        st.executor = new_executor;
+        st.executors.clear();
+        st.idle.clear();
+        st.idle.push(new_executor);
         net_dbg!(
             "repartition reload success node={} model={} range={}..{}",
-            st.cfg.node_id,
-            model_id,
-            range.start,
-            range.end
+            st.cfg.node_id, model_id, range.start, range.end
         );
     } else if !st.active_requests.is_empty() && st.assigned_range.as_ref() != Some(&range) {
         clear_active_requests_at_boundary(st)?;
     }
     st.assigned_model = Some(model_id.clone());
     st.assigned_range = Some(range.clone());
-    shared.set_assignment(model_id, range);
-    shared.set_executor_stats(st.executor.stats());
+    shared.set_assignment(model_id.clone(), range);
+    shared.set_executor_stats(st.any_executor_stats());
     Ok(())
 }
 
@@ -1087,36 +1089,18 @@ fn handle_activation<E: StageExecutor>(
     if let Some(assigned) = &st.assigned_model {
         ensure!(&meta.model_id == assigned, "activation model {} does not match assignment {}", meta.model_id, assigned);
     }
-    let expected_range = st.assigned_range.clone().unwrap_or_else(|| st.executor.range());
+    let expected_range = st.current_range()?;
     ensure!(
-        meta.layer_start == expected_range.start,
-        "activation layer_start {} does not match expected {}",
-        meta.layer_start,
+        meta.layer_end == expected_range.start,
+        "activation layer_end {} does not match expected {}",
+        meta.layer_end,
         expected_range.start
     );
 
     let is_new_request = !st.active_requests.contains_key(&request_id);
     if is_new_request {
-        // Single-request executor: retire any previous active request at a safe point
-        // (between activations). This prevents state corruption on superseded requests.
-        let old_ids: Vec<u64> = st.active_requests.keys().copied().collect();
-        for old in old_ids {
-            let _ = st.executor.cancel(old);
-            st.active_requests.remove(&old);
-            st.retired.insert_allow_stale(old);
-            let frame = Frame::control(
-                old,
-                st.alloc_control_seq(),
-                ControlMsg::Cancel {
-                    request_id: old,
-                    reason: Some(format!("superseded by request {request_id}")),
-                    ack: false,
-                },
-            )
-            .context("encode superseded cancel")?;
-            send_outbound(out_tx, shared, OutboundMsg::Frame(frame))?;
-        }
-        st.executor.begin_request(request_id)?;
+        st.ensure_executor(request_id)?;
+        st.executor_mut(request_id)?.begin_request(request_id)?;
     }
     let entry = st
         .active_requests
@@ -1135,7 +1119,7 @@ fn handle_activation<E: StageExecutor>(
     entry.last_seen = Instant::now();
 
     let batch = activation_to_boundary(request_id, seq, &meta, data)?;
-    st.executor.import_boundary(&batch)?;
+    st.executor_mut(request_id)?.import_boundary(&batch)?;
     net_dbg!(
         "compute step start node={} request_id={} seq={} nt={} pos={}",
         st.cfg.node_id,
@@ -1145,9 +1129,9 @@ fn handle_activation<E: StageExecutor>(
         batch.pos
     );
     let step_res = if batch.nt == 1 {
-        st.executor.decode_step()
+        st.executor_mut(request_id)?.decode_step()
     } else {
-        st.executor.prefill_step(batch.nt)
+        st.executor_mut(request_id)?.prefill_step(batch.nt)
     };
     if let Err(e) = step_res {
         net_dbg!(
@@ -1168,11 +1152,10 @@ fn handle_activation<E: StageExecutor>(
     );
     if !st.active_requests.contains_key(&request_id) && st.retired.contains(&request_id) {
         net_dbg!("cancel observed node={} request_id={} seq={}", st.cfg.node_id, request_id, seq);
-        st.executor.cancel(request_id)?;
-        st.active_requests.remove(&request_id);
+        st.retire_request(request_id, true);
         return Ok(());
     }
-    let out_batch = st.executor.export_boundary(request_id, seq)?;
+    let out_batch = st.executor_mut(request_id)?.export_boundary(request_id, seq)?;
     let out_frame = boundary_to_activation_frame(request_id, seq, &meta.model_id, meta.session_id, &out_batch, meta.dtype)?;
     send_outbound(out_tx, shared, OutboundMsg::Frame(out_frame))?;
     Ok(())
