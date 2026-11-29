@@ -731,13 +731,47 @@ impl<'a> DistributedRunner<'a> {
         "applied"
     }
 
+    fn recover_after_local_advance(&mut self, request_id: u64, reason: &str) {
+        let mut kept = Vec::new();
+        for ev in std::mem::take(&mut self.pending_events) {
+            let ev_request_id = match &ev {
+                rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
+                | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+                | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id,
+            };
+            if ev_request_id != request_id {
+                kept.push(ev);
+            }
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            let _ = remote.cancel(request_id, Some(reason.to_string()));
+            while let Ok(Some(ev)) = remote.try_recv_event() {
+                let ev_request_id = match &ev {
+                    rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
+                    | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id,
+                };
+                if ev_request_id != request_id && kept.len() < 128 {
+                    kept.push(ev);
+                }
+            }
+        }
+        let _ = self.local.reset();
+        self.pending_events = kept;
+        self.pos = 0;
+        self.seq = 0;
+        self.next_seq = 1;
+        self.request_id = 0;
+    }
+
     fn begin(&mut self) -> anyhow::Result<u64> {
         let old_rid = self.request_id;
         let rid = self.next_request_id();
         self.pos = 0;
         self.seq = 0;
         self.next_seq = 1;
-        self.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.cancelled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.pending_events.clear();
         if let Some(remote) = self.remote.as_ref() {
             if old_rid != 0 {
@@ -746,8 +780,16 @@ impl<'a> DistributedRunner<'a> {
             while remote.try_recv_event().ok().flatten().is_some() {}
         }
         self.evaluate_scheduler_boundary(rid);
-        self.local.reset()?;
-        self.local.begin_request(rid)?;
+        if let Err(e) = self.local.reset().context("local reset at begin") {
+            let _ = self.local.reset();
+            self.request_id = 0;
+            return Err(e);
+        }
+        if let Err(e) = self.local.begin_request(rid).context("local begin_request") {
+            let _ = self.local.reset();
+            self.request_id = 0;
+            return Err(e);
+        }
         Ok(rid)
     }
 
@@ -783,6 +825,7 @@ impl<'a> DistributedRunner<'a> {
             return Ok(out);
         }
         if self.remote.is_none() {
+            self.recover_after_local_advance(out.request_id, "missing remote stage");
             anyhow::bail!("distributed pipeline missing remote stages");
         }
         say!(
@@ -804,11 +847,16 @@ impl<'a> DistributedRunner<'a> {
                 out.layer_end
             );
         }
-        self.remote
+        if let Err(e) = self
+            .remote
             .as_ref()
             .expect("checked above")
             .submit(out.clone())
-            .context("submit to remote head runtime")?;
+            .context("submit to remote head runtime")
+        {
+            self.recover_after_local_advance(out.request_id, "remote submit failed");
+            return Err(e);
+        }
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut pending = std::mem::take(&mut self.pending_events);
         pending.retain(|ev| match ev {
@@ -823,10 +871,12 @@ impl<'a> DistributedRunner<'a> {
         loop {
             if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 if rusting_strata::net::debug::enabled() {
-                    say!("net: head request cancel request_id={} reason=client_disconnected", out.request_id);
+                    say!(
+                        "net: head request cancel request_id={} reason=client_disconnected",
+                        out.request_id
+                    );
                 }
-                let _ = self.remote.as_ref().expect("checked above").cancel(out.request_id, Some("client disconnected".into()));
-                self.pending_events = pending;
+                self.recover_after_local_advance(out.request_id, "client disconnected");
                 anyhow::bail!("client closed the connection");
             }
 
@@ -838,7 +888,9 @@ impl<'a> DistributedRunner<'a> {
                         *request_id == out.request_id && *seq == out.seq
                     }
                     rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
-                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => {
+                        *request_id == out.request_id
+                    }
                 };
                 if is_match {
                     matched = Some(pending.remove(i));
@@ -860,14 +912,20 @@ impl<'a> DistributedRunner<'a> {
                     Ok(ev) => ev,
                     Err(e) => {
                         self.pending_events = pending;
+                        self.recover_after_local_advance(out.request_id, "remote event recv failed");
                         return Err(e);
                     }
                 };
                 let Some(ev) = ev else {
                     if Instant::now() >= deadline {
-                        let _ = self.remote.as_ref().expect("checked above").cancel(out.request_id, Some("timed out waiting for distributed response".into()));
-                        self.pending_events = pending;
-                        anyhow::bail!("timed out waiting for distributed response for request {}", batch.request_id);
+                        self.recover_after_local_advance(
+                            out.request_id,
+                            "timed out waiting for distributed response",
+                        );
+                        anyhow::bail!(
+                            "timed out waiting for distributed response for request {}",
+                            batch.request_id
+                        );
                     }
                     continue;
                 };
@@ -876,7 +934,9 @@ impl<'a> DistributedRunner<'a> {
                         *request_id == out.request_id && *seq == out.seq
                     }
                     rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
-                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+                    | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => {
+                        *request_id == out.request_id
+                    }
                 };
                 if !is_match {
                     let ev_request_id = match &ev {
@@ -905,6 +965,7 @@ impl<'a> DistributedRunner<'a> {
                         say!("net: head request cancel request_id={} reason={:?}", request_id, reason);
                     }
                     self.pending_events = pending;
+                    self.recover_after_local_advance(request_id, "remote request cancelled");
                     anyhow::bail!(
                         "distributed request {request_id} cancelled: {}",
                         reason.unwrap_or_else(|| "cancelled".into())
@@ -915,6 +976,7 @@ impl<'a> DistributedRunner<'a> {
                         say!("net: head request error request_id={} code={} message={}", request_id, code, message);
                     }
                     self.pending_events = pending;
+                    self.recover_after_local_advance(request_id, "remote request error");
                     anyhow::bail!("distributed request {request_id} error {code}: {message}");
                 }
             }
@@ -1056,7 +1118,11 @@ impl Runner<'_> {
                 d.pos = 0;
                 d.seq = 0;
                 d.next_seq = 1;
-                d.local.reset()?;
+                d.request_id = 0;
+                if let Err(e) = d.local.reset() {
+                    let _ = d.local.reset();
+                    return Err(e);
+                }
                 Ok(())
             }
             Runner::Slot(_) | Runner::Own(_) => Ok(()),

@@ -655,16 +655,24 @@ fn handle_control<E: StageExecutor>(
             send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
             Ok(())
         }
-        ControlMsg::Cancel { request_id, reason } => {
+        ControlMsg::Cancel { request_id, reason, ack } => {
             net_dbg!(
-                "cancel rx node={} request_id={} reason={:?}",
+                "cancel rx node={} request_id={} ack={} reason={:?}",
                 st.cfg.node_id,
                 request_id,
+                ack,
                 reason
             );
+            if ack {
+                return Ok(());
+            }
             st.cancelled.insert(request_id);
             st.active_requests.remove(&request_id);
-            if let Err(e) = st.executor.cancel(request_id).with_context(|| format!("cancel request {request_id}")) {
+            if let Err(e) = st
+                .executor
+                .cancel(request_id)
+                .with_context(|| format!("cancel request {request_id}"))
+            {
                 net_dbg!(
                     "cancel error node={} request_id={} err={e:#}",
                     st.cfg.node_id,
@@ -672,17 +680,19 @@ fn handle_control<E: StageExecutor>(
                 );
                 return Err(e);
             }
-            let ack = Frame::control(
+            let ack_frame = Frame::control(
                 request_id,
                 st.alloc_control_seq(),
                 ControlMsg::Cancel {
                     request_id,
                     reason: reason.or_else(|| Some("cancelled".to_string())),
+                    ack: true,
                 },
             )
             .context("encode cancel ack")?;
             net_dbg!("cancel ack tx node={} request_id={}", st.cfg.node_id, request_id);
-            send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(ack_frame))
+                .map_err(|_| anyhow!("outbound queue closed"))?;
             Ok(())
         }
         ControlMsg::Assignment {
@@ -932,6 +942,7 @@ fn handle_activation<E: StageExecutor>(
                 ControlMsg::Cancel {
                     request_id: old,
                     reason: Some(format!("superseded by request {request_id}")),
+                    ack: false,
                 },
             )
             .context("encode superseded cancel")?;
@@ -1405,6 +1416,7 @@ mod tests {
             ControlMsg::Cancel {
                 request_id: 7,
                 reason: Some("stop".into()),
+                ack: false,
             },
         )
         .expect("cancel");
@@ -1915,7 +1927,7 @@ mod tests {
                 Ok(None) | Err(_) => break,
             };
             match f {
-                Frame::Control { msg: ControlMsg::Cancel { request_id, reason }, .. } if request_id == 1 => {
+                Frame::Control { msg: ControlMsg::Cancel { request_id, reason, .. }, .. } if request_id == 1 => {
                     let reason = reason.unwrap_or_default();
                     assert!(reason.contains("superseded"), "{reason}");
                     saw_superseded = true;

@@ -209,6 +209,8 @@ pub enum ControlMsg {
     Cancel {
         request_id: u64,
         reason: Option<String>,
+        #[serde(default)]
+        ack: bool,
     },
     Error {
         code: u16,
@@ -658,7 +660,7 @@ mod tests {
                     ..NodeMetrics::default()
                 },
             },
-            ControlMsg::Cancel { request_id: 5, reason: Some("stop".into()) },
+            ControlMsg::Cancel { request_id: 5, reason: Some("stop".into()), ack: false },
             ControlMsg::Error { code: 503, message: "busy".into() },
             ControlMsg::Ping { nonce: 99, sent_unix_ms: 1234, payload_bytes: 64 },
             ControlMsg::Pong { nonce: 99, sent_unix_ms: 1234, echoed_unix_ms: 1235 },
