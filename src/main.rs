@@ -876,13 +876,28 @@ impl<'a> DistributedRunner<'a> {
         batch: rusting_strata::net::executor::BoundaryBatch,
     ) -> anyhow::Result<rusting_strata::net::executor::BoundaryBatch> {
         batch.validate().context("invalid local boundary batch")?;
-        self.local.import_boundary(&batch)?;
-        if batch.nt > 1 {
-            self.local.prefill_step(batch.nt)?;
-        } else {
-            self.local.decode_step()?;
+        if let Err(e) = self.local.import_boundary(&batch) {
+            self.recover_after_local_advance(batch.request_id, "local import_boundary failed");
+            return Err(e.context("local import_boundary"));
         }
-        let out = self.local.export_boundary(batch.request_id, batch.seq)?;
+        let step_result = if batch.nt > 1 {
+            self.local.prefill_step(batch.nt)
+        } else {
+            self.local.decode_step()
+        };
+        if let Err(e) = step_result {
+            let op = if batch.nt > 1 { "local prefill_step failed" } else { "local decode_step failed" };
+            self.recover_after_local_advance(batch.request_id, op);
+            let ctx = if batch.nt > 1 { "local prefill_step" } else { "local decode_step" };
+            return Err(e.context(ctx));
+        }
+        let out = match self.local.export_boundary(batch.request_id, batch.seq) {
+            Ok(out) => out,
+            Err(e) => {
+                self.recover_after_local_advance(batch.request_id, "local export_boundary failed");
+                return Err(e.context("local export_boundary"));
+            }
+        };
         if out.flags.has_logits || out.layer_end >= self.total_layers {
             return Ok(out);
         }
