@@ -344,6 +344,7 @@ pub enum MemoryPressureSource {
 /// Best-effort memory pressure sample. On Linux/procfs fields may be populated;
 /// on unsupported/unavailable platforms, `source` is `Fallback` and fields are None.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemoryPressureSample {
     pub source: MemoryPressureSource,
     pub total_bytes: Option<u64>,
@@ -355,6 +356,8 @@ pub struct MemoryPressureSample {
     pub pressure_ratio: Option<f64>,
     pub minor_faults: Option<u64>,
     pub major_faults: Option<u64>,
+    pub io_stall_ratio: Option<f64>,
+    pub mapped_bytes: Option<u64>,
 }
 
 impl Default for MemoryPressureSample {
@@ -374,6 +377,8 @@ impl MemoryPressureSample {
             pressure_ratio: None,
             minor_faults: None,
             major_faults: None,
+            io_stall_ratio: None,
+            mapped_bytes: None,
         }
     }
 
@@ -382,6 +387,13 @@ impl MemoryPressureSample {
             Some(p) => p >= high_watermark as f64,
             None => false,
         }
+    }
+
+    pub fn has_io_pressure(&self, threshold: f64) -> bool {
+        self.io_stall_ratio
+            .filter(|v| v.is_finite())
+            .map(|v| v >= threshold)
+            .unwrap_or(false)
     }
 }
 
@@ -422,6 +434,8 @@ fn sample_procfs() -> Option<MemoryPressureSample> {
         }
         _ => (None, None),
     };
+    let io_stall_ratio = sample_io_stall_ratio();
+    let mapped_bytes = Some(crate::weights::mapped_bytes());
 
     Some(MemoryPressureSample {
         source: MemoryPressureSource::Procfs,
@@ -432,6 +446,8 @@ fn sample_procfs() -> Option<MemoryPressureSample> {
         pressure_ratio,
         minor_faults,
         major_faults,
+        io_stall_ratio,
+        mapped_bytes,
     })
 }
 
@@ -462,6 +478,24 @@ fn sample_self_stat() -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
     let page_size = page_size_bytes();
     let rss_bytes = rss_pages.and_then(|p| u64::try_from(p).ok()).map(|p| p.saturating_mul(page_size));
     Some((rss_bytes, minflt, majflt))
+}
+
+#[cfg(target_os = "linux")]
+fn sample_io_stall_ratio() -> Option<f64> {
+    let pressure = std::fs::read_to_string("/proc/pressure/io").ok()?;
+    for line in pressure.lines() {
+        if let Some(rest) = line.strip_prefix("some ") {
+            for part in rest.split_whitespace() {
+                if let Some(v) = part.strip_prefix("avg10=") {
+                    let pct = v.parse::<f64>().ok()?;
+                    if pct.is_finite() {
+                        return Some((pct / 100.0).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]

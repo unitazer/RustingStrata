@@ -29,6 +29,11 @@ pub struct SchedulerNodeSample {
     pub mmap_residency_ratio: Option<f64>,
     /// Best-effort mmap/page-fault proxy (major faults delta/rate as available).
     pub mmap_faults: Option<u64>,
+    pub io_stall_ratio: Option<f64>,
+    #[serde(default)]
+    pub storage_backed: bool,
+    #[serde(default)]
+    pub storage_tier: crate::net::config::StorageTier,
     /// Aggregated link RTT EWMA seconds.
     pub rtt_secs: Option<f64>,
     /// Aggregated link jitter seconds (stddev/p95 proxy acceptable).
@@ -61,6 +66,9 @@ impl Default for SchedulerNodeSample {
             memory: MemoryPressureSample::default(),
             mmap_residency_ratio: None,
             mmap_faults: None,
+            io_stall_ratio: None,
+            storage_backed: false,
+            storage_tier: crate::net::config::StorageTier::Unknown,
             rtt_secs: None,
             jitter_secs: None,
             bandwidth_bps: None,
@@ -77,6 +85,7 @@ impl SchedulerNodeSample {
     pub fn from_node_stats(stats: &NodeStats, current_range: Option<std::ops::Range<u32>>) -> Self {
         let (rtt_secs, jitter_secs, bandwidth_bps, loss_ppm, timeout_count) = aggregate_links(&stats.links);
         let mmap_faults = stats.memory.major_faults;
+        let io_stall_ratio = stats.memory.io_stall_ratio;
         Self {
             node_id: stats.node_id.clone(),
             current_range,
@@ -88,6 +97,9 @@ impl SchedulerNodeSample {
             memory: stats.memory.clone(),
             mmap_residency_ratio: None,
             mmap_faults,
+            io_stall_ratio,
+            storage_backed: false,
+            storage_tier: crate::net::config::StorageTier::Unknown,
             rtt_secs,
             jitter_secs,
             bandwidth_bps,
@@ -171,6 +183,7 @@ pub struct SchedulerInput {
 pub enum SchedulerTriggerKind {
     MemoryPressure,
     MmapSqueeze,
+    IoPressure,
     NetworkJitter,
     NetworkLoss,
     TimeoutProxy,
@@ -346,7 +359,12 @@ impl Scheduler {
 
         // If only cooldown blocks us, keep target visible but defer moves except hard memory pressure.
         let has_hard_pressure = triggers.iter().any(|t| {
-            matches!(t.kind, SchedulerTriggerKind::MemoryPressure | SchedulerTriggerKind::MmapSqueeze)
+            matches!(
+                t.kind,
+                SchedulerTriggerKind::MemoryPressure
+                    | SchedulerTriggerKind::MmapSqueeze
+                    | SchedulerTriggerKind::IoPressure
+            )
         });
         if in_cooldown && !plan.is_empty() && !has_hard_pressure {
             plan.moves.clear();
@@ -415,15 +433,19 @@ fn collect_triggers_and_capacity(
             node_id: Some(n.node_id.clone()),
             detail: format!("memory pressure_ratio={:?} >= {}", n.memory.pressure_ratio, cfg.memory_pressure_high),
         });
-        update.inflight_capacity_scale *= 0.5;
+        let pressure_scale = if n.storage_backed { 0.75 } else { 0.5 };
+        update.inflight_capacity_scale *= pressure_scale;
         update.requires_reload_at_safe_boundary = true;
-        if let Some(cur) = current_layers {
-            update.max_layers = Some(cur.saturating_sub(1).max(1));
+        if !n.storage_backed {
+            if let Some(cur) = current_layers {
+                update.max_layers = Some(cur.saturating_sub(1).max(1));
+            }
         }
         reasons.push("memory pressure".to_string());
     }
+    let mmap_fault_high = cfg.mmap_fault_high.max(1);
     if n.mmap_residency_ratio.map(|r| r.is_finite() && r < 0.55).unwrap_or(false)
-        || n.mmap_faults.unwrap_or(0) > 256
+        || n.mmap_faults.unwrap_or(0) > mmap_fault_high
     {
         triggers.push(SchedulerTrigger {
             kind: SchedulerTriggerKind::MmapSqueeze,
@@ -440,6 +462,20 @@ fn collect_triggers_and_capacity(
             update.max_layers = Some(update.max_layers.map(|m| m.min(cap)).unwrap_or(cap));
         }
         reasons.push("mmap squeeze".to_string());
+    }
+    if n.io_stall_ratio.map(|r| r.is_finite() && r >= cfg.io_stall_high as f64).unwrap_or(false) {
+        triggers.push(SchedulerTrigger {
+            kind: SchedulerTriggerKind::IoPressure,
+            node_id: Some(n.node_id.clone()),
+            detail: format!("io_stall_ratio={:?} >= {}", n.io_stall_ratio, cfg.io_stall_high),
+        });
+        update.inflight_capacity_scale *= 0.6;
+        update.requires_reload_at_safe_boundary = true;
+        if let Some(cur) = current_layers {
+            let cap = cur.saturating_sub(1).max(1);
+            update.max_layers = Some(update.max_layers.map(|m| m.min(cap)).unwrap_or(cap));
+        }
+        reasons.push("io pressure".to_string());
     }
 
     let jitter_bad = n
@@ -547,17 +583,24 @@ fn effective_weight(n: &SchedulerNodeSample, cfg: &SchedulerConfig) -> f64 {
     // Memory pressure / mmap squeeze.
     if let Some(p) = n.memory.pressure_ratio.filter(|v| v.is_finite()) {
         if p >= cfg.memory_pressure_high as f64 {
-            w *= 0.25;
+            w *= if n.storage_backed { 0.55 } else { 0.25 };
         } else if p >= cfg.memory_pressure_low as f64 {
-            w *= 0.6;
+            w *= if n.storage_backed { 0.75 } else { 0.6 };
         }
     }
     if let Some(r) = n.mmap_residency_ratio.filter(|v| v.is_finite()) {
         let clamped = r.clamp(0.0, 1.0);
         w *= 0.4 + 0.6 * clamped;
     }
-    if n.mmap_faults.unwrap_or(0) > 256 {
+    if n.mmap_faults.unwrap_or(0) > cfg.mmap_fault_high.max(1) {
         w *= 0.7;
+    }
+    if let Some(io) = n.io_stall_ratio.filter(|v| v.is_finite()) {
+        if io >= cfg.io_stall_high as f64 {
+            w *= 0.5;
+        } else if io >= (cfg.io_stall_high as f64 * 0.5) {
+            w *= 0.75;
+        }
     }
 
     // Network degradation reduces desirability of owning more layers when it implies more boundaries/traffic.
@@ -703,6 +746,8 @@ mod tests {
                 pressure_ratio: Some(pressure),
                 minor_faults: None,
                 major_faults: None,
+                io_stall_ratio: None,
+                mapped_bytes: None,
             },
             ..SchedulerNodeSample::default()
         }
@@ -924,5 +969,47 @@ mod tests {
         assert_eq!(sample.bandwidth_bps, Some(10_000_000.0));
         assert_eq!(sample.loss_ppm, 5000);
         assert_eq!(sample.timeout_count, 1);
+    }
+
+    #[test]
+    fn io_pressure_triggers_repartition_and_downweights() {
+        let mut sched = Scheduler::new(cfg());
+        let mut a = sample_node("a", 10.0, 10.0, 0.2);
+        let mut b = sample_node("b", 10.0, 10.0, 0.2);
+        a.current_range = Some(0..4);
+        b.current_range = Some(4..8);
+        b.io_stall_ratio = Some(0.9);
+        b.mmap_faults = Some(10_000);
+        let current = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..4 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 4..8 },
+        ];
+        let inp = input(8, vec![a, b], current);
+        let decision = sched.evaluate(&inp, Instant::now()).expect("evaluate");
+        assert!(decision.triggers.iter().any(|t| matches!(t.kind, SchedulerTriggerKind::IoPressure)));
+        let a_len = decision.target_assignments.iter().find(|x| x.node_id == "a").unwrap().len();
+        let b_len = decision.target_assignments.iter().find(|x| x.node_id == "b").unwrap().len();
+        assert!(a_len > b_len, "io-pressured node should get fewer layers: a={a_len} b={b_len}");
+    }
+
+    #[test]
+    fn storage_backed_small_ram_node_remains_eligible() {
+        let mut sched = Scheduler::new(cfg());
+        let mut a = sample_node("a", 10.0, 10.0, 0.2);
+        let mut b = sample_node("b", 10.0, 10.0, 0.95);
+        a.current_range = Some(0..6);
+        b.current_range = Some(6..8);
+        b.storage_backed = true;
+        b.storage_tier = crate::net::config::StorageTier::Ssd;
+        let current = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..6 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 6..8 },
+        ];
+        let inp = input(8, vec![a, b], current);
+        let decision = sched.evaluate(&inp, Instant::now()).expect("evaluate");
+        let b_asg = decision.target_assignments.iter().find(|x| x.node_id == "b").unwrap();
+        assert!(b_asg.len() >= 1, "storage-backed node should not be marked dead");
+        let b_cap = decision.capacity_updates.iter().find(|u| u.node_id == "b").unwrap();
+        assert_eq!(b_cap.max_layers, None);
     }
 }
