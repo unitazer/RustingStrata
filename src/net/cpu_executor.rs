@@ -382,13 +382,6 @@ mod tests {
         buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn write_bytes(buf: &mut Vec<u8>, b: &[u8]) {
-        buf.extend_from_slice(b);
-        while buf.len() % 32 != 0 {
-            buf.push(0);
-        }
-    }
-
     fn push_f32_tensor(body: &mut Vec<u8>, vals: &[f32]) -> (u64, u64) {
         let off = body.len() as u64;
         for &v in vals {

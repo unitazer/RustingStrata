@@ -1532,7 +1532,7 @@ mod tests {
     fn loopback_worker_reloadable(
         initial: MockExecutor,
         factory: ExecutorReloadFactory<MockExecutor>,
-        mut cfg: WorkerRuntimeConfig,
+        cfg: WorkerRuntimeConfig,
     ) -> (FramedConnection, WorkerHandle) {
         let listener = bind_listener("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");

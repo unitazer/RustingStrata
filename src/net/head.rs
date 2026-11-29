@@ -1,11 +1,9 @@
-use crate::net::config::{ClusterConfig, NodeRole, TransportConfig};
+use crate::net::config::{ClusterConfig, NodeRole};
 use crate::net::debug::net_dbg;
 use crate::net::executor::{BoundaryBatch, BoundaryFlags, BOUNDARY_VERSION};
-use crate::net::partition::{
-    bootstrap_contiguous, validate_contiguous_assignments, Assignment, NodePartitionSpec,
-};
+use crate::net::partition::{validate_contiguous_assignments, Assignment, NodePartitionSpec};
 use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange, ModelFingerprint};
-use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
+use crate::net::telemetry::{BandwidthEstimator, LinkStats};
 use crate::net::transport::{client_handshake, FramedConnection, HandshakeExpect, HelloParams};
 use anyhow::{anyhow, bail, ensure, Context};
 use std::collections::{HashMap, HashSet};
@@ -133,10 +131,7 @@ pub struct HeadRuntime {
 }
 
 struct PeerRuntime {
-    node_id: String,
     stop: Arc<AtomicBool>,
-    outbound_depth: Arc<AtomicU64>,
-    stats: Arc<Mutex<PeerStatsInner>>,
     rx: Option<JoinHandle<anyhow::Result<()>>>,
     tx: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -678,10 +673,7 @@ fn connect_peer(
 
     Ok(ConnectedPeer {
         runtime: PeerRuntime {
-            node_id: node.node_id.clone(),
             stop,
-            outbound_depth: outbound_depth.clone(),
-            stats,
             rx: Some(rx),
             tx: Some(tx),
         },
@@ -1209,7 +1201,6 @@ fn handle_peer_control(
             );
             let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = stats.peers.get_mut(&peer_id) {
-                let mut tracker = LatencyTracker::new(0.2, 128);
                 // Seed with existing ewma if present? Keep simple: store via snapshot-less update by reconstructing not possible.
                 // Instead update link.rtt fields directly as EWMA-ish approximation.
                 let prev = p.link.rtt.ewma.unwrap_or(rtt_s);
@@ -1220,7 +1211,6 @@ fn handle_peer_control(
                 p.link.rtt.min = Some(p.link.rtt.min.map(|m| m.min(rtt_s)).unwrap_or(rtt_s));
                 p.link.rtt.max = Some(p.link.rtt.max.map(|m| m.max(rtt_s)).unwrap_or(rtt_s));
                 if p.link.rtt.mean.is_none() { p.link.rtt.mean = Some(rtt_s); }
-                let _ = tracker; // silence
             }
             Ok(())
         }

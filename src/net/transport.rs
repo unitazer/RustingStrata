@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn clean_eof_returns_none() {
         let cfg = test_cfg();
-        let (mut c, mut s) = loopback_pair(&cfg);
+        let (c, mut s) = loopback_pair(&cfg);
         c.shutdown(Shutdown::Write).expect("shutdown");
         let got = s.read_frame().expect("read");
         assert!(got.is_none());

@@ -1,9 +1,8 @@
 use crate::net::config::SchedulerConfig;
 use crate::net::debug::net_dbg;
 use crate::net::partition::{
-    bootstrap_contiguous, plan_incremental_rebalance, validate_contiguous_assignments, Assignment,
-    MoveCostEstimate, NodePartitionSpec, RebalanceBoundary, RebalanceMove, RebalancePlan,
-    RebalanceStrategy,
+    validate_contiguous_assignments, Assignment, MoveCostEstimate, NodePartitionSpec,
+    RebalanceBoundary, RebalanceMove, RebalancePlan, RebalanceStrategy,
 };
 use crate::net::telemetry::{LinkStats, MemoryPressureSample, NodeStats};
 use anyhow::ensure;
