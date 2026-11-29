@@ -8164,6 +8164,7 @@ fn build_distributed_runner<'a>(
             node_id
         );
     }
+    let model_has_ple = rusting_strata::net::partition::model_has_ple_table(m);
     let mut specs: Vec<NodePartitionSpec> = Vec::new();
     for n in &cluster.nodes {
         match n.role {
@@ -8172,7 +8173,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table,
+                    has_ple_table: n.capabilities.has_ple_table || model_has_ple,
                 });
             }
             NodeRole::Worker => {
@@ -8180,7 +8181,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table,
+                    has_ple_table: n.capabilities.has_ple_table || model_has_ple,
                 });
             }
             _ => {}

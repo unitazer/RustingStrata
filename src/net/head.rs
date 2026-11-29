@@ -22,6 +22,7 @@ struct RecentRequestIds {
     order: VecDeque<u64>,
     ids: HashSet<u64>,
     pruned_floor: u64,
+    max_seen: u64,
 }
 
 impl RecentRequestIds {
@@ -31,9 +32,10 @@ impl RecentRequestIds {
     }
 
     fn insert(&mut self, id: u64) -> bool {
-        if id <= self.pruned_floor || self.ids.contains(&id) {
+        if self.contains(&id) {
             return false;
         }
+        self.max_seen = self.max_seen.max(id);
         self.ids.insert(id);
         self.order.push_back(id);
         self.prune();
@@ -42,10 +44,7 @@ impl RecentRequestIds {
 
     fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
-        if id <= self.pruned_floor {
-            return false;
-        }
-        if !self.ids.remove(&id) {
+        if id <= self.pruned_floor || !self.ids.remove(&id) {
             return false;
         }
         if let Some(pos) = self.order.iter().position(|x| *x == id) {
@@ -56,12 +55,35 @@ impl RecentRequestIds {
 
     fn prune(&mut self) {
         while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(old) = self.order.pop_front() else {
+            let Some(&old) = self.order.front() else {
                 break;
             };
-            self.ids.remove(&old);
-            if old > self.pruned_floor {
-                self.pruned_floor = old;
+            if old <= self.pruned_floor {
+                self.order.pop_front();
+                self.ids.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn advance_floor(&mut self, min_active: Option<u64>) {
+        let safe_below = min_active.unwrap_or_else(|| self.max_seen.saturating_add(1));
+        let new_floor = safe_below.saturating_sub(1);
+        if new_floor > self.pruned_floor {
+            self.pruned_floor = new_floor;
+            self.ids.retain(|id| *id > self.pruned_floor);
+            self.order.retain(|id| *id > self.pruned_floor);
+        }
+        while self.order.len() > RECENT_REQUEST_RETENTION {
+            let Some(&old) = self.order.front() else {
+                break;
+            };
+            if old <= self.pruned_floor {
+                self.order.pop_front();
+                self.ids.remove(&old);
+            } else {
+                break;
             }
         }
     }
@@ -1009,6 +1031,9 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
         }
 
         {
+            let min_active = active.keys().copied().min();
+            cancelled.advance_floor(min_active);
+            finished.advance_floor(min_active);
             let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.active_requests = active.len();
         }
@@ -1777,35 +1802,29 @@ fn send_peer_frame(
     frame: Frame,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let mut msg = PeerOutbound::Frame(frame);
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            bail!("head stopping");
-        }
-        {
-            let st = stats.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = st.peers.get(peer_id) {
-                if !p.connected {
-                    bail!("peer {peer_id} disconnected");
-                }
+    if stop.load(Ordering::Relaxed) {
+        bail!("head stopping");
+    }
+    {
+        let st = stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = st.peers.get(peer_id) {
+            if !p.connected {
+                bail!("peer {peer_id} disconnected");
             }
         }
-        match tx.try_send(msg) {
-            Ok(()) => {
-                let d = depth.fetch_add(1, Ordering::Relaxed) + 1;
-                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(p) = st.peers.get_mut(peer_id) {
-                    p.outbound_queue_depth = d as usize;
-                    p.link.queue_depth = d as u32;
-                }
-                return Ok(());
+    }
+    match tx.try_send(PeerOutbound::Frame(frame)) {
+        Ok(()) => {
+            let d = depth.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = st.peers.get_mut(peer_id) {
+                p.outbound_queue_depth = d as usize;
+                p.link.queue_depth = d as u32;
             }
-            Err(TrySendError::Full(m)) => {
-                msg = m;
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
+            Ok(())
         }
+        Err(TrySendError::Full(_)) => bail!("peer {peer_id} outbound queue full (backpressure)"),
+        Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
     }
 }
 
@@ -2754,14 +2773,28 @@ mod tests {
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.insert(id));
         }
-        assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
-        for id in 1..=10 {
-            assert!(ids.contains(id), "pruned id {id} should be guarded by floor");
-            assert!(!ids.insert(id), "pruned id {id} must not be reinserted");
+        ids.advance_floor(None);
+        assert_eq!(ids.len(), 0);
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "old id {id} should be guarded by floor");
+            assert!(!ids.insert(id), "old id {id} must not be reinserted");
         }
-        for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.contains(id), "recent id {id} should be retained");
+    }
+
+    #[test]
+    fn recent_request_ids_out_of_order_safe() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.insert(id));
         }
+        ids.advance_floor(Some(5));
+        assert!(ids.contains(1));
+        assert!(!ids.insert(1));
+        for id in 5..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "id {id} must remain known while >= min active");
+        }
+        assert!(!ids.contains(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(ids.insert(RECENT_REQUEST_RETENTION as u64 + 11));
     }
 
     #[test]

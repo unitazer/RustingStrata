@@ -20,6 +20,7 @@ struct RecentRequestIds {
     order: VecDeque<u64>,
     ids: HashSet<u64>,
     pruned_floor: u64,
+    max_seen: u64,
 }
 
 impl RecentRequestIds {
@@ -29,9 +30,10 @@ impl RecentRequestIds {
     }
 
     fn insert(&mut self, id: u64) -> bool {
-        if id <= self.pruned_floor || self.ids.contains(&id) {
+        if self.contains(&id) {
             return false;
         }
+        self.max_seen = self.max_seen.max(id);
         self.ids.insert(id);
         self.order.push_back(id);
         self.prune();
@@ -40,12 +42,35 @@ impl RecentRequestIds {
 
     fn prune(&mut self) {
         while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(old) = self.order.pop_front() else {
+            let Some(&old) = self.order.front() else {
                 break;
             };
-            self.ids.remove(&old);
-            if old > self.pruned_floor {
-                self.pruned_floor = old;
+            if old <= self.pruned_floor {
+                self.order.pop_front();
+                self.ids.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn advance_floor(&mut self, min_active: Option<u64>) {
+        let safe_below = min_active.unwrap_or_else(|| self.max_seen.saturating_add(1));
+        let new_floor = safe_below.saturating_sub(1);
+        if new_floor > self.pruned_floor {
+            self.pruned_floor = new_floor;
+            self.ids.retain(|id| *id > self.pruned_floor);
+            self.order.retain(|id| *id > self.pruned_floor);
+        }
+        while self.order.len() > RECENT_REQUEST_RETENTION {
+            let Some(&old) = self.order.front() else {
+                break;
+            };
+            if old <= self.pruned_floor {
+                self.order.pop_front();
+                self.ids.remove(&old);
+            } else {
+                break;
             }
         }
     }
@@ -431,15 +456,28 @@ fn recv_inbound(
 fn send_outbound(
     tx: &SyncSender<OutboundMsg>,
     shared: &Shared,
-    msg: OutboundMsg,
-) -> Result<(), ()> {
-    match tx.send(msg) {
-        Ok(()) => {
-            let d = shared.outbound_depth.fetch_add(1, Ordering::Relaxed) + 1;
-            shared.set_outbound_depth(d as usize);
-            Ok(())
+    mut msg: OutboundMsg,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            bail!("outbound queue closed");
         }
-        Err(_) => Err(()),
+        match tx.try_send(msg) {
+            Ok(()) => {
+                let d = shared.outbound_depth.fetch_add(1, Ordering::Relaxed) + 1;
+                shared.set_outbound_depth(d as usize);
+                return Ok(());
+            }
+            Err(TrySendError::Full(m)) => {
+                if Instant::now() >= deadline {
+                    bail!("outbound queue full (backpressure)");
+                }
+                msg = m;
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => bail!("outbound queue closed"),
+        }
     }
 }
 
@@ -603,6 +641,8 @@ fn compute_loop<E: StageExecutor>(
             let _ = send_metrics_frame(&out_tx, &shared, &mut st);
             last_metrics = Instant::now();
         }
+        let min_active = st.active_requests.keys().copied().min();
+        st.retired.advance_floor(min_active);
     }
     stop.store(true, Ordering::Relaxed);
     let _ = send_outbound(&out_tx, &shared, OutboundMsg::Stop);
@@ -667,7 +707,7 @@ fn handle_control<E: StageExecutor>(
                 nonce,
                 echoed_unix_ms
             );
-            send_outbound(out_tx, shared, OutboundMsg::Frame(pong)).map_err(|_| anyhow!("outbound queue closed"))?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(pong))?;
             // RTT sample: best-effort from local wall clock delta.
             let now = now_unix_ms();
             if now >= sent_unix_ms {
@@ -694,7 +734,7 @@ fn handle_control<E: StageExecutor>(
             )
             .context("encode heartbeat ack")?;
             net_dbg!("heartbeat tx node={}", st.cfg.node_id);
-            send_outbound(out_tx, shared, OutboundMsg::Frame(ack)).map_err(|_| anyhow!("outbound queue closed"))?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(ack))?;
             Ok(())
         }
         ControlMsg::Cancel { request_id, reason, ack } => {
@@ -735,8 +775,7 @@ fn handle_control<E: StageExecutor>(
             )
             .context("encode cancel ack")?;
             net_dbg!("cancel ack tx node={} request_id={}", st.cfg.node_id, request_id);
-            send_outbound(out_tx, shared, OutboundMsg::Frame(ack_frame))
-                .map_err(|_| anyhow!("outbound queue closed"))?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(ack_frame))?;
             Ok(())
         }
         ControlMsg::Assignment {
@@ -990,8 +1029,7 @@ fn handle_activation<E: StageExecutor>(
                 },
             )
             .context("encode superseded cancel")?;
-            send_outbound(out_tx, shared, OutboundMsg::Frame(frame))
-                .map_err(|_| anyhow!("outbound queue closed"))?;
+            send_outbound(out_tx, shared, OutboundMsg::Frame(frame))?;
         }
         st.executor.begin_request(request_id)?;
     }
@@ -1051,7 +1089,7 @@ fn handle_activation<E: StageExecutor>(
     }
     let out_batch = st.executor.export_boundary(request_id, seq)?;
     let out_frame = boundary_to_activation_frame(request_id, seq, &meta.model_id, meta.session_id, &out_batch, meta.dtype)?;
-    send_outbound(out_tx, shared, OutboundMsg::Frame(out_frame)).map_err(|_| anyhow!("outbound queue closed"))?;
+    send_outbound(out_tx, shared, OutboundMsg::Frame(out_frame))?;
     Ok(())
 }
 
@@ -1186,7 +1224,7 @@ fn send_metrics_frame<E: StageExecutor>(
         },
     )
     .context("encode metrics frame")?;
-    send_outbound(out_tx, shared, OutboundMsg::Frame(frame)).map_err(|_| anyhow!("outbound queue closed"))
+    send_outbound(out_tx, shared, OutboundMsg::Frame(frame))
 }
 
 fn send_error_frame<E: StageExecutor>(
@@ -1203,7 +1241,7 @@ fn send_error_frame<E: StageExecutor>(
         ControlMsg::Error { code, message },
     )
     .context("encode error frame")?;
-    send_outbound(out_tx, shared, OutboundMsg::Frame(frame)).map_err(|_| anyhow!("outbound queue closed"))
+    send_outbound(out_tx, shared, OutboundMsg::Frame(frame))
 }
 
 fn now_unix_ms() -> u64 {
@@ -1996,14 +2034,28 @@ mod tests {
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.insert(id));
         }
-        assert_eq!(ids.len(), RECENT_REQUEST_RETENTION);
-        for id in 1..=10 {
-            assert!(ids.contains(id), "pruned id {id} should be guarded by floor");
-            assert!(!ids.insert(id), "pruned id {id} must not be reinserted");
+        ids.advance_floor(None);
+        assert_eq!(ids.len(), 0);
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "old id {id} should be guarded by floor");
+            assert!(!ids.insert(id), "old id {id} must not be reinserted");
         }
-        for id in 11..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.contains(id), "recent id {id} should be retained");
+    }
+
+    #[test]
+    fn recent_request_ids_out_of_order_safe() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.insert(id));
         }
+        ids.advance_floor(Some(5));
+        assert!(ids.contains(1));
+        assert!(!ids.insert(1));
+        for id in 5..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "id {id} must remain known while >= min active");
+        }
+        assert!(!ids.contains(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(ids.insert(RECENT_REQUEST_RETENTION as u64 + 11));
     }
 
     #[test]
