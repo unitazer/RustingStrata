@@ -269,6 +269,9 @@ pub struct NodeCapabilities {
     pub cpu_executor: bool,
     /// Whether node can host GPU executor.
     pub gpu_executor: bool,
+    /// Whether this node has the PLE/engram table available locally.
+    #[serde(default)]
+    pub has_ple_table: bool,
 }
 
 impl Default for NodeCapabilities {
@@ -283,6 +286,7 @@ impl Default for NodeCapabilities {
             gpu_throughput_hint: None,
             cpu_executor: true,
             gpu_executor: false,
+            has_ple_table: false,
         }
     }
 }
@@ -372,6 +376,9 @@ pub struct LocalModelPath {
     pub path: PathBuf,
     /// Optional expected fingerprint/hash for startup validation.
     pub fingerprint: Option<String>,
+    /// Whether the local model files include the PLE/engram table.
+    #[serde(default)]
+    pub has_ple_table: bool,
 }
 
 impl Default for LocalModelPath {
@@ -380,6 +387,7 @@ impl Default for LocalModelPath {
             model_id: String::new(),
             path: PathBuf::new(),
             fingerprint: None,
+            has_ple_table: false,
         }
     }
 }
@@ -401,6 +409,9 @@ pub struct ModelSpec {
     pub dtype: Option<String>,
     /// Optional local path hint; per-node local_models can override.
     pub path_hint: Option<PathBuf>,
+    /// PLE/engram embedding width; 0 means no PLE.
+    #[serde(default)]
+    pub n_embd_ple: u32,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -417,6 +428,7 @@ impl Default for ModelSpec {
             context_len: None,
             dtype: None,
             path_hint: None,
+            n_embd_ple: 0,
             extra: serde_json::Map::new(),
         }
     }
@@ -593,6 +605,7 @@ mod tests {
                         model_id: "qwen3-8b".into(),
                         path: PathBuf::from("/models/qwen3.gguf"),
                         fingerprint: Some("sha256:abc".into()),
+                        has_ple_table: false,
                     }],
                     extra: serde_json::Map::new(),
                 },
@@ -619,6 +632,7 @@ mod tests {
                         model_id: "qwen3-8b".into(),
                         path: PathBuf::from("/data/qwen3.gguf"),
                         fingerprint: None,
+                        has_ple_table: false,
                     }],
                     extra: serde_json::Map::new(),
                 },
@@ -633,6 +647,7 @@ mod tests {
                 context_len: Some(32768),
                 dtype: Some("q4_k_m".into()),
                 path_hint: None,
+                n_embd_ple: 0,
                 extra: serde_json::Map::new(),
             }],
             scheduler: SchedulerConfig::default(),
@@ -758,5 +773,39 @@ mod tests {
         let err = format!("{:#}", ClusterConfig::from_path(&path).unwrap_err());
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("invalid network config"), "{err}");
+    }
+
+    #[test]
+    fn ple_capability_defaults_are_safe() {
+        let caps = NodeCapabilities::default();
+        assert!(!caps.has_ple_table);
+        let lm = LocalModelPath::default();
+        assert!(!lm.has_ple_table);
+        let ms = ModelSpec::default();
+        assert_eq!(ms.n_embd_ple, 0);
+    }
+
+    #[test]
+    fn ple_capability_backward_compat_deserialize() {
+        let json = r#"{
+            "version": 1,
+            "cluster_id": "c",
+            "nodes": [{
+                "node_id": "n1",
+                "address": "127.0.0.1:1",
+                "role": "worker",
+                "class": "cpu_only",
+                "capabilities": {"has_gpu": false, "cpu_executor": true, "gpu_executor": false},
+                "memory": {},
+                "local_models": [{"model_id": "m", "path": "/m.gguf"}]
+            }],
+            "models": [{"model_id": "m", "arch": "qwen3", "n_layer": 2, "n_embd": 64}],
+            "scheduler": {},
+            "transport": {}
+        }"#;
+        let cfg = ClusterConfig::from_json_str(json).expect("parse");
+        assert!(!cfg.nodes[0].capabilities.has_ple_table);
+        assert!(!cfg.nodes[0].local_models[0].has_ple_table);
+        assert_eq!(cfg.models[0].n_embd_ple, 0);
     }
 }

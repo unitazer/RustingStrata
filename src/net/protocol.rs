@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"STRN";
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 32;
 /// Hard cap for one frame on the wire (header + payload). Prevents unbounded allocation.
 pub const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -118,12 +118,16 @@ pub enum ControlMsg {
         protocol: u8,
         models: Vec<String>,
         max_frame_len: u32,
+        #[serde(default)]
+        has_ple_table: bool,
     },
     HelloAck {
         node_id: String,
         protocol: u8,
         accepted: bool,
         reason: Option<String>,
+        #[serde(default)]
+        has_ple_table: bool,
     },
     /// Contiguous partition assignment for a model.
     Assignment {
@@ -432,6 +436,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             models: vec!["qwen3".to_string()],
             max_frame_len: MAX_FRAME_LEN,
+            has_ple_table: false,
         };
         let frame = Frame::control(42, 3, msg.clone()).unwrap();
         let bytes = frame.encode_to_vec().unwrap();
@@ -561,7 +566,7 @@ mod tests {
     #[test]
     fn control_variants_round_trip() {
         let msgs = vec![
-            ControlMsg::HelloAck { node_id: "n".into(), protocol: 1, accepted: true, reason: None },
+            ControlMsg::HelloAck { node_id: "n".into(), protocol: 1, accepted: true, reason: None, has_ple_table: false },
             ControlMsg::Assignment { model_id: "m".into(), generation: 2, range: LayerRange { start: 0, end: 8 } },
             ControlMsg::Metrics {
                 node_id: "n".into(),

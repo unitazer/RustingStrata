@@ -79,6 +79,7 @@ pub struct PeerSnapshot {
     pub link: LinkStats,
     pub last_heartbeat_unix_ms: Option<u64>,
     pub outbound_queue_depth: usize,
+    pub has_ple_table: bool,
 }
 
 /// Head stats snapshot.
@@ -109,6 +110,7 @@ impl HeadStatsSnapshot {
                     },
                     p.range.as_ref().map(|r| r.start..r.end),
                 );
+                s.has_ple_table = p.has_ple_table;
                 s
             })
             .collect()
@@ -123,6 +125,8 @@ pub struct HeadRuntime {
     stats: Arc<Mutex<HeadStatsInner>>,
     router: Option<JoinHandle<anyhow::Result<()>>>,
     peers: Vec<PeerRuntime>,
+    ple_layers: Vec<u32>,
+    require_rank0_ple: bool,
 }
 
 struct PeerRuntime {
@@ -157,10 +161,21 @@ impl HeadRuntime {
                 node_id: n.node_id.clone(),
                 weight: node_weight(n),
                 max_layers: None,
+                has_ple_table: n.capabilities.has_ple_table,
             })
             .collect();
-        let assignments = bootstrap_contiguous(model.n_layer, &specs)
-            .with_context(|| format!("bootstrap partition for model {}", model.model_id))?;
+        let ple_layers: Vec<u32> = if model.n_embd_ple > 0 {
+            (0..model.n_layer).collect()
+        } else {
+            Vec::new()
+        };
+        let assignments = crate::net::partition::bootstrap_contiguous_with_ple(
+            model.n_layer,
+            &specs,
+            &ple_layers,
+            model.n_embd_ple > 0,
+        )
+        .with_context(|| format!("bootstrap partition for model {}", model.model_id))?;
         validate_contiguous_assignments(&assignments, model.n_layer)?;
         Self::connect_with_assignments(cluster, cfg, &model.model_id, model.n_layer, assignments)
     }
@@ -174,6 +189,23 @@ impl HeadRuntime {
     ) -> anyhow::Result<Self> {
         cluster.validate().context("invalid cluster config")?;
         ensure!(!assignments.is_empty(), "cluster must include at least one worker assignment");
+        if let Some(model_spec) = cluster.model(model_id) {
+            if model_spec.n_embd_ple > 0 {
+                let ple_layers: Vec<u32> = (0..n_layer).collect();
+                let ple_capable: std::collections::BTreeSet<String> = cluster
+                    .nodes
+                    .iter()
+                    .filter(|n| n.capabilities.has_ple_table)
+                    .map(|n| n.node_id.clone())
+                    .collect();
+                crate::net::partition::validate_ple_assignment(
+                    &assignments,
+                    &ple_layers,
+                    &ple_capable,
+                    true,
+                )?;
+            }
+        }
         let mut seen_nodes = HashSet::new();
         let mut expected_start: Option<u32> = None;
         for (idx, a) in assignments.iter().enumerate() {
@@ -247,6 +279,7 @@ impl HeadRuntime {
                         link: LinkStats::default(),
                         last_heartbeat_unix_ms: None,
                         outbound_queue_depth: 0,
+                        has_ple_table: node.capabilities.has_ple_table,
                     },
                 );
             }
@@ -259,6 +292,7 @@ impl HeadRuntime {
         let router_cfg = cfg.clone();
         let model_id = model_id.to_string();
         let ordered_nodes: Vec<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
+        let model_id_for_router = model_id.clone();
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
             .spawn(move || {
@@ -270,7 +304,7 @@ impl HeadRuntime {
                     inbound_rx,
                     peer_senders,
                     ordered_nodes,
-                    model_id,
+                    model_id: model_id_for_router,
                     n_layer,
                     max_active_requests: router_cfg.max_active_requests.max(1),
                     ping_interval_ms: router_cfg.ping_interval_ms,
@@ -278,6 +312,16 @@ impl HeadRuntime {
             })
             .context("spawn head router thread")?;
 
+        let (ple_layers, require_rank0_ple) = cluster
+            .model(&model_id)
+            .map(|m| {
+                if m.n_embd_ple > 0 {
+                    ((0..n_layer).collect::<Vec<u32>>(), true)
+                } else {
+                    (Vec::new(), false)
+                }
+            })
+            .unwrap_or((Vec::new(), false));
         Ok(Self {
             stop,
             event_rx: Mutex::new(event_rx),
@@ -285,6 +329,8 @@ impl HeadRuntime {
             stats,
             router: Some(router),
             peers,
+            ple_layers,
+            require_rank0_ple,
         })
     }
 
@@ -317,6 +363,18 @@ impl HeadRuntime {
     /// requests are in flight or membership changes.
     pub fn apply_assignments(&self, assignments: Vec<Assignment>, generation: u64) -> anyhow::Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
+        let mut ple_capable = std::collections::BTreeSet::new();
+        for p in self.stats().peers {
+            if p.has_ple_table {
+                ple_capable.insert(p.node_id);
+            }
+        }
+        crate::net::partition::validate_ple_assignment(
+            &assignments,
+            &self.ple_layers,
+            &ple_capable,
+            self.require_rank0_ple,
+        )?;
         let (tx, rx) = sync_channel(1);
         self.submit_tx
             .try_send(SubmitCmd::ApplyAssignments {
@@ -445,6 +503,7 @@ struct PeerStatsInner {
     link: LinkStats,
     last_heartbeat_unix_ms: Option<u64>,
     outbound_queue_depth: usize,
+    has_ple_table: bool,
 }
 
 #[derive(Debug)]
@@ -472,6 +531,7 @@ impl HeadStatsInner {
                 link: p.link.clone(),
                 last_heartbeat_unix_ms: p.last_heartbeat_unix_ms,
                 outbound_queue_depth: p.outbound_queue_depth,
+                has_ple_table: p.has_ple_table,
             })
             .collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
@@ -518,20 +578,20 @@ fn connect_peer(
 ) -> anyhow::Result<ConnectedPeer> {
     let mut conn = FramedConnection::connect(&node.address, &cluster.transport)
         .with_context(|| format!("tcp connect {}", node.address))?;
+    let head_node = cluster.nodes.iter().find(|n| n.role == NodeRole::Head);
     let hello = HelloParams {
-        node_id: cluster
-            .nodes
-            .iter()
-            .find(|n| n.role == NodeRole::Head)
+        node_id: head_node
             .map(|n| n.node_id.clone())
             .unwrap_or_else(|| "head".to_string()),
         models: cluster.models.iter().map(|m| m.model_id.clone()).collect(),
         max_frame_len: cluster.transport.max_frame_len,
+        has_ple_table: head_node.map(|n| n.capabilities.has_ple_table).unwrap_or(false),
     };
     let expect = HandshakeExpect {
         expected_protocol: crate::net::protocol::PROTOCOL_VERSION,
         required_models: vec![model_id.to_string()],
         min_peer_max_frame_len: crate::net::protocol::HEADER_LEN as u32,
+        require_ple_table: false,
     };
     let peer_info = client_handshake(&mut conn, &hello, &expect)
         .with_context(|| format!("handshake with {}", node.node_id))?;
@@ -569,6 +629,7 @@ fn connect_peer(
         link: LinkStats { peer_id: node.node_id.clone(), ..LinkStats::default() },
         last_heartbeat_unix_ms: None,
         outbound_queue_depth: 0,
+        has_ple_table: peer_info.has_ple_table,
     }));
     let (out_tx, out_rx) = sync_channel::<PeerOutbound>(outbound_cap.max(1));
 
@@ -1453,6 +1514,7 @@ mod tests {
                 node_id: nid.clone(),
                 models: vec![mid.clone()],
                 max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);
@@ -1647,6 +1709,7 @@ mod tests {
                 node_id: nid.clone(),
                 models: vec![mid.clone()],
                 max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);

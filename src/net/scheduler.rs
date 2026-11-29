@@ -43,6 +43,9 @@ pub struct SchedulerNodeSample {
     pub memory_budget_bytes: Option<u64>,
     /// Optional estimated bytes per owned layer (weights+KV+scratch) for cost model.
     pub bytes_per_layer: Option<u64>,
+    /// Whether this node has the local PLE/engram table.
+    #[serde(default)]
+    pub has_ple_table: bool,
 }
 
 impl Default for SchedulerNodeSample {
@@ -65,6 +68,7 @@ impl Default for SchedulerNodeSample {
             timeout_count: 0,
             memory_budget_bytes: None,
             bytes_per_layer: None,
+            has_ple_table: false,
         }
     }
 }
@@ -91,6 +95,7 @@ impl SchedulerNodeSample {
             timeout_count,
             memory_budget_bytes: None,
             bytes_per_layer: None,
+            has_ple_table: false,
         }
     }
 
@@ -153,6 +158,12 @@ pub struct SchedulerInput {
     pub current_assignments: Vec<Assignment>,
     /// Fixed node samples in cluster membership order or any stable order.
     pub nodes: Vec<SchedulerNodeSample>,
+    /// PLE-dependent layer indices for the model, if any.
+    #[serde(default)]
+    pub ple_layers: Vec<u32>,
+    /// Whether rank 0 must have PLE table for embedding generation.
+    #[serde(default)]
+    pub require_rank0_ple: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,7 +283,12 @@ impl Scheduler {
         // Bootstrap is provisional if no current assignment exists.
         if current.is_empty() {
             let specs = build_specs(input, &self.cfg, &capacity_updates);
-            let target = bootstrap_contiguous(input.total_layers, &specs)?;
+            let target = crate::net::partition::bootstrap_contiguous_with_ple(
+                input.total_layers,
+                &specs,
+                &input.ple_layers,
+                input.require_rank0_ple,
+            )?;
             self.last_target = target.clone();
             self.last_rebalance_at = Some(now);
             let mut plan = RebalancePlan::default();
@@ -299,8 +315,19 @@ impl Scheduler {
             .unwrap_or(false);
 
         let specs = build_specs(input, &self.cfg, &capacity_updates);
-        let target = bootstrap_contiguous(input.total_layers, &specs)?;
-        let mut plan = plan_incremental_rebalance(input.total_layers, &current, &specs)?;
+        let target = crate::net::partition::bootstrap_contiguous_with_ple(
+            input.total_layers,
+            &specs,
+            &input.ple_layers,
+            input.require_rank0_ple,
+        )?;
+        let mut plan = crate::net::partition::plan_incremental_rebalance_with_ple(
+            input.total_layers,
+            &current,
+            &specs,
+            &input.ple_layers,
+            input.require_rank0_ple,
+        )?;
         annotate_plan_costs(&mut plan, input, &self.cfg);
 
         // If only cooldown blocks us, keep target visible but defer moves except hard memory pressure.
@@ -465,6 +492,7 @@ fn build_specs(
             node_id: n.node_id.clone(),
             weight: weight as f32,
             max_layers,
+            has_ple_table: n.has_ple_table,
         });
     }
     specs
@@ -656,6 +684,8 @@ mod tests {
             total_layers,
             current_assignments: current,
             nodes,
+            ple_layers: Vec::new(),
+            require_rank0_ple: false,
         }
     }
 
@@ -801,6 +831,25 @@ mod tests {
         assert_eq!(mv.boundary, RebalanceBoundary::DecodeStepBarrier);
         assert!(mv.cost.preferred.is_some());
         assert!(mv.cost.kv_bytes > 0);
+    }
+
+    #[test]
+    fn scheduler_excludes_nodes_without_ple_table() {
+        let mut sched = Scheduler::new(cfg());
+        let mut a = sample_node("a", 10.0, 10.0, 0.2);
+        let mut b = sample_node("b", 20.0, 5.0, 0.2);
+        a.has_ple_table = true;
+        b.has_ple_table = false;
+        let inp = SchedulerInput {
+            model_id: Some("m".to_string()),
+            total_layers: 8,
+            current_assignments: Vec::new(),
+            nodes: vec![a, b],
+            ple_layers: vec![0, 2, 4],
+            require_rank0_ple: true,
+        };
+        let decision = sched.evaluate(&inp, Instant::now()).expect("evaluate");
+        assert!(decision.target_assignments.iter().all(|x| x.node_id == "a"), "{:?}", decision.target_assignments);
     }
 
     #[test]

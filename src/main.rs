@@ -345,6 +345,9 @@ struct DistributedRunner<'a> {
     network_stats: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     local_reload: Option<LocalReloadFactory<'a>>,
     assignment_generation: u64,
+    ple_layers: Vec<u32>,
+    require_rank0_ple: bool,
+    local_has_ple_table: bool,
 }
 
 impl<'a> DistributedRunner<'a> {
@@ -365,6 +368,7 @@ impl<'a> DistributedRunner<'a> {
             inflight_requests: 0,
             executor_stall_ms: 0.0,
             memory: rusting_strata::net::telemetry::MemoryPressureSampler.sample(),
+            has_ple_table: self.local_has_ple_table,
             ..Default::default()
         });
         let input = rusting_strata::net::scheduler::SchedulerInput {
@@ -372,6 +376,8 @@ impl<'a> DistributedRunner<'a> {
             total_layers: self.total_layers,
             current_assignments: self.scheduler_assignments.clone(),
             nodes,
+            ple_layers: self.ple_layers.clone(),
+            require_rank0_ple: self.require_rank0_ple,
         };
         match scheduler.evaluate(&input, std::time::Instant::now()) {
             Ok(decision) => {
@@ -451,6 +457,30 @@ impl<'a> DistributedRunner<'a> {
                 self.scheduler_model_id
             );
             return "invalid_target";
+        }
+        let mut ple_capable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if self.local_has_ple_table {
+            ple_capable.insert(self.scheduler_node_id.clone());
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            for p in remote.stats().peers {
+                if p.has_ple_table {
+                    ple_capable.insert(p.node_id);
+                }
+            }
+        }
+        if let Err(e) = rusting_strata::net::partition::validate_ple_assignment(
+            target,
+            &self.ple_layers,
+            &ple_capable,
+            self.require_rank0_ple,
+        ) {
+            say!(
+                "distributed scheduler: request_id={} model={} invalid PLE target assignment: {e:#}",
+                request_id,
+                self.scheduler_model_id
+            );
+            return "ple_capability_violation";
         }
 
         let expected_nodes: std::collections::BTreeSet<String> =
@@ -2649,9 +2679,13 @@ fn worker_bootstrap_range(
     cfg: &rusting_strata::net::config::ClusterConfig,
     node_id: &str,
     total_layers: u32,
+    ple_layers: &[u32],
+    require_rank0_ple: bool,
 ) -> anyhow::Result<rusting_strata::net::protocol::LayerRange> {
     use rusting_strata::net::config::NodeRole;
-    use rusting_strata::net::partition::{NodePartitionSpec, bootstrap_contiguous, validate_contiguous_assignments};
+    use rusting_strata::net::partition::{
+        NodePartitionSpec, bootstrap_contiguous_with_ple, validate_contiguous_assignments,
+    };
 
     let specs: Vec<NodePartitionSpec> = cfg
         .nodes
@@ -2661,13 +2695,14 @@ fn worker_bootstrap_range(
             node_id: n.node_id.clone(),
             weight: worker_node_weight(n),
             max_layers: None,
+            has_ple_table: n.capabilities.has_ple_table,
         })
         .collect();
     anyhow::ensure!(
         !specs.is_empty(),
         "cluster must include at least one worker node for bootstrap partition"
     );
-    let assignments = bootstrap_contiguous(total_layers, &specs)?;
+    let assignments = bootstrap_contiguous_with_ple(total_layers, &specs, ple_layers, require_rank0_ple)?;
     validate_contiguous_assignments(&assignments, total_layers)?;
     let a = assignments
         .into_iter()
@@ -2835,6 +2870,9 @@ fn run_worker(
     let m: &'static Model<'static> = Box::leak(Box::new(m));
 
     let total_layers = m.cfg.n_layer as u32;
+    let ple_layers = rusting_strata::net::partition::model_effective_ple_layers(m);
+    let require_rank0_ple = rusting_strata::net::partition::model_requires_ple(m);
+    let local_has_ple_table = rusting_strata::net::partition::model_has_ple_table(m);
     let range = if let Some(r) = worker_range_from_extra(node)? {
         anyhow::ensure!(
             r.end <= total_layers,
@@ -2845,8 +2883,29 @@ fn run_worker(
         );
         r
     } else {
-        worker_bootstrap_range(&cluster, &node_id, total_layers)?
+        worker_bootstrap_range(&cluster, &node_id, total_layers, &ple_layers, require_rank0_ple)?
     };
+    if !ple_layers.is_empty()
+        && rusting_strata::net::partition::range_contains_ple_layers(
+            &(range.start..range.end),
+            &ple_layers,
+        )
+    {
+        anyhow::ensure!(
+            node.capabilities.has_ple_table || local_has_ple_table,
+            "worker node {} assigned PLE-dependent range {}..{} but has no PLE table",
+            node_id,
+            range.start,
+            range.end
+        );
+    }
+    if require_rank0_ple && range.start == 0 {
+        anyhow::ensure!(
+            node.capabilities.has_ple_table || local_has_ple_table,
+            "worker node {} is rank 0 for PLE model but has no PLE table",
+            node_id
+        );
+    }
     anyhow::ensure!(
         range.end > range.start && range.end <= total_layers,
         "invalid worker range {}..{} for {} layers",
@@ -2891,17 +2950,22 @@ fn run_worker(
     rt_cfg.outbound_cap = 2;
     rt_cfg.allowed_models = cluster.models.iter().map(|m| m.model_id.clone()).collect();
     rt_cfg.expected_range = None;
+    rt_cfg.ple_layers = ple_layers.clone();
+    rt_cfg.require_rank0_ple = require_rank0_ple;
+    rt_cfg.has_ple_table = node.capabilities.has_ple_table || local_has_ple_table;
 
     let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
     let local_hello = HelloParams {
         node_id: node_id.clone(),
         models: rt_cfg.allowed_models.clone(),
         max_frame_len: cluster.transport.max_frame_len,
+        has_ple_table: node.capabilities.has_ple_table || local_has_ple_table,
     };
     let hs_expect = HandshakeExpect {
         expected_protocol: 0,
         required_models: vec![],
         min_peer_max_frame_len: 0,
+        require_ple_table: false,
     };
 
     if want_gpu {
@@ -7744,7 +7808,7 @@ fn build_distributed_runner<'a>(
     use rusting_strata::net::config::NodeRole;
     use rusting_strata::net::executor::StageExecutor;
     use rusting_strata::net::head::{HeadRuntime, HeadRuntimeConfig};
-    use rusting_strata::net::partition::{Assignment, NodePartitionSpec, bootstrap_contiguous};
+    use rusting_strata::net::partition::{Assignment, NodePartitionSpec};
     use rusting_strata::net::protocol::LayerRange;
 
     let node = cluster
@@ -7766,6 +7830,17 @@ fn build_distributed_runner<'a>(
     engine.ds_env()?;
 
     let total_layers = m.cfg.n_layer as u32;
+    let ple_layers = rusting_strata::net::partition::model_effective_ple_layers(m);
+    let require_rank0_ple = rusting_strata::net::partition::model_requires_ple(m);
+    let local_has_ple_table =
+        node.capabilities.has_ple_table || rusting_strata::net::partition::model_has_ple_table(m);
+    if require_rank0_ple {
+        anyhow::ensure!(
+            local_has_ple_table,
+            "head node {} lacks PLE table required for PLE embedding generation",
+            node_id
+        );
+    }
     let mut specs: Vec<NodePartitionSpec> = Vec::new();
     for n in &cluster.nodes {
         match n.role {
@@ -7774,6 +7849,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
+                    has_ple_table: n.capabilities.has_ple_table,
                 });
             }
             NodeRole::Worker => {
@@ -7781,13 +7857,19 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
+                    has_ple_table: n.capabilities.has_ple_table,
                 });
             }
             _ => {}
         }
     }
     anyhow::ensure!(!specs.is_empty(), "no nodes available for distributed execution");
-    let all_assignments = bootstrap_contiguous(total_layers, &specs)?;
+    let all_assignments = rusting_strata::net::partition::bootstrap_contiguous_with_ple(
+        total_layers,
+        &specs,
+        &ple_layers,
+        require_rank0_ple,
+    )?;
     let head_count = all_assignments
         .iter()
         .find(|a| a.node_id == *node_id)
@@ -7806,7 +7888,17 @@ fn build_distributed_runner<'a>(
     } else {
         let rem = total_layers.saturating_sub(head_count);
         anyhow::ensure!(rem > 0, "no layers left for remote workers");
-        let mut ra = bootstrap_contiguous(rem, &worker_specs)?;
+        let rem_ple: Vec<u32> = ple_layers
+            .iter()
+            .filter(|&&l| l >= head_count && l < total_layers)
+            .map(|l| l - head_count)
+            .collect();
+        let mut ra = rusting_strata::net::partition::bootstrap_contiguous_with_ple(
+            rem,
+            &worker_specs,
+            &rem_ple,
+            false,
+        )?;
         ra.sort_by_key(|a| a.layers.start);
         for (i, a) in ra.iter_mut().enumerate() {
             a.rank = i as u32;
@@ -8021,6 +8113,9 @@ fn build_distributed_runner<'a>(
         network_stats: std::sync::Arc::new(std::sync::Mutex::new(None)),
         local_reload,
         assignment_generation,
+        ple_layers,
+        require_rank0_ple,
+        local_has_ple_table,
     })
 }
 

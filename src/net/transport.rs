@@ -353,6 +353,7 @@ pub struct HelloParams {
     pub node_id: String,
     pub models: Vec<String>,
     pub max_frame_len: u32,
+    pub has_ple_table: bool,
 }
 
 impl HelloParams {
@@ -362,6 +363,7 @@ impl HelloParams {
             protocol: PROTOCOL_VERSION,
             models: self.models.clone(),
             max_frame_len: self.max_frame_len,
+            has_ple_table: self.has_ple_table,
         }
     }
 }
@@ -375,6 +377,8 @@ pub struct HandshakeExpect {
     pub required_models: Vec<String>,
     /// Peer max_frame_len must be >= this value when non-zero.
     pub min_peer_max_frame_len: u32,
+    /// Peer must advertise PLE table capability.
+    pub require_ple_table: bool,
 }
 
 /// Peer identity/capabilities extracted from a successful handshake.
@@ -384,6 +388,7 @@ pub struct PeerInfo {
     pub protocol: u8,
     pub models: Vec<String>,
     pub max_frame_len: u32,
+    pub has_ple_table: bool,
 }
 
 /// Client-side handshake: send Hello, receive HelloAck.
@@ -400,7 +405,7 @@ pub fn client_handshake(
         .context("read hello ack")?
         .ok_or_else(|| anyhow!("clean EOF while waiting for HelloAck"))?;
     let Frame::Control {
-        msg: ControlMsg::HelloAck { node_id, protocol, accepted, reason },
+        msg: ControlMsg::HelloAck { node_id, protocol, accepted, reason, has_ple_table },
         ..
     } = frame
     else {
@@ -422,11 +427,15 @@ pub fn client_handshake(
         protocol == expected_protocol,
         "protocol mismatch from {node_id}: got {protocol}, expected {expected_protocol}"
     );
+    if expect.require_ple_table {
+        ensure!(has_ple_table, "peer {node_id} missing required PLE table capability");
+    }
     Ok(PeerInfo {
         node_id,
         protocol,
         models: Vec::new(),
         max_frame_len: 0,
+        has_ple_table,
     })
 }
 
@@ -440,24 +449,26 @@ pub fn server_handshake(
         .read_frame()
         .context("read hello")?
         .ok_or_else(|| anyhow!("clean EOF while waiting for Hello"))?;
-    let Frame::Control { msg: ControlMsg::Hello { node_id, protocol, models, max_frame_len }, .. } = frame
+    let Frame::Control { msg: ControlMsg::Hello { node_id, protocol, models, max_frame_len, has_ple_table }, .. } = frame
     else {
         bail!("expected Hello control frame");
     };
 
-    let validation = validate_peer(protocol, &models, max_frame_len, expect, &node_id);
+    let validation = validate_peer(protocol, &models, max_frame_len, has_ple_table, expect, &node_id);
     let ack = match &validation {
         Ok(()) => ControlMsg::HelloAck {
             node_id: local.node_id.clone(),
             protocol: PROTOCOL_VERSION,
             accepted: true,
             reason: None,
+            has_ple_table: local.has_ple_table,
         },
         Err(e) => ControlMsg::HelloAck {
             node_id: local.node_id.clone(),
             protocol: PROTOCOL_VERSION,
             accepted: false,
             reason: Some(format!("{e:#}")),
+            has_ple_table: local.has_ple_table,
         },
     };
     let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
@@ -469,6 +480,7 @@ pub fn server_handshake(
         protocol,
         models,
         max_frame_len,
+        has_ple_table,
     })
 }
 
@@ -476,6 +488,7 @@ fn validate_peer(
     protocol: u8,
     models: &[String],
     max_frame_len: u32,
+    has_ple_table: bool,
     expect: &HandshakeExpect,
     peer_node_id: &str,
 ) -> anyhow::Result<()> {
@@ -500,6 +513,9 @@ fn validate_peer(
             models.iter().any(|m| m == required),
             "peer {peer_node_id} missing required model {required}"
         );
+    }
+    if expect.require_ple_table {
+        ensure!(has_ple_table, "peer {peer_node_id} missing required PLE table capability");
     }
     Ok(())
 }
@@ -653,16 +669,19 @@ mod tests {
             node_id: "client".into(),
             models: vec!["m1".into()],
             max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
             models: vec!["m1".into()],
             max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
         };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
             required_models: vec!["m1".into()],
             min_peer_max_frame_len: HEADER_LEN as u32,
+            require_ple_table: false,
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
         let peer = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect("client");
@@ -680,12 +699,14 @@ mod tests {
             node_id: "client".into(),
             models: vec!["other".into()],
             max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
         };
-        let server_hello = HelloParams { node_id: "server".into(), models: vec![], max_frame_len: cfg.max_frame_len };
+        let server_hello = HelloParams { node_id: "server".into(), models: vec![], max_frame_len: cfg.max_frame_len, has_ple_table: false };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
             required_models: vec!["required-model".into()],
             min_peer_max_frame_len: 0,
+            require_ple_table: false,
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
         let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect_err("should fail");

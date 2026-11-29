@@ -30,6 +30,9 @@ pub struct NodePartitionSpec {
     pub weight: f32,
     /// Optional hard cap on layers this node should own.
     pub max_layers: Option<u32>,
+    /// Whether node has the PLE/engram table available locally.
+    #[serde(default)]
+    pub has_ple_table: bool,
 }
 
 impl NodePartitionSpec {
@@ -48,6 +51,17 @@ impl NodePartitionSpec {
 pub trait PartitionPlanner {
     fn bootstrap(&self, total_layers: u32, nodes: &[NodePartitionSpec]) -> anyhow::Result<Vec<Assignment>>;
 
+    fn bootstrap_with_ple(
+        &self,
+        total_layers: u32,
+        nodes: &[NodePartitionSpec],
+        ple_layers: &[u32],
+        require_rank0_ple: bool,
+    ) -> anyhow::Result<Vec<Assignment>> {
+        let _ = (ple_layers, require_rank0_ple);
+        self.bootstrap(total_layers, nodes)
+    }
+
     fn plan_rebalance(
         &self,
         _total_layers: u32,
@@ -55,6 +69,18 @@ pub trait PartitionPlanner {
         _nodes: &[NodePartitionSpec],
     ) -> anyhow::Result<RebalancePlan> {
         Ok(RebalancePlan::default())
+    }
+
+    fn plan_rebalance_with_ple(
+        &self,
+        total_layers: u32,
+        current: &[Assignment],
+        nodes: &[NodePartitionSpec],
+        ple_layers: &[u32],
+        require_rank0_ple: bool,
+    ) -> anyhow::Result<RebalancePlan> {
+        let _ = (ple_layers, require_rank0_ple);
+        self.plan_rebalance(total_layers, current, nodes)
     }
 }
 
@@ -68,6 +94,16 @@ impl PartitionPlanner for ContiguousBootstrapPartitioner {
         bootstrap_contiguous(total_layers, nodes)
     }
 
+    fn bootstrap_with_ple(
+        &self,
+        total_layers: u32,
+        nodes: &[NodePartitionSpec],
+        ple_layers: &[u32],
+        require_rank0_ple: bool,
+    ) -> anyhow::Result<Vec<Assignment>> {
+        bootstrap_contiguous_with_ple(total_layers, nodes, ple_layers, require_rank0_ple)
+    }
+
     fn plan_rebalance(
         &self,
         total_layers: u32,
@@ -75,6 +111,17 @@ impl PartitionPlanner for ContiguousBootstrapPartitioner {
         nodes: &[NodePartitionSpec],
     ) -> anyhow::Result<RebalancePlan> {
         plan_incremental_rebalance(total_layers, current, nodes)
+    }
+
+    fn plan_rebalance_with_ple(
+        &self,
+        total_layers: u32,
+        current: &[Assignment],
+        nodes: &[NodePartitionSpec],
+        ple_layers: &[u32],
+        require_rank0_ple: bool,
+    ) -> anyhow::Result<RebalancePlan> {
+        plan_incremental_rebalance_with_ple(total_layers, current, nodes, ple_layers, require_rank0_ple)
     }
 }
 
@@ -150,8 +197,78 @@ impl RebalancePlan {
     }
 }
 
+pub fn model_requires_ple(model: &crate::model::Model<'_>) -> bool {
+    model.cfg.n_embd_ple > 0
+}
+
+pub fn model_has_ple_table(model: &crate::model::Model<'_>) -> bool {
+    model
+        .w
+        .g
+        .tensors
+        .contains_key("per_layer_token_embd.weight")
+}
+
+pub fn model_ple_layer_indices(model: &crate::model::Model<'_>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for il in 0..model.cfg.n_layer {
+        if model
+            .w
+            .g
+            .tensors
+            .contains_key(&format!("blk.{il}.ple_key.weight"))
+        {
+            out.push(il as u32);
+        }
+    }
+    out
+}
+
+pub fn model_effective_ple_layers(model: &crate::model::Model<'_>) -> Vec<u32> {
+    let mut layers = model_ple_layer_indices(model);
+    if layers.is_empty() && model_requires_ple(model) {
+        layers = (0..model.cfg.n_layer as u32).collect();
+    }
+    layers
+}
+
+pub fn range_contains_ple_layers(range: &Range<u32>, ple_layers: &[u32]) -> bool {
+    ple_layers
+        .iter()
+        .any(|&il| il >= range.start && il < range.end)
+}
+
 /// Validates contiguous assignments cover `[0, total_layers)` with no gaps or
 /// overlaps, ordered ranks, and unique nodes.
+pub fn validate_ple_assignment(
+    assignments: &[Assignment],
+    ple_layers: &[u32],
+    ple_capable_nodes: &BTreeSet<String>,
+    require_rank0_ple: bool,
+) -> anyhow::Result<()> {
+    if require_rank0_ple {
+        if let Some(a) = assignments.first() {
+            ensure!(
+                ple_capable_nodes.contains(&a.node_id),
+                "rank 0 node {} lacks PLE table required for PLE embedding generation",
+                a.node_id
+            );
+        }
+    }
+    for a in assignments {
+        if range_contains_ple_layers(&a.layers, ple_layers) {
+            ensure!(
+                ple_capable_nodes.contains(&a.node_id),
+                "node {} assigned PLE-dependent range {}..{} but lacks PLE table",
+                a.node_id,
+                a.layers.start,
+                a.layers.end
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_contiguous_assignments(assignments: &[Assignment], total_layers: u32) -> anyhow::Result<()> {
     ensure!(total_layers > 0, "total_layers must be > 0");
     ensure!(!assignments.is_empty(), "assignments must not be empty");
@@ -174,6 +291,15 @@ pub fn validate_contiguous_assignments(assignments: &[Assignment], total_layers:
 }
 
 pub fn bootstrap_contiguous(total_layers: u32, nodes: &[NodePartitionSpec]) -> anyhow::Result<Vec<Assignment>> {
+    bootstrap_contiguous_with_ple(total_layers, nodes, &[], false)
+}
+
+pub fn bootstrap_contiguous_with_ple(
+    total_layers: u32,
+    nodes: &[NodePartitionSpec],
+    ple_layers: &[u32],
+    require_rank0_ple: bool,
+) -> anyhow::Result<Vec<Assignment>> {
     ensure!(total_layers > 0, "total_layers must be > 0");
     ensure!(!nodes.is_empty(), "at least one node is required");
 
@@ -186,25 +312,45 @@ pub fn bootstrap_contiguous(total_layers: u32, nodes: &[NodePartitionSpec]) -> a
     for s in &specs {
         ensure!(uniq.insert(s.node_id.as_str()), "duplicate node_id {} in bootstrap nodes", s.node_id);
     }
-    ensure!(specs.len() as u32 <= total_layers, "more nodes ({}) than total_layers ({total_layers})", specs.len());
 
-    let n = specs.len();
+    let ple_required = !ple_layers.is_empty() || require_rank0_ple;
+    let mut eligible_specs = if ple_required {
+        let eligible: Vec<NodePartitionSpec> = specs
+            .iter()
+            .filter(|s| s.has_ple_table)
+            .cloned()
+            .collect();
+        ensure!(
+            !eligible.is_empty(),
+            "model requires PLE but no node advertises has_ple_table"
+        );
+        eligible
+    } else {
+        specs
+    };
+
+    ensure!(
+        eligible_specs.len() as u32 <= total_layers,
+        "more nodes ({}) than total_layers ({total_layers})",
+        eligible_specs.len()
+    );
+
+    let n = eligible_specs.len();
     let mut counts = vec![1u32; n];
     let remaining = total_layers - n as u32;
 
-    let max_extra: Vec<u32> = specs
+    let max_extra: Vec<u32> = eligible_specs
         .iter()
         .map(|s| s.max_layers.unwrap_or(total_layers).saturating_sub(1))
         .collect();
     let total_extra_cap: u32 = max_extra.iter().copied().sum();
     ensure!(total_extra_cap >= remaining, "node max_layers constraints cannot satisfy total_layers {total_layers}");
 
-    // Largest-remainder proportional allocation on the remaining layers.
-    let weight_sum: f64 = specs.iter().map(|s| s.weight as f64).sum();
+    let weight_sum: f64 = eligible_specs.iter().map(|s| s.weight as f64).sum();
     ensure!(weight_sum.is_finite() && weight_sum > 0.0, "invalid weight sum");
     let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(n);
     let mut assigned_extra = 0u32;
-    for (i, s) in specs.iter().enumerate() {
+    for (i, s) in eligible_specs.iter().enumerate() {
         let ideal = (remaining as f64) * (s.weight as f64) / weight_sum;
         let mut extra = ideal.floor() as u32;
         extra = extra.min(max_extra[i]);
@@ -214,7 +360,7 @@ pub fn bootstrap_contiguous(total_layers: u32, nodes: &[NodePartitionSpec]) -> a
     }
 
     let mut left = remaining.saturating_sub(assigned_extra);
-    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| specs[a.0].node_id.cmp(&specs[b.0].node_id)));
+    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| eligible_specs[a.0].node_id.cmp(&eligible_specs[b.0].node_id)));
     while left > 0 {
         let mut progressed = false;
         for (i, _) in &fracs {
@@ -234,13 +380,25 @@ pub fn bootstrap_contiguous(total_layers: u32, nodes: &[NodePartitionSpec]) -> a
 
     let mut start = 0u32;
     let mut assignments = Vec::with_capacity(n);
-    for (rank, (spec, count)) in specs.into_iter().zip(counts.into_iter()).enumerate() {
+    for (rank, (spec, count)) in eligible_specs.drain(..).zip(counts.into_iter()).enumerate() {
         let end = start.checked_add(count).expect("layer range overflow");
         assignments.push(Assignment { node_id: spec.node_id, rank: rank as u32, layers: start..end });
         start = end;
     }
 
     validate_contiguous_assignments(&assignments, total_layers)?;
+    let ple_capable: BTreeSet<String> = assignments
+        .iter()
+        .filter(|a| {
+            nodes
+                .iter()
+                .find(|n| n.node_id == a.node_id)
+                .map(|n| n.has_ple_table)
+                .unwrap_or(false)
+        })
+        .map(|a| a.node_id.clone())
+        .collect();
+    validate_ple_assignment(&assignments, ple_layers, &ple_capable, require_rank0_ple)?;
     Ok(assignments)
 }
 
@@ -253,8 +411,24 @@ pub fn plan_incremental_rebalance(
     current: &[Assignment],
     nodes: &[NodePartitionSpec],
 ) -> anyhow::Result<RebalancePlan> {
+    plan_incremental_rebalance_with_ple(total_layers, current, nodes, &[], false)
+}
+
+pub fn plan_incremental_rebalance_with_ple(
+    total_layers: u32,
+    current: &[Assignment],
+    nodes: &[NodePartitionSpec],
+    ple_layers: &[u32],
+    require_rank0_ple: bool,
+) -> anyhow::Result<RebalancePlan> {
     validate_contiguous_assignments(current, total_layers)?;
-    let target = bootstrap_contiguous(total_layers, nodes)?;
+    let ple_capable: BTreeSet<String> = nodes
+        .iter()
+        .filter(|n| n.has_ple_table)
+        .map(|n| n.node_id.clone())
+        .collect();
+    validate_ple_assignment(current, ple_layers, &ple_capable, require_rank0_ple)?;
+    let target = bootstrap_contiguous_with_ple(total_layers, nodes, ple_layers, require_rank0_ple)?;
     if target == current {
         return Ok(RebalancePlan::default());
     }
@@ -322,9 +496,9 @@ mod tests {
 
     fn specs() -> Vec<NodePartitionSpec> {
         vec![
-            NodePartitionSpec { node_id: "a".into(), weight: 2.0, max_layers: None },
-            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None },
-            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None },
+            NodePartitionSpec { node_id: "a".into(), weight: 2.0, max_layers: None, has_ple_table: false },
+            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None, has_ple_table: false },
+            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None, has_ple_table: false },
         ]
     }
 
@@ -403,13 +577,58 @@ mod tests {
     #[test]
     fn bootstrap_respects_max_layers() {
         let nodes = vec![
-            NodePartitionSpec { node_id: "a".into(), weight: 10.0, max_layers: Some(2) },
-            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None },
-            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None },
+            NodePartitionSpec { node_id: "a".into(), weight: 10.0, max_layers: Some(2), has_ple_table: false },
+            NodePartitionSpec { node_id: "b".into(), weight: 1.0, max_layers: None, has_ple_table: false },
+            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None, has_ple_table: false },
         ];
         let a = bootstrap_contiguous(6, &nodes).expect("bootstrap");
         let a_assign = a.iter().find(|x| x.node_id == "a").unwrap();
         assert!(a_assign.len() <= 2, "max_layers violated: {}", a_assign.len());
         validate_contiguous_assignments(&a, 6).expect("valid");
+    }
+
+    #[test]
+    fn bootstrap_with_ple_excludes_incapable_nodes() {
+        let nodes = vec![
+            NodePartitionSpec { node_id: "a".into(), weight: 1.0, max_layers: None, has_ple_table: true },
+            NodePartitionSpec { node_id: "b".into(), weight: 10.0, max_layers: None, has_ple_table: false },
+            NodePartitionSpec { node_id: "c".into(), weight: 1.0, max_layers: None, has_ple_table: true },
+        ];
+        let a = bootstrap_contiguous_with_ple(8, &nodes, &[1, 3, 5], true).expect("bootstrap");
+        validate_contiguous_assignments(&a, 8).expect("valid");
+        assert!(a.iter().all(|x| x.node_id != "b"), "incapable node assigned: {a:?}");
+        let capable = std::collections::BTreeSet::from(["a".to_string(), "c".to_string()]);
+        validate_ple_assignment(&a, &[1, 3, 5], &capable, true).expect("ple valid");
+    }
+
+    #[test]
+    fn bootstrap_with_ple_requires_capable_node() {
+        let nodes = vec![
+            NodePartitionSpec { node_id: "a".into(), weight: 1.0, max_layers: None, has_ple_table: false },
+        ];
+        let err = bootstrap_contiguous_with_ple(4, &nodes, &[0], true).unwrap_err().to_string();
+        assert!(err.contains("has_ple_table"), "{err}");
+    }
+
+    #[test]
+    fn validate_ple_assignment_rejects_rank0_without_table() {
+        let assignments = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..2 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 2..4 },
+        ];
+        let capable = std::collections::BTreeSet::from(["b".to_string()]);
+        let err = validate_ple_assignment(&assignments, &[], &capable, true).unwrap_err().to_string();
+        assert!(err.contains("rank 0"), "{err}");
+    }
+
+    #[test]
+    fn validate_ple_assignment_rejects_ple_range_on_incapable_node() {
+        let assignments = vec![
+            Assignment { node_id: "a".into(), rank: 0, layers: 0..2 },
+            Assignment { node_id: "b".into(), rank: 1, layers: 2..4 },
+        ];
+        let capable = std::collections::BTreeSet::from(["a".to_string()]);
+        let err = validate_ple_assignment(&assignments, &[3], &capable, false).unwrap_err().to_string();
+        assert!(err.contains("PLE-dependent range"), "{err}");
     }
 }

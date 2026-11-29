@@ -25,6 +25,12 @@ pub struct WorkerRuntimeConfig {
     pub allowed_models: Vec<String>,
     /// Optional assigned range; if set, Assignment must match.
     pub expected_range: Option<LayerRange>,
+    /// PLE-dependent layer indices for loaded model.
+    pub ple_layers: Vec<u32>,
+    /// Whether rank 0 must have PLE table for embedding generation.
+    pub require_rank0_ple: bool,
+    /// Whether this worker has local PLE table.
+    pub has_ple_table: bool,
 }
 
 impl WorkerRuntimeConfig {
@@ -35,6 +41,9 @@ impl WorkerRuntimeConfig {
             outbound_cap: DEFAULT_QUEUE_CAP,
             allowed_models: Vec::new(),
             expected_range: None,
+            ple_layers: Vec::new(),
+            require_rank0_ple: false,
+            has_ple_table: false,
         }
     }
 }
@@ -661,6 +670,24 @@ fn validate_assignment_policy(
         );
     }
     ensure!(range.end > range.start, "assignment range must be non-empty");
+    if !cfg.ple_layers.is_empty()
+        && crate::net::partition::range_contains_ple_layers(&(range.start..range.end), &cfg.ple_layers)
+    {
+        ensure!(
+            cfg.has_ple_table,
+            "worker {} assigned PLE-dependent range {}..{} but has no PLE table",
+            cfg.node_id,
+            range.start,
+            range.end
+        );
+    }
+    if cfg.require_rank0_ple && range.start == 0 {
+        ensure!(
+            cfg.has_ple_table,
+            "worker {} assigned rank 0 range for PLE model but has no PLE table",
+            cfg.node_id
+        );
+    }
     Ok(())
 }
 
@@ -936,6 +963,9 @@ mod tests {
             outbound_cap: 1,
             allowed_models: vec!["m".to_string()],
             expected_range: Some(LayerRange { start: 0, end: 2 }),
+            ple_layers: Vec::new(),
+            require_rank0_ple: false,
+            has_ple_table: false,
         }
     }
 
@@ -1044,6 +1074,7 @@ mod tests {
                 node_id: "worker".to_string(),
                 models: vec!["m".to_string()],
                 max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1055,6 +1086,7 @@ mod tests {
             node_id: "head".to_string(),
             models: vec!["m".to_string()],
             max_frame_len: 64 * 1024 * 1024,
+            has_ple_table: false,
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");
@@ -1228,6 +1260,48 @@ mod tests {
     }
 
     #[test]
+    fn worker_rejects_ple_assignment_without_table() {
+        let exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let mut cfg = test_cfg("wple");
+        cfg.ple_layers = vec![0, 1];
+        cfg.require_rank0_ple = true;
+        cfg.has_ple_table = false;
+        let (mut head, handle) = loopback_worker(exec, cfg);
+
+        let assign = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign");
+        head.write_frame(&assign).expect("write assign");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if let Frame::Control { msg: ControlMsg::Error { message, .. }, .. } = f {
+                assert!(message.contains("PLE"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected PLE capability error");
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
     fn worker_rejects_bad_assignment_range() {
         let exec = MockExecutor::new(LayerRange { start: 0, end: 2 });
         let (mut head, handle) = loopback_worker(exec, test_cfg("w4"));
@@ -1328,6 +1402,7 @@ mod tests {
                 node_id: "worker".to_string(),
                 models: vec!["m".to_string()],
                 max_frame_len: 64 * 1024 * 1024,
+                has_ple_table: false,
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1339,6 +1414,7 @@ mod tests {
             node_id: "head".to_string(),
             models: vec!["m".to_string()],
             max_frame_len: 64 * 1024 * 1024,
+            has_ple_table: false,
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");
