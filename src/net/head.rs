@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_QUEUE_CAP: usize = 2;
 const CONTROL_REQUEST_ID: u64 = 0;
 const RECENT_REQUEST_RETENTION: usize = 8192;
+const MAX_EVENT_STASH: usize = 1024;
 
 #[derive(Debug, Default)]
 struct RecentRequestIds {
@@ -30,9 +31,13 @@ impl RecentRequestIds {
         self.max_seen.saturating_sub(RECENT_REQUEST_RETENTION as u64)
     }
 
+    fn is_stale_unknown(&self, id: u64) -> bool {
+        id > self.pruned_floor && id < self.window_floor() && !self.ids.contains(&id)
+    }
+
     fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
-        id <= self.pruned_floor || id < self.window_floor() || self.ids.contains(&id)
+        id <= self.pruned_floor || self.ids.contains(&id)
     }
 
     fn insert_allow_stale(&mut self, id: u64) -> bool {
@@ -42,7 +47,7 @@ impl RecentRequestIds {
         }
         self.max_seen = self.max_seen.max(id);
         if id < window_floor {
-            return true;
+            return false;
         }
         self.ids.insert(id);
         self.order.push_back(id);
@@ -52,7 +57,7 @@ impl RecentRequestIds {
 
     fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
-        if id <= self.pruned_floor || id < self.window_floor() || !self.ids.remove(&id) {
+        if !self.ids.remove(&id) {
             return false;
         }
         if let Some(pos) = self.order.iter().position(|x| *x == id) {
@@ -365,6 +370,7 @@ impl HeadRuntime {
         let ordered_nodes: Vec<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
         let model_id_for_router = model_id.clone();
         let router_stash = event_stash.clone();
+        let router_stash_overflow = Arc::new(AtomicBool::new(false));
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
             .spawn(move || {
@@ -373,6 +379,7 @@ impl HeadRuntime {
                     stats: router_stats,
                     event_tx,
                     event_stash: router_stash,
+                    event_stash_overflow: router_stash_overflow,
                     submit_rx,
                     inbound_rx,
                     peer_senders,
@@ -990,6 +997,7 @@ struct RouterState {
     stats: Arc<Mutex<HeadStatsInner>>,
     event_tx: SyncSender<HeadEvent>,
     event_stash: Arc<Mutex<VecDeque<HeadEvent>>>,
+    event_stash_overflow: Arc<AtomicBool>,
     submit_rx: Receiver<SubmitCmd>,
     inbound_rx: Receiver<PeerInbound>,
     peer_senders: HashMap<String, PeerSender>,
@@ -1016,6 +1024,10 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
     while !st.stop.load(Ordering::Relaxed) {
         maybe_send_pings(&mut st, &mut ping_nonce, &mut last_ping);
         flush_head_events(&st);
+        if st.event_stash_overflow.load(Ordering::Relaxed) {
+            st.stop.store(true, Ordering::Relaxed);
+            break;
+        }
 
         // Drain submit commands non-blockingly first.
         loop {
@@ -1060,13 +1072,34 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
     }
 
     // Best-effort cancel/notify on shutdown.
-    for req_id in active.keys().copied().collect::<Vec<_>>() {
-        if finished.insert_allow_stale(req_id) {
-            emit_head_event(&st, HeadEvent::Error {
-                request_id: req_id,
-                code: 503,
-                message: "head shutdown".to_string(),
-            });
+    if st.event_stash_overflow.load(Ordering::Relaxed) {
+        let mut stash = st.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+        stash.clear();
+        stash.push_back(HeadEvent::Error {
+            request_id: 0,
+            code: 503,
+            message: "head event stash overflow; runtime stopped".to_string(),
+        });
+        let mut req_ids: Vec<u64> = active.keys().copied().collect();
+        req_ids.sort_unstable();
+        for req_id in req_ids {
+            if finished.insert_allow_stale(req_id) && stash.len() < MAX_EVENT_STASH {
+                stash.push_back(HeadEvent::Error {
+                    request_id: req_id,
+                    code: 503,
+                    message: "head event stash overflow; runtime stopped".to_string(),
+                });
+            }
+        }
+    } else {
+        for req_id in active.keys().copied().collect::<Vec<_>>() {
+            if finished.insert_allow_stale(req_id) {
+                emit_head_event(&st, HeadEvent::Error {
+                    request_id: req_id,
+                    code: 503,
+                    message: "head shutdown".to_string(),
+                });
+            }
         }
     }
     Ok(())
@@ -1141,6 +1174,22 @@ fn handle_submit(
             return Ok(());
         }
     } else {
+        if finished.is_stale_unknown(batch.request_id) || cancelled.is_stale_unknown(batch.request_id) {
+            net_dbg!(
+                "head drop stale unknown request_id={} seq={}",
+                batch.request_id,
+                batch.seq
+            );
+            emit_head_event(&st, HeadEvent::Error {
+                request_id: batch.request_id,
+                code: 409,
+                message: format!(
+                    "request {} id below retention window; cannot safely accept",
+                    batch.request_id
+                ),
+            });
+            return Ok(());
+        }
         if finished.contains(&batch.request_id) {
             return Ok(());
         }
@@ -1316,6 +1365,24 @@ fn handle_apply_assignments(
                     "assignment broadcast failed after partial apply (applied to {:?}): {e:#}",
                     applied_nodes
                 );
+                if let Ok(reset_frame) = Frame::control(
+                    CONTROL_REQUEST_ID,
+                    0,
+                    ControlMsg::Reset {
+                        reason: Some(reason.clone()),
+                    },
+                ) {
+                    for (node_id, sender) in &st.peer_senders {
+                        let _ = send_peer_frame(
+                            &sender.tx,
+                            &sender.outbound_depth,
+                            &st.stats,
+                            node_id,
+                            reset_frame.clone(),
+                            &st.stop,
+                        );
+                    }
+                }
                 for node_id in st.peer_senders.keys().cloned().collect::<Vec<_>>() {
                     mark_peer_disconnected(st, &node_id, &reason);
                 }
@@ -1390,6 +1457,14 @@ fn handle_cancel(
     finished: &mut RecentRequestIds,
     _rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
+    if cancelled.is_stale_unknown(request_id) || finished.is_stale_unknown(request_id) {
+        emit_head_event(&st, HeadEvent::Error {
+            request_id,
+            code: 409,
+            message: format!("request {} id below retention window; cancel rejected", request_id),
+        });
+        return Ok(());
+    }
     if !active.contains_key(&request_id) && finished.contains(&request_id) {
         return Ok(());
     }
@@ -1462,9 +1537,35 @@ fn handle_peer_frame(
         Frame::Activation { header, meta, payload, data_offset } => {
             let request_id = header.request_id;
             let seq = header.seq;
-            if !active.contains_key(&request_id)
-                && (cancelled.contains(&request_id) || finished.contains(&request_id))
-            {
+            if !active.contains_key(&request_id) {
+                if cancelled.contains(&request_id) || finished.contains(&request_id) {
+                    return Ok(());
+                }
+                if cancelled.is_stale_unknown(request_id) || finished.is_stale_unknown(request_id) {
+                    net_dbg!(
+                        "head drop stale unknown activation request_id={} seq={} peer={}",
+                        request_id,
+                        seq,
+                        peer_id
+                    );
+                    emit_head_event(&st, HeadEvent::Error {
+                        request_id,
+                        code: 409,
+                        message: format!("request {} id below retention window; activation rejected", request_id),
+                    });
+                    return Ok(());
+                }
+                net_dbg!(
+                    "head drop unknown inactive activation request_id={} seq={} peer={}",
+                    request_id,
+                    seq,
+                    peer_id
+                );
+                emit_head_event(&st, HeadEvent::Error {
+                    request_id,
+                    code: 400,
+                    message: format!("unknown request {} activation rejected", request_id),
+                });
                 return Ok(());
             }
             let Some(req) = active.get_mut(&request_id) else {
@@ -1869,17 +1970,39 @@ fn flush_head_events(st: &RouterState) {
 
 fn emit_head_event(st: &RouterState, event: HeadEvent) {
     let mut stash = st.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+    if st.event_stash_overflow.load(Ordering::Relaxed) {
+        st.stop.store(true, Ordering::Relaxed);
+        if stash.is_empty() {
+            stash.push_back(HeadEvent::Error {
+                request_id: 0,
+                code: 503,
+                message: "head event stash overflow; runtime stopped".to_string(),
+            });
+        }
+        return;
+    }
     if stash.is_empty() {
         match st.event_tx.try_send(event) {
             Ok(()) => return,
             Err(TrySendError::Full(ev)) => {
                 stash.push_back(ev);
-                return;
             }
             Err(TrySendError::Disconnected(_)) => return,
         }
+    } else {
+        stash.push_back(event);
     }
-    stash.push_back(event);
+    if stash.len() > MAX_EVENT_STASH {
+        st.event_stash_overflow.store(true, Ordering::Relaxed);
+        st.stop.store(true, Ordering::Relaxed);
+        stash.clear();
+        stash.push_back(HeadEvent::Error {
+            request_id: 0,
+            code: 503,
+            message: "head event stash overflow; runtime stopped".to_string(),
+        });
+        return;
+    }
     while let Some(ev) = stash.pop_front() {
         match st.event_tx.try_send(ev) {
             Ok(()) => {}
@@ -2838,13 +2961,13 @@ mod tests {
     fn recent_request_ids_prunes_oldest() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.insert(id));
+            assert!(ids.insert_allow_stale(id));
         }
         ids.advance_floor(None);
         assert_eq!(ids.len(), 0);
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "old id {id} should be guarded by floor");
-            assert!(!ids.insert(id), "old id {id} must not be reinserted");
+            assert!(!ids.insert_allow_stale(id), "old id {id} must not be reinserted");
         }
     }
 
@@ -2852,32 +2975,37 @@ mod tests {
     fn recent_request_ids_out_of_order_safe() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.insert(id));
+            assert!(ids.insert_allow_stale(id));
         }
         ids.advance_floor(Some(5));
         assert!(ids.contains(1));
-        assert!(!ids.insert(1));
-        for id in 5..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.contains(id), "id {id} must remain known while >= min active");
+        assert!(!ids.insert_allow_stale(1));
+        for id in 5..10 {
+            assert!(ids.is_stale_unknown(id), "id {id} below window should be stale unknown");
+        }
+        for id in 10..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "id {id} must remain known in window");
         }
         assert!(!ids.contains(RECENT_REQUEST_RETENTION as u64 + 11));
-        assert!(ids.insert(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(!ids.is_stale_unknown(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(ids.insert_allow_stale(RECENT_REQUEST_RETENTION as u64 + 11));
     }
 
     #[test]
     fn recent_request_ids_bounded_when_min_active_pinned() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 * 4) {
-            ids.insert(id);
+            ids.insert_allow_stale(id);
             ids.advance_floor(Some(1));
         }
         assert!(ids.len() <= RECENT_REQUEST_RETENTION + 8);
         let stale = 2;
-        assert!(ids.contains(stale));
-        assert!(!ids.insert(stale));
+        assert!(ids.is_stale_unknown(stale));
+        assert!(!ids.contains(stale));
+        assert!(!ids.insert_allow_stale(stale));
         let recent = RECENT_REQUEST_RETENTION as u64 * 4;
         assert!(ids.contains(recent));
-        assert!(!ids.insert(recent));
+        assert!(!ids.insert_allow_stale(recent));
     }
 
     #[test]
@@ -3020,5 +3148,79 @@ mod tests {
         wh1.shutdown();
         let _ = wh0.join();
         let _ = wh1.join();
+    }
+
+    #[test]
+    fn head_event_stash_overflow_stops_runtime_with_fatal_event() {
+        let mut exec0 = MockExecutor::new(LayerRange { start: 0, end: 4 });
+        exec0.decode_delay_ms = 10_000;
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 4 }, exec0);
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 4 })]);
+        let mut cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        cfg.event_cap = 1;
+        cfg.max_active_requests = 1;
+        let head = HeadRuntime::connect(&cluster, cfg).expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+
+        let batch1 = BoundaryBatch::hidden(1, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        head.submit(batch1).expect("submit first");
+        thread::sleep(Duration::from_millis(50));
+
+        let mut saw_stopped = false;
+        for rid in 2u64..(MAX_EVENT_STASH as u64 + 800) {
+            let batch = BoundaryBatch::hidden(rid, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+            let mut submitted = false;
+            for _ in 0..200 {
+                match head.submit(batch.clone()) {
+                    Ok(()) => {
+                        submitted = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if msg.contains("stopped") || msg.contains("head router stopped") {
+                            saw_stopped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            if saw_stopped {
+                break;
+            }
+            if !submitted {
+                break;
+            }
+            if rid % 128 == 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let mut saw_fatal = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_fatal {
+            match head.recv_event_timeout(Duration::from_millis(50)) {
+                Ok(Some(HeadEvent::Error { request_id, code, message })) if request_id == 0 && code == 503 => {
+                    assert!(message.contains("stash overflow"), "{message}");
+                    saw_fatal = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if saw_stopped {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(saw_fatal, "expected fatal stash overflow event");
+        assert!(head.submit(BoundaryBatch::hidden(99999, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4])).is_err());
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        let _ = wh0.join();
     }
 }

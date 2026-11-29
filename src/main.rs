@@ -268,7 +268,7 @@ fn load_network_cfg(
         anyhow::ensure!(node_id.is_none(), "--node-id requires --network-config");
         return Ok(None);
     };
-    let cfg = rusting_strata::net::config::ClusterConfig::from_path_lenient(path)?;
+    let cfg = rusting_strata::net::config::ClusterConfig::from_path(path)?;
     if let Some(node_id) = node_id {
         cfg.node(node_id)
             .with_context(|| format!("node {node_id:?} not found in {}", path.display()))?;
@@ -341,6 +341,7 @@ struct DistributedRunner<'a> {
     total_layers: u32,
     n_embd: u32,
     request_id: u64,
+    request_id_alloc: u64,
     pos: u32,
     seq: u64,
     next_seq: u64,
@@ -361,15 +362,21 @@ struct DistributedRunner<'a> {
     pending_events: Vec<rusting_strata::net::head::HeadEvent>,
 }
 
+fn alloc_monotonic_request_id(counter: &mut u64, active: &mut u64) -> u64 {
+    let next = counter.saturating_add(1);
+    *counter = if next == 0 { 1 } else { next };
+    *active = *counter;
+    *active
+}
+
 impl<'a> DistributedRunner<'a> {
     fn next_request_id(&mut self) -> u64 {
-        self.request_id = self.request_id.wrapping_add(1).max(1);
-        self.request_id
+        alloc_monotonic_request_id(&mut self.request_id_alloc, &mut self.request_id)
     }
 
-    fn evaluate_scheduler_boundary(&mut self, request_id: u64) {
-        let Some(scheduler) = self.scheduler.as_mut() else { return; };
-        if self.remote.is_none() { return; }
+    fn evaluate_scheduler_boundary(&mut self, request_id: u64) -> anyhow::Result<()> {
+        let Some(scheduler) = self.scheduler.as_mut() else { return Ok(()); };
+        if self.remote.is_none() { return Ok(()); }
         let head_stats = self.remote.as_ref().unwrap().stats();
         let mut nodes = head_stats.scheduler_samples();
         let local_memory = rusting_strata::net::telemetry::MemoryPressureSampler.sample();
@@ -432,7 +439,7 @@ impl<'a> DistributedRunner<'a> {
                     );
                 }
                 if decision.has_changes() {
-                    repartition = self.apply_scheduler_decision(request_id, &decision);
+                    repartition = self.apply_scheduler_decision(request_id, &decision)?;
                 }
                 let snap = serde_json::json!({
                     "model_id": self.scheduler_model_id,
@@ -456,15 +463,17 @@ impl<'a> DistributedRunner<'a> {
                     request_id,
                     self.scheduler_model_id
                 );
+                anyhow::bail!("distributed scheduler evaluation failed: {e:#}");
             }
         }
+        Ok(())
     }
 
     fn apply_scheduler_decision(
         &mut self,
         request_id: u64,
         decision: &rusting_strata::net::scheduler::SchedulerDecision,
-    ) -> &'static str {
+    ) -> anyhow::Result<&'static str> {
         let target = &decision.target_assignments;
         if let Err(e) = rusting_strata::net::partition::validate_contiguous_assignments(target, self.total_layers) {
             say!(
@@ -472,7 +481,7 @@ impl<'a> DistributedRunner<'a> {
                 request_id,
                 self.scheduler_model_id
             );
-            return "invalid_target";
+            anyhow::bail!("invalid scheduler target assignments: {e:#}");
         }
         let mut ple_capable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if self.local_has_ple_table {
@@ -496,7 +505,7 @@ impl<'a> DistributedRunner<'a> {
                 request_id,
                 self.scheduler_model_id
             );
-            return "ple_capability_violation";
+            anyhow::bail!("invalid PLE scheduler target assignment: {e:#}");
         }
 
         let expected_nodes: std::collections::BTreeSet<String> =
@@ -513,7 +522,7 @@ impl<'a> DistributedRunner<'a> {
                 expected_nodes,
                 target_nodes
             );
-            return "membership_mismatch";
+            anyhow::bail!("scheduler target membership mismatch");
         }
 
         let Some(local_a) = target.iter().find(|a| a.node_id == self.scheduler_node_id).cloned() else {
@@ -523,7 +532,7 @@ impl<'a> DistributedRunner<'a> {
                 self.scheduler_model_id,
                 self.scheduler_node_id
             );
-            return "missing_local_node";
+            anyhow::bail!("scheduler target missing local node {}", self.scheduler_node_id);
         };
         if local_a.rank != 0 || local_a.layers.start != 0 {
             say!(
@@ -534,7 +543,12 @@ impl<'a> DistributedRunner<'a> {
                 local_a.layers.start,
                 local_a.layers.end
             );
-            return "invalid_local_rank";
+            anyhow::bail!(
+                "scheduler target invalid local rank/range: rank={} range={}..{}",
+                local_a.rank,
+                local_a.layers.start,
+                local_a.layers.end
+            );
         }
 
         let mut remote_target: Vec<rusting_strata::net::partition::Assignment> = target
@@ -554,7 +568,12 @@ impl<'a> DistributedRunner<'a> {
                     a.node_id,
                     expected_rank
                 );
-                return "invalid_remote_rank";
+                anyhow::bail!(
+                    "scheduler target invalid remote rank for {}: got {}, expected {}",
+                    a.node_id,
+                    a.rank,
+                    expected_rank
+                );
             }
         }
         if remote_target.is_empty() {
@@ -564,7 +583,7 @@ impl<'a> DistributedRunner<'a> {
                     request_id,
                     self.scheduler_model_id
                 );
-                return "invalid_target";
+                anyhow::bail!("scheduler target invalid: single-node does not cover total layers");
             }
         } else {
             if remote_target[0].layers.start != local_a.layers.end {
@@ -575,7 +594,7 @@ impl<'a> DistributedRunner<'a> {
                     local_a.layers.end,
                     remote_target[0].layers.start
                 );
-                return "invalid_target";
+                anyhow::bail!("scheduler target invalid: gap between local and remote ranges");
             }
             if remote_target.last().unwrap().layers.end != self.total_layers {
                 say!(
@@ -583,7 +602,7 @@ impl<'a> DistributedRunner<'a> {
                     request_id,
                     self.scheduler_model_id
                 );
-                return "invalid_target";
+                anyhow::bail!("scheduler target invalid: remote range does not end at total_layers");
             }
         }
 
@@ -601,7 +620,7 @@ impl<'a> DistributedRunner<'a> {
         let remote_changed = current_remote != target_remote_cmp;
 
         if !local_changed && !remote_changed {
-            return "none";
+            return Ok("none");
         }
 
         let mut new_local: Option<Box<dyn rusting_strata::net::executor::StageExecutor + 'a>> = None;
@@ -627,7 +646,7 @@ impl<'a> DistributedRunner<'a> {
                             local_a.layers.start,
                             local_a.layers.end
                         );
-                        return "local_reload_failed";
+                        anyhow::bail!("local executor reload reset failed: {e:#}");
                     }
                     new_local = Some(exec);
                 }
@@ -639,7 +658,7 @@ impl<'a> DistributedRunner<'a> {
                         local_a.layers.start,
                         local_a.layers.end
                     );
-                    return "local_reload_failed";
+                    anyhow::bail!("local executor reload failed: {e:#}");
                 }
             }
         }
@@ -653,7 +672,7 @@ impl<'a> DistributedRunner<'a> {
                     request_id,
                     self.scheduler_model_id
                 );
-                return "remote_unavailable";
+                anyhow::bail!("remote runtime unavailable for scheduler assignment apply");
             };
             let mut hr_assignments = Vec::with_capacity(remote_target.len());
             for (i, a) in remote_target.iter().enumerate() {
@@ -675,7 +694,7 @@ impl<'a> DistributedRunner<'a> {
         }
 
         if !remote_apply_ok {
-            return "remote_apply_failed";
+            anyhow::bail!("remote scheduler assignment apply failed");
         }
 
         if let Some(exec) = new_local {
@@ -728,7 +747,7 @@ impl<'a> DistributedRunner<'a> {
                 self.assignment_generation
             );
         }
-        "applied"
+        Ok("applied")
     }
 
     fn recover_after_local_advance(&mut self, request_id: u64, reason: &str) {
@@ -779,7 +798,11 @@ impl<'a> DistributedRunner<'a> {
             }
             while remote.try_recv_event().ok().flatten().is_some() {}
         }
-        self.evaluate_scheduler_boundary(rid);
+        if let Err(e) = self.evaluate_scheduler_boundary(rid) {
+            let _ = self.local.reset();
+            self.request_id = 0;
+            return Err(e.context("distributed scheduler boundary apply failed"));
+        }
         if let Err(e) = self.local.reset().context("local reset at begin") {
             let _ = self.local.reset();
             self.request_id = 0;
@@ -3027,7 +3050,7 @@ fn run_worker(
     }
     engine.ds_env()?;
 
-    let mut cluster = ClusterConfig::from_path_lenient(&network_config)?;
+    let mut cluster = ClusterConfig::from_path(&network_config)?;
     let node = cluster.node(&node_id).with_context(|| {
         format!("node {node_id:?} not found in {}", network_config.display())
     })?.clone();
@@ -8164,7 +8187,7 @@ fn build_distributed_runner<'a>(
             node_id
         );
     }
-    let model_has_ple = rusting_strata::net::partition::model_has_ple_table(m);
+    let local_model_has_ple = rusting_strata::net::partition::model_has_ple_table(m);
     let mut specs: Vec<NodePartitionSpec> = Vec::new();
     for n in &cluster.nodes {
         match n.role {
@@ -8173,7 +8196,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table || model_has_ple,
+                    has_ple_table: n.capabilities.has_ple_table || local_model_has_ple,
                 });
             }
             NodeRole::Worker => {
@@ -8181,7 +8204,7 @@ fn build_distributed_runner<'a>(
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table || model_has_ple,
+                    has_ple_table: n.capabilities.has_ple_table,
                 });
             }
             _ => {}
@@ -8316,6 +8339,24 @@ fn build_distributed_runner<'a>(
             layers: a.layers.clone(),
         });
     }
+    rusting_strata::net::partition::validate_contiguous_assignments(&scheduler_assignments, total_layers)?;
+    let mut ple_capable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for n in &cluster.nodes {
+        let has_ple = if n.node_id == *node_id {
+            n.capabilities.has_ple_table || local_model_has_ple
+        } else {
+            n.capabilities.has_ple_table
+        };
+        if has_ple {
+            ple_capable.insert(n.node_id.clone());
+        }
+    }
+    rusting_strata::net::partition::validate_ple_assignment(
+        &scheduler_assignments,
+        &ple_layers,
+        &ple_capable,
+        require_rank0_ple,
+    )?;
     let assignment_generation = 1u64;
     let remote = if remote_assignments.is_empty() {
         None
@@ -8428,7 +8469,8 @@ fn build_distributed_runner<'a>(
         remote,
         total_layers,
         n_embd: m.cfg.n_embd as u32,
-        request_id: 1,
+        request_id: 0,
+        request_id_alloc: 0,
         pos: 0,
         seq: 0,
         next_seq: 1,
@@ -10879,5 +10921,87 @@ mod kv_type_tests {
     fn invalid_types_are_rejected() {
         assert!(effective_kv("f16", Some("bogus"), None).is_err());
         assert!(effective_kv("f16", None, Some("turbo9")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod distributed_runner_tests {
+    use super::*;
+    use anyhow::bail;
+
+    #[derive(Debug)]
+    struct DummyExec {
+        range: rusting_strata::net::protocol::LayerRange,
+        reset_calls: usize,
+    }
+
+    impl DummyExec {
+        fn new(start: u32, end: u32) -> Self {
+            Self {
+                range: rusting_strata::net::protocol::LayerRange { start, end },
+                reset_calls: 0,
+            }
+        }
+    }
+
+    impl rusting_strata::net::executor::StageExecutor for DummyExec {
+        fn range(&self) -> rusting_strata::net::protocol::LayerRange {
+            self.range.clone()
+        }
+        fn begin_request(&mut self, _request_id: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn import_boundary(
+            &mut self,
+            _batch: &rusting_strata::net::executor::BoundaryBatch,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn decode_step(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn export_boundary(
+            &mut self,
+            request_id: u64,
+            seq: u64,
+        ) -> anyhow::Result<rusting_strata::net::executor::BoundaryBatch> {
+            Ok(rusting_strata::net::executor::BoundaryBatch::hidden(
+                request_id,
+                seq,
+                1,
+                0,
+                4,
+                self.range.clone(),
+                vec![0.0; 4],
+            ))
+        }
+        fn cancel(&mut self, _request_id: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            self.reset_calls += 1;
+            Ok(())
+        }
+        fn stats(&self) -> rusting_strata::net::executor::ExecutorStats {
+            rusting_strata::net::executor::ExecutorStats::default()
+        }
+    }
+
+    #[test]
+    fn distributed_request_ids_monotonic_across_recovery_and_reset() {
+        let mut counter = 10u64;
+        let mut active = 0u64;
+        let r1 = alloc_monotonic_request_id(&mut counter, &mut active);
+        let r2 = alloc_monotonic_request_id(&mut counter, &mut active);
+        assert!(r2 > r1);
+        active = 0; // recovery/reset clears active request only
+        let r3 = alloc_monotonic_request_id(&mut counter, &mut active);
+        assert!(r3 > r2, "request id reused after recovery: {r3} <= {r2}");
+        active = 0;
+        let r4 = alloc_monotonic_request_id(&mut counter, &mut active);
+        assert!(r4 > r3, "request id reused after reset: {r4} <= {r3}");
     }
 }

@@ -227,6 +227,10 @@ pub enum ControlMsg {
         sent_unix_ms: u64,
         echoed_unix_ms: u64,
     },
+    Reset {
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// A decoded frame. Activation payload is raw bytes, never serde-encoded.

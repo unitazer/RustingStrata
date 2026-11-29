@@ -631,4 +631,17 @@ mod tests {
         let err = validate_ple_assignment(&assignments, &[3], &capable, false).unwrap_err().to_string();
         assert!(err.contains("PLE-dependent range"), "{err}");
     }
+
+    #[test]
+    fn bootstrap_ple_does_not_assign_ple_layers_to_incapable_remote_worker() {
+        let nodes = vec![
+            NodePartitionSpec { node_id: "head".into(), weight: 1.0, max_layers: None, has_ple_table: true },
+            NodePartitionSpec { node_id: "worker".into(), weight: 1.0, max_layers: None, has_ple_table: false },
+        ];
+        let a = bootstrap_contiguous_with_ple(8, &nodes, &[1, 3, 5, 7], true).expect("bootstrap");
+        validate_contiguous_assignments(&a, 8).expect("valid");
+        let capable = std::collections::BTreeSet::from(["head".to_string()]);
+        validate_ple_assignment(&a, &[1, 3, 5, 7], &capable, true).expect("ple valid");
+        assert!(a.iter().all(|x| x.node_id == "head"), "worker without PLE table got PLE layers: {a:?}");
+    }
 }

@@ -28,9 +28,13 @@ impl RecentRequestIds {
         self.max_seen.saturating_sub(RECENT_REQUEST_RETENTION as u64)
     }
 
+    fn is_stale_unknown(&self, id: u64) -> bool {
+        id > self.pruned_floor && id < self.window_floor() && !self.ids.contains(&id)
+    }
+
     fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
-        id <= self.pruned_floor || id < self.window_floor() || self.ids.contains(&id)
+        id <= self.pruned_floor || self.ids.contains(&id)
     }
 
     fn insert_allow_stale(&mut self, id: u64) -> bool {
@@ -40,7 +44,7 @@ impl RecentRequestIds {
         }
         self.max_seen = self.max_seen.max(id);
         if id < window_floor {
-            return true;
+            return false;
         }
         self.ids.insert(id);
         self.order.push_back(id);
@@ -737,6 +741,12 @@ fn handle_control<E: StageExecutor>(
                 return Ok(());
             }
             let was_active = st.active_requests.remove(&request_id).is_some();
+            if !was_active && st.retired.is_stale_unknown(request_id) {
+                bail!(
+                    "request {} id below retention window; cancel rejected",
+                    request_id
+                );
+            }
             if !was_active && !st.retired.insert_allow_stale(request_id) {
                 return Ok(());
             }
@@ -812,6 +822,17 @@ fn handle_control<E: StageExecutor>(
             Ok(())
         }
         ControlMsg::Metrics { .. } => Ok(()),
+        ControlMsg::Reset { reason } => {
+            net_dbg!("reset rx node={} reason={:?}", st.cfg.node_id, reason);
+            let ids: Vec<u64> = st.active_requests.keys().copied().collect();
+            for request_id in ids {
+                let _ = st.executor.cancel(request_id);
+                st.active_requests.remove(&request_id);
+                st.retired.insert_allow_stale(request_id);
+            }
+            st.executor.reset()?;
+            Ok(())
+        }
         ControlMsg::Hello { .. }
         | ControlMsg::HelloAck { .. }
         | ControlMsg::Activation { .. } => {
@@ -987,8 +1008,16 @@ fn handle_activation<E: StageExecutor>(
     out_tx: &SyncSender<OutboundMsg>,
 ) -> anyhow::Result<()> {
     ensure!(request_id != 0, "activation request_id must be non-zero");
-    if !st.active_requests.contains_key(&request_id) && st.retired.contains(&request_id) {
-        return Ok(());
+    if !st.active_requests.contains_key(&request_id) {
+        if st.retired.is_stale_unknown(request_id) {
+            bail!(
+                "request {} id below retention window; activation rejected",
+                request_id
+            );
+        }
+        if st.retired.contains(&request_id) {
+            return Ok(());
+        }
     }
     if let Some(assigned) = &st.assigned_model {
         ensure!(&meta.model_id == assigned, "activation model {} does not match assignment {}", meta.model_id, assigned);
@@ -2023,13 +2052,13 @@ mod tests {
     fn recent_request_ids_prunes_oldest() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.insert(id));
+            assert!(ids.insert_allow_stale(id));
         }
         ids.advance_floor(None);
         assert_eq!(ids.len(), 0);
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "old id {id} should be guarded by floor");
-            assert!(!ids.insert(id), "old id {id} must not be reinserted");
+            assert!(!ids.insert_allow_stale(id), "old id {id} must not be reinserted");
         }
     }
 
@@ -2037,32 +2066,37 @@ mod tests {
     fn recent_request_ids_out_of_order_safe() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.insert(id));
+            assert!(ids.insert_allow_stale(id));
         }
         ids.advance_floor(Some(5));
         assert!(ids.contains(1));
-        assert!(!ids.insert(1));
-        for id in 5..=(RECENT_REQUEST_RETENTION as u64 + 10) {
-            assert!(ids.contains(id), "id {id} must remain known while >= min active");
+        assert!(!ids.insert_allow_stale(1));
+        for id in 5..10 {
+            assert!(ids.is_stale_unknown(id), "id {id} below window should be stale unknown");
+        }
+        for id in 10..=(RECENT_REQUEST_RETENTION as u64 + 10) {
+            assert!(ids.contains(id), "id {id} must remain known in window");
         }
         assert!(!ids.contains(RECENT_REQUEST_RETENTION as u64 + 11));
-        assert!(ids.insert(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(!ids.is_stale_unknown(RECENT_REQUEST_RETENTION as u64 + 11));
+        assert!(ids.insert_allow_stale(RECENT_REQUEST_RETENTION as u64 + 11));
     }
 
     #[test]
     fn recent_request_ids_bounded_when_min_active_pinned() {
         let mut ids = RecentRequestIds::default();
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 * 4) {
-            ids.insert(id);
+            ids.insert_allow_stale(id);
             ids.advance_floor(Some(1));
         }
         assert!(ids.len() <= RECENT_REQUEST_RETENTION + 8);
         let stale = 2;
-        assert!(ids.contains(stale));
-        assert!(!ids.insert(stale));
+        assert!(ids.is_stale_unknown(stale));
+        assert!(!ids.contains(stale));
+        assert!(!ids.insert_allow_stale(stale));
         let recent = RECENT_REQUEST_RETENTION as u64 * 4;
         assert!(ids.contains(recent));
-        assert!(!ids.insert(recent));
+        assert!(!ids.insert_allow_stale(recent));
     }
 
     #[test]

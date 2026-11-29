@@ -158,15 +158,10 @@ impl ClusterConfig {
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("reading network config {}", path.display()))?;
-        let mut cfg = Self::from_bytes_auto(&bytes, Some(path))
+        let cfg = Self::from_bytes_auto(&bytes, Some(path))
             .with_context(|| format!("parsing network config {}", path.display()))?;
-        if let Err(e) = cfg.validate() {
-            cfg.normalize_discovery_defaults();
-            cfg.validate_lenient().with_context(|| {
-                format!("invalid network config {} (strict: {e:#})", path.display())
-            })?;
-            return Ok(cfg);
-        }
+        cfg.validate()
+            .with_context(|| format!("invalid network config {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -178,6 +173,16 @@ impl ClusterConfig {
         cfg.normalize_discovery_defaults();
         cfg.validate_lenient()
             .with_context(|| format!("invalid network config {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn from_str_lenient(s: &str) -> anyhow::Result<Self> {
+        let mut cfg = Self::from_json_str(s).or_else(|je| {
+            Self::from_toml_str(s)
+                .map_err(|te| anyhow::anyhow!("config must be valid JSON ({je:#}) or TOML ({te:#})"))
+        })?;
+        cfg.normalize_discovery_defaults();
+        cfg.validate_lenient().context("invalid network config")?;
         Ok(cfg)
     }
 
