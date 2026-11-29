@@ -2777,6 +2777,7 @@ fn worker_validate_model_compat(
     spec: &rusting_strata::net::config::ModelSpec,
     g: &Gguf,
     cfg_model: &ModelConfig,
+    actual_fingerprint: &str,
 ) -> anyhow::Result<()> {
     if !spec.arch.trim().is_empty() {
         anyhow::ensure!(
@@ -2806,9 +2807,14 @@ fn worker_validate_model_compat(
             cfg_model.n_vocab
         );
     }
-    if let Some(fp) = &spec.fingerprint {
-        let _ = fp;
-        // Fingerprint validation is best-effort at wiring stage; file presence and shape checks above apply.
+    if let Some(expected) = &spec.fingerprint {
+        anyhow::ensure!(
+            expected == actual_fingerprint,
+            "model fingerprint mismatch for model {}: cluster spec {}, local {}",
+            spec.model_id,
+            expected,
+            actual_fingerprint
+        );
     }
     let _ = g;
     Ok(())
@@ -2861,7 +2867,20 @@ fn run_worker(
 
     let g_raw = Gguf::open(&model)?;
     let cfg_model = ModelConfig::from_gguf(&g_raw)?;
-    worker_validate_model_compat(model_spec, &g_raw, &cfg_model)?;
+    let model_fingerprint = g_raw.weight_fingerprint();
+    worker_validate_model_compat(model_spec, &g_raw, &cfg_model, &model_fingerprint)?;
+    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec.model_id) {
+        if let Some(expected) = &lm.fingerprint {
+            anyhow::ensure!(
+                expected == &model_fingerprint,
+                "model fingerprint mismatch for model {} on node {}: local_models config {}, local {}",
+                model_spec.model_id,
+                node.node_id,
+                expected,
+                model_fingerprint
+            );
+        }
+    }
     engine.own_warn(&g_raw);
     let aux_raw = open_mtp_gguf(engine.aux_model_path())?;
     let g: &'static Gguf = Box::leak(Box::new(g_raw));
@@ -2960,12 +2979,20 @@ fn run_worker(
         models: rt_cfg.allowed_models.clone(),
         max_frame_len: cluster.transport.max_frame_len,
         has_ple_table: node.capabilities.has_ple_table || local_has_ple_table,
+        model_fingerprints: vec![rusting_strata::net::protocol::ModelFingerprint {
+            model_id: model_spec.model_id.clone(),
+            fingerprint: model_fingerprint.clone(),
+        }],
     };
     let hs_expect = HandshakeExpect {
         expected_protocol: 0,
         required_models: vec![],
         min_peer_max_frame_len: 0,
         require_ple_table: false,
+        expected_model_fingerprints: vec![rusting_strata::net::protocol::ModelFingerprint {
+            model_id: model_spec.model_id.clone(),
+            fingerprint: model_fingerprint.clone(),
+        }],
     };
 
     if want_gpu {
@@ -7819,7 +7846,20 @@ fn build_distributed_runner<'a>(
         "node {node_id:?} must have role head for distributed serve"
     );
     let model_spec = worker_select_model_spec(cluster, node, model_path)?;
-    worker_validate_model_compat(model_spec, &m.w.g, &m.cfg)?;
+    let model_fingerprint = m.w.g.weight_fingerprint();
+    worker_validate_model_compat(model_spec, &m.w.g, &m.cfg, &model_fingerprint)?;
+    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec.model_id) {
+        if let Some(expected) = &lm.fingerprint {
+            anyhow::ensure!(
+                expected == &model_fingerprint,
+                "model fingerprint mismatch for model {} on node {}: local_models config {}, local {}",
+                model_spec.model_id,
+                node.node_id,
+                expected,
+                model_fingerprint
+            );
+        }
+    }
     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
     if engine.llama_numerics {
         unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") }
@@ -8001,6 +8041,10 @@ fn build_distributed_runner<'a>(
         hr_cfg.event_cap = 256;
         hr_cfg.inbound_cap = 256;
         hr_cfg.assignment_generation = assignment_generation;
+        hr_cfg.model_fingerprints = vec![rusting_strata::net::protocol::ModelFingerprint {
+            model_id: model_spec.model_id.clone(),
+            fingerprint: model_fingerprint.clone(),
+        }];
         Some(HeadRuntime::connect_with_assignments(
             cluster,
             hr_cfg,

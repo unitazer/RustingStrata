@@ -3,7 +3,7 @@ use crate::net::executor::{BoundaryBatch, BoundaryFlags, BOUNDARY_VERSION};
 use crate::net::partition::{
     bootstrap_contiguous, validate_contiguous_assignments, Assignment, NodePartitionSpec,
 };
-use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
+use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange, ModelFingerprint};
 use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
 use crate::net::transport::{client_handshake, FramedConnection, HandshakeExpect, HelloParams};
 use anyhow::{anyhow, bail, ensure, Context};
@@ -33,6 +33,7 @@ pub struct HeadRuntimeConfig {
     pub ping_interval_ms: u64,
     /// Assignment generation broadcast to workers.
     pub assignment_generation: u64,
+    pub model_fingerprints: Vec<ModelFingerprint>,
 }
 
 impl HeadRuntimeConfig {
@@ -45,6 +46,7 @@ impl HeadRuntimeConfig {
             max_active_requests: 1024,
             ping_interval_ms: cluster.transport.ping_interval_ms,
             assignment_generation: 1,
+            model_fingerprints: Vec::new(),
         }
     }
 }
@@ -251,6 +253,7 @@ impl HeadRuntime {
                 assignment,
                 cfg.peer_outbound_cap.max(1),
                 cfg.assignment_generation,
+                &cfg.model_fingerprints,
                 inbound_tx.clone(),
                 stop.clone(),
             )
@@ -573,6 +576,7 @@ fn connect_peer(
     assignment: &Assignment,
     outbound_cap: usize,
     assignment_generation: u64,
+    model_fingerprints: &[ModelFingerprint],
     inbound_tx: SyncSender<PeerInbound>,
     global_stop: Arc<AtomicBool>,
 ) -> anyhow::Result<ConnectedPeer> {
@@ -586,12 +590,14 @@ fn connect_peer(
         models: cluster.models.iter().map(|m| m.model_id.clone()).collect(),
         max_frame_len: cluster.transport.max_frame_len,
         has_ple_table: head_node.map(|n| n.capabilities.has_ple_table).unwrap_or(false),
+        model_fingerprints: model_fingerprints.to_vec(),
     };
     let expect = HandshakeExpect {
         expected_protocol: crate::net::protocol::PROTOCOL_VERSION,
         required_models: vec![model_id.to_string()],
         min_peer_max_frame_len: crate::net::protocol::HEADER_LEN as u32,
         require_ple_table: false,
+        expected_model_fingerprints: model_fingerprints.to_vec(),
     };
     let peer_info = client_handshake(&mut conn, &hello, &expect)
         .with_context(|| format!("handshake with {}", node.node_id))?;
@@ -1515,6 +1521,7 @@ mod tests {
                 models: vec![mid.clone()],
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
+                model_fingerprints: Vec::new(),
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);
@@ -1710,6 +1717,7 @@ mod tests {
                 models: vec![mid.clone()],
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
+                model_fingerprints: Vec::new(),
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);

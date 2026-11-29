@@ -1075,6 +1075,7 @@ mod tests {
                 models: vec!["m".to_string()],
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
+                model_fingerprints: Vec::new(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1087,6 +1088,7 @@ mod tests {
             models: vec!["m".to_string()],
             max_frame_len: 64 * 1024 * 1024,
             has_ple_table: false,
+            model_fingerprints: Vec::new(),
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");
@@ -1403,6 +1405,7 @@ mod tests {
                 models: vec!["m".to_string()],
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
+                model_fingerprints: Vec::new(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1415,6 +1418,7 @@ mod tests {
             models: vec!["m".to_string()],
             max_frame_len: 64 * 1024 * 1024,
             has_ple_table: false,
+            model_fingerprints: Vec::new(),
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");

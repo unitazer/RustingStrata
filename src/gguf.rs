@@ -224,6 +224,22 @@ impl Gguf {
         let o = data_offset + t.offset as usize;
         mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
     }
+
+    pub fn weight_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for (map, _) in &self.files {
+            hasher.update(&map.0[..]);
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(7 + digest.len() * 2);
+        out.push_str("sha256:");
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
 }
 
 const GGUF_ALIGNMENT: usize = 32;

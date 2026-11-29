@@ -1,6 +1,6 @@
 use crate::net::config::TransportConfig;
 use crate::net::protocol::{
-    ControlMsg, Frame, FrameHeader, HEADER_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
+    ControlMsg, Frame, FrameHeader, HEADER_LEN, MAX_FRAME_LEN, ModelFingerprint, PROTOCOL_VERSION,
 };
 use anyhow::{Context, anyhow, bail, ensure};
 use std::io::{Read, Write};
@@ -354,6 +354,7 @@ pub struct HelloParams {
     pub models: Vec<String>,
     pub max_frame_len: u32,
     pub has_ple_table: bool,
+    pub model_fingerprints: Vec<ModelFingerprint>,
 }
 
 impl HelloParams {
@@ -364,6 +365,7 @@ impl HelloParams {
             models: self.models.clone(),
             max_frame_len: self.max_frame_len,
             has_ple_table: self.has_ple_table,
+            model_fingerprints: self.model_fingerprints.clone(),
         }
     }
 }
@@ -379,6 +381,9 @@ pub struct HandshakeExpect {
     pub min_peer_max_frame_len: u32,
     /// Peer must advertise PLE table capability.
     pub require_ple_table: bool,
+    /// Expected model fingerprints. For each entry, if the peer advertises the
+    /// model, its fingerprint must match exactly.
+    pub expected_model_fingerprints: Vec<ModelFingerprint>,
 }
 
 /// Peer identity/capabilities extracted from a successful handshake.
@@ -389,6 +394,7 @@ pub struct PeerInfo {
     pub models: Vec<String>,
     pub max_frame_len: u32,
     pub has_ple_table: bool,
+    pub model_fingerprints: Vec<ModelFingerprint>,
 }
 
 /// Client-side handshake: send Hello, receive HelloAck.
@@ -405,7 +411,15 @@ pub fn client_handshake(
         .context("read hello ack")?
         .ok_or_else(|| anyhow!("clean EOF while waiting for HelloAck"))?;
     let Frame::Control {
-        msg: ControlMsg::HelloAck { node_id, protocol, accepted, reason, has_ple_table },
+        msg:
+            ControlMsg::HelloAck {
+                node_id,
+                protocol,
+                accepted,
+                reason,
+                has_ple_table,
+                model_fingerprints,
+            },
         ..
     } = frame
     else {
@@ -430,12 +444,14 @@ pub fn client_handshake(
     if expect.require_ple_table {
         ensure!(has_ple_table, "peer {node_id} missing required PLE table capability");
     }
+    validate_model_fingerprints(&node_id, &model_fingerprints, &expect.expected_model_fingerprints)?;
     Ok(PeerInfo {
         node_id,
         protocol,
         models: Vec::new(),
         max_frame_len: 0,
         has_ple_table,
+        model_fingerprints,
     })
 }
 
@@ -449,12 +465,31 @@ pub fn server_handshake(
         .read_frame()
         .context("read hello")?
         .ok_or_else(|| anyhow!("clean EOF while waiting for Hello"))?;
-    let Frame::Control { msg: ControlMsg::Hello { node_id, protocol, models, max_frame_len, has_ple_table }, .. } = frame
+    let Frame::Control {
+        msg:
+            ControlMsg::Hello {
+                node_id,
+                protocol,
+                models,
+                max_frame_len,
+                has_ple_table,
+                model_fingerprints,
+            },
+        ..
+    } = frame
     else {
         bail!("expected Hello control frame");
     };
 
-    let validation = validate_peer(protocol, &models, max_frame_len, has_ple_table, expect, &node_id);
+    let validation = validate_peer(
+        protocol,
+        &models,
+        max_frame_len,
+        has_ple_table,
+        &model_fingerprints,
+        expect,
+        &node_id,
+    );
     let ack = match &validation {
         Ok(()) => ControlMsg::HelloAck {
             node_id: local.node_id.clone(),
@@ -462,6 +497,7 @@ pub fn server_handshake(
             accepted: true,
             reason: None,
             has_ple_table: local.has_ple_table,
+            model_fingerprints: local.model_fingerprints.clone(),
         },
         Err(e) => ControlMsg::HelloAck {
             node_id: local.node_id.clone(),
@@ -469,6 +505,7 @@ pub fn server_handshake(
             accepted: false,
             reason: Some(format!("{e:#}")),
             has_ple_table: local.has_ple_table,
+            model_fingerprints: local.model_fingerprints.clone(),
         },
     };
     let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
@@ -481,6 +518,7 @@ pub fn server_handshake(
         models,
         max_frame_len,
         has_ple_table,
+        model_fingerprints,
     })
 }
 
@@ -489,6 +527,7 @@ fn validate_peer(
     models: &[String],
     max_frame_len: u32,
     has_ple_table: bool,
+    model_fingerprints: &[ModelFingerprint],
     expect: &HandshakeExpect,
     peer_node_id: &str,
 ) -> anyhow::Result<()> {
@@ -516,6 +555,35 @@ fn validate_peer(
     }
     if expect.require_ple_table {
         ensure!(has_ple_table, "peer {peer_node_id} missing required PLE table capability");
+    }
+    validate_model_fingerprints(peer_node_id, model_fingerprints, &expect.expected_model_fingerprints)?;
+    Ok(())
+}
+
+fn validate_model_fingerprints(
+    peer_node_id: &str,
+    peer_fingerprints: &[ModelFingerprint],
+    expected_fingerprints: &[ModelFingerprint],
+) -> anyhow::Result<()> {
+    for expected in expected_fingerprints {
+        let Some(peer) = peer_fingerprints
+            .iter()
+            .find(|fp| fp.model_id == expected.model_id)
+        else {
+            bail!(
+                "missing model fingerprint for model {} from node {}",
+                expected.model_id,
+                peer_node_id
+            );
+        };
+        ensure!(
+            peer.fingerprint == expected.fingerprint,
+            "model fingerprint mismatch for model {} from node {}: expected {}, got {}",
+            expected.model_id,
+            peer_node_id,
+            expected.fingerprint,
+            peer.fingerprint
+        );
     }
     Ok(())
 }
@@ -670,18 +738,21 @@ mod tests {
             models: vec!["m1".into()],
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
+            model_fingerprints: Vec::new(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
             models: vec!["m1".into()],
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
+            model_fingerprints: Vec::new(),
         };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
             required_models: vec!["m1".into()],
             min_peer_max_frame_len: HEADER_LEN as u32,
             require_ple_table: false,
+            expected_model_fingerprints: Vec::new(),
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
         let peer = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect("client");
@@ -700,13 +771,21 @@ mod tests {
             models: vec!["other".into()],
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
+            model_fingerprints: Vec::new(),
         };
-        let server_hello = HelloParams { node_id: "server".into(), models: vec![], max_frame_len: cfg.max_frame_len, has_ple_table: false };
+        let server_hello = HelloParams {
+            node_id: "server".into(),
+            models: vec![],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: Vec::new(),
+        };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
             required_models: vec!["required-model".into()],
             min_peer_max_frame_len: 0,
             require_ple_table: false,
+            expected_model_fingerprints: Vec::new(),
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
         let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect_err("should fail");
@@ -748,5 +827,134 @@ mod tests {
         let b2 = pool.acquire();
         assert!(b2.capacity() >= 128);
         assert!(b2.is_empty());
+    }
+
+    #[test]
+    fn handshake_rejects_model_fingerprint_mismatch() {
+        let cfg = test_cfg();
+        let (mut c, mut s) = loopback_pair(&cfg);
+        let fp = crate::net::protocol::ModelFingerprint {
+            model_id: "m1".into(),
+            fingerprint: "sha256:aaa".into(),
+        };
+        let bad_fp = crate::net::protocol::ModelFingerprint {
+            model_id: "m1".into(),
+            fingerprint: "sha256:bbb".into(),
+        };
+        let client_hello = HelloParams {
+            node_id: "client".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![fp.clone()],
+        };
+        let server_hello = HelloParams {
+            node_id: "server".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![bad_fp.clone()],
+        };
+        let server_expect = HandshakeExpect {
+            expected_protocol: PROTOCOL_VERSION,
+            required_models: vec!["m1".into()],
+            min_peer_max_frame_len: 0,
+            require_ple_table: false,
+            expected_model_fingerprints: vec![fp.clone()],
+        };
+        let client_expect = HandshakeExpect {
+            expected_protocol: PROTOCOL_VERSION,
+            required_models: vec![],
+            min_peer_max_frame_len: 0,
+            require_ple_table: false,
+            expected_model_fingerprints: vec![fp.clone()],
+        };
+        let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &server_expect));
+        let err = client_handshake(&mut c, &client_hello, &client_expect).expect_err("should fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("model fingerprint mismatch"), "{msg}");
+        assert!(msg.contains("m1"), "{msg}");
+        assert!(msg.contains("server") || msg.contains("sha256"), "{msg}");
+        let server_err = sh.join().expect("join").expect_err("server should fail");
+        let smsg = format!("{server_err:#}");
+        assert!(smsg.contains("model fingerprint mismatch") || smsg.contains("missing model fingerprint"), "{smsg}");
+    }
+
+    #[test]
+    fn handshake_rejects_missing_model_fingerprint() {
+        let cfg = test_cfg();
+        let (mut c, mut s) = loopback_pair(&cfg);
+        let fp = crate::net::protocol::ModelFingerprint {
+            model_id: "m1".into(),
+            fingerprint: "sha256:aaa".into(),
+        };
+        let client_hello = HelloParams {
+            node_id: "client".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![],
+        };
+        let server_hello = HelloParams {
+            node_id: "server".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![fp.clone()],
+        };
+        let server_expect = HandshakeExpect {
+            expected_protocol: PROTOCOL_VERSION,
+            required_models: vec!["m1".into()],
+            min_peer_max_frame_len: 0,
+            require_ple_table: false,
+            expected_model_fingerprints: vec![fp.clone()],
+        };
+        let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &server_expect));
+        let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect_err("should fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("missing model fingerprint") || msg.contains("rejected"), "{msg}");
+        let server_err = sh.join().expect("join").expect_err("server should fail");
+        let smsg = format!("{server_err:#}");
+        assert!(smsg.contains("missing model fingerprint"), "{smsg}");
+        assert!(smsg.contains("m1"), "{smsg}");
+        assert!(smsg.contains("client"), "{smsg}");
+    }
+
+    #[test]
+    fn handshake_accepts_matching_model_fingerprints() {
+        let cfg = test_cfg();
+        let (mut c, mut s) = loopback_pair(&cfg);
+        let fp = crate::net::protocol::ModelFingerprint {
+            model_id: "m1".into(),
+            fingerprint: "sha256:deadbeef".into(),
+        };
+        let client_hello = HelloParams {
+            node_id: "client".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![fp.clone()],
+        };
+        let server_hello = HelloParams {
+            node_id: "server".into(),
+            models: vec!["m1".into()],
+            max_frame_len: cfg.max_frame_len,
+            has_ple_table: false,
+            model_fingerprints: vec![fp.clone()],
+        };
+        let expect = HandshakeExpect {
+            expected_protocol: PROTOCOL_VERSION,
+            required_models: vec!["m1".into()],
+            min_peer_max_frame_len: 0,
+            require_ple_table: false,
+            expected_model_fingerprints: vec![fp.clone()],
+        };
+        let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
+        let peer = client_handshake(&mut c, &client_hello, &expect).expect("client");
+        assert_eq!(peer.node_id, "server");
+        assert_eq!(peer.model_fingerprints, vec![fp.clone()]);
+        let server_peer = sh.join().expect("join").expect("server");
+        assert_eq!(server_peer.node_id, "client");
+        assert_eq!(server_peer.model_fingerprints, vec![fp]);
     }
 }
