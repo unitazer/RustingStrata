@@ -26,16 +26,24 @@ struct RecentRequestIds {
 }
 
 impl RecentRequestIds {
-    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
-        let id = *id.borrow();
-        id <= self.pruned_floor || self.ids.contains(&id)
+    fn window_floor(&self) -> u64 {
+        self.max_seen.saturating_sub(RECENT_REQUEST_RETENTION as u64)
     }
 
-    fn insert(&mut self, id: u64) -> bool {
-        if self.contains(&id) {
+    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
+        let id = *id.borrow();
+        id <= self.pruned_floor || id < self.window_floor() || self.ids.contains(&id)
+    }
+
+    fn insert_allow_stale(&mut self, id: u64) -> bool {
+        let window_floor = self.window_floor();
+        if id <= self.pruned_floor || self.ids.contains(&id) {
             return false;
         }
         self.max_seen = self.max_seen.max(id);
+        if id < window_floor {
+            return true;
+        }
         self.ids.insert(id);
         self.order.push_back(id);
         self.prune();
@@ -44,7 +52,7 @@ impl RecentRequestIds {
 
     fn remove(&mut self, id: impl std::borrow::Borrow<u64>) -> bool {
         let id = *id.borrow();
-        if id <= self.pruned_floor || !self.ids.remove(&id) {
+        if id <= self.pruned_floor || id < self.window_floor() || !self.ids.remove(&id) {
             return false;
         }
         if let Some(pos) = self.order.iter().position(|x| *x == id) {
@@ -54,17 +62,9 @@ impl RecentRequestIds {
     }
 
     fn prune(&mut self) {
-        while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(&old) = self.order.front() else {
-                break;
-            };
-            if old <= self.pruned_floor {
-                self.order.pop_front();
-                self.ids.remove(&old);
-            } else {
-                break;
-            }
-        }
+        let window_floor = self.window_floor();
+        self.ids.retain(|id| *id > self.pruned_floor && *id >= window_floor);
+        self.order.retain(|id| *id > self.pruned_floor && *id >= window_floor);
     }
 
     fn advance_floor(&mut self, min_active: Option<u64>) {
@@ -72,20 +72,8 @@ impl RecentRequestIds {
         let new_floor = safe_below.saturating_sub(1);
         if new_floor > self.pruned_floor {
             self.pruned_floor = new_floor;
-            self.ids.retain(|id| *id > self.pruned_floor);
-            self.order.retain(|id| *id > self.pruned_floor);
         }
-        while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(&old) = self.order.front() else {
-                break;
-            };
-            if old <= self.pruned_floor {
-                self.order.pop_front();
-                self.ids.remove(&old);
-            } else {
-                break;
-            }
-        }
+        self.prune();
     }
 
     #[cfg(test)]
@@ -210,6 +198,7 @@ impl HeadStatsSnapshot {
 pub struct HeadRuntime {
     stop: Arc<AtomicBool>,
     event_rx: Mutex<Receiver<HeadEvent>>,
+    event_stash: Arc<Mutex<VecDeque<HeadEvent>>>,
     submit_tx: SyncSender<SubmitCmd>,
     stats: Arc<Mutex<HeadStatsInner>>,
     router: Option<JoinHandle<anyhow::Result<()>>>,
@@ -296,6 +285,7 @@ impl HeadRuntime {
             .context("invalid contiguous assignments")?;
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
+        let event_stash = Arc::new(Mutex::new(VecDeque::new()));
         let (submit_tx, submit_rx) = sync_channel(cfg.max_active_requests.max(1));
         let (inbound_tx, inbound_rx) = sync_channel(cfg.inbound_cap.max(1));
         let stop = Arc::new(AtomicBool::new(false));
@@ -374,6 +364,7 @@ impl HeadRuntime {
         let model_id = model_id.to_string();
         let ordered_nodes: Vec<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
         let model_id_for_router = model_id.clone();
+        let router_stash = event_stash.clone();
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
             .spawn(move || {
@@ -381,6 +372,7 @@ impl HeadRuntime {
                     stop: router_stop,
                     stats: router_stats,
                     event_tx,
+                    event_stash: router_stash,
                     submit_rx,
                     inbound_rx,
                     peer_senders,
@@ -406,6 +398,7 @@ impl HeadRuntime {
         Ok(Self {
             stop,
             event_rx: Mutex::new(event_rx),
+            event_stash,
             submit_tx,
             stats,
             router: Some(router),
@@ -480,21 +473,46 @@ impl HeadRuntime {
     }
 
     pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
-        let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
-        match rx.recv_timeout(timeout) {
-            Ok(ev) => Ok(Some(ev)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Ok(None),
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ev) = self.pop_stashed_event() {
+                return Ok(Some(ev));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let wait = std::cmp::min(Duration::from_millis(10), deadline.saturating_duration_since(now));
+            let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
+            match rx.recv_timeout(wait) {
+                Ok(ev) => return Ok(Some(ev)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    drop(rx);
+                    return Ok(self.pop_stashed_event());
+                }
+            }
         }
     }
 
     pub fn try_recv_event(&self) -> anyhow::Result<Option<HeadEvent>> {
+        if let Some(ev) = self.pop_stashed_event() {
+            return Ok(Some(ev));
+        }
         let rx = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.try_recv() {
             Ok(ev) => Ok(Some(ev)),
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                drop(rx);
+                Ok(self.pop_stashed_event())
+            }
         }
+    }
+
+    fn pop_stashed_event(&self) -> Option<HeadEvent> {
+        let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+        stash.pop_front()
     }
 
     pub fn stats(&self) -> HeadStatsSnapshot {
@@ -971,6 +989,7 @@ struct RouterState {
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<HeadStatsInner>>,
     event_tx: SyncSender<HeadEvent>,
+    event_stash: Arc<Mutex<VecDeque<HeadEvent>>>,
     submit_rx: Receiver<SubmitCmd>,
     inbound_rx: Receiver<PeerInbound>,
     peer_senders: HashMap<String, PeerSender>,
@@ -996,6 +1015,7 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
 
     while !st.stop.load(Ordering::Relaxed) {
         maybe_send_pings(&mut st, &mut ping_nonce, &mut last_ping);
+        flush_head_events(&st);
 
         // Drain submit commands non-blockingly first.
         loop {
@@ -1041,8 +1061,8 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
 
     // Best-effort cancel/notify on shutdown.
     for req_id in active.keys().copied().collect::<Vec<_>>() {
-        if finished.insert(req_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
+        if finished.insert_allow_stale(req_id) {
+            emit_head_event(&st, HeadEvent::Error {
                 request_id: req_id,
                 code: 503,
                 message: "head shutdown".to_string(),
@@ -1092,37 +1112,13 @@ fn handle_submit(
     cancelled: &RecentRequestIds,
     finished: &mut RecentRequestIds,
 ) -> anyhow::Result<()> {
-    if finished.contains(&batch.request_id) {
-        return Ok(());
-    }
-    if cancelled.contains(&batch.request_id) {
-        active.remove(&batch.request_id);
-        if finished.insert(batch.request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Cancelled {
-                request_id: batch.request_id,
-                reason: Some("cancelled".into()),
-            });
-        }
-        return Ok(());
-    }
-    if st.ordered_nodes.is_empty() {
-        active.remove(&batch.request_id);
-        if finished.insert(batch.request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
-                request_id: batch.request_id,
-                code: 503,
-                message: "no worker ranks configured".to_string(),
-            });
-        }
-        return Ok(());
-    }
     if let Some(existing) = active.get(&batch.request_id) {
         let expected_seq = existing.next_seq;
         let done = existing.done;
         if batch.seq != expected_seq {
             active.remove(&batch.request_id);
-            if finished.insert(batch.request_id) {
-                let _ = st.event_tx.try_send(HeadEvent::Error {
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
                     code: 400,
                     message: format!(
@@ -1135,8 +1131,8 @@ fn handle_submit(
         }
         if done {
             active.remove(&batch.request_id);
-            if finished.insert(batch.request_id) {
-                let _ = st.event_tx.try_send(HeadEvent::Error {
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
                     code: 409,
                     message: format!("request {} already completed", batch.request_id),
@@ -1145,9 +1141,33 @@ fn handle_submit(
             return Ok(());
         }
     } else {
+        if finished.contains(&batch.request_id) {
+            return Ok(());
+        }
+        if cancelled.contains(&batch.request_id) {
+            active.remove(&batch.request_id);
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Cancelled {
+                    request_id: batch.request_id,
+                    reason: Some("cancelled".into()),
+                });
+            }
+            return Ok(());
+        }
+        if st.ordered_nodes.is_empty() {
+            active.remove(&batch.request_id);
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Error {
+                    request_id: batch.request_id,
+                    code: 503,
+                    message: "no worker ranks configured".to_string(),
+                });
+            }
+            return Ok(());
+        }
         if active.len() >= st.max_active_requests {
-            if finished.insert(batch.request_id) {
-                let _ = st.event_tx.try_send(HeadEvent::Error {
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
                     code: 429,
                     message: "max active requests exceeded".to_string(),
@@ -1168,8 +1188,8 @@ fn handle_submit(
     let rank0 = st.ordered_nodes[0].clone();
     let Some(sender) = st.peer_senders.get(&rank0) else {
         active.remove(&batch.request_id);
-        if finished.insert(batch.request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
+        if finished.insert_allow_stale(batch.request_id) {
+            emit_head_event(&st, HeadEvent::Error {
                 request_id: batch.request_id,
                 code: 502,
                 message: format!("missing sender for rank 0 node {rank0}"),
@@ -1180,8 +1200,8 @@ fn handle_submit(
     let expected_start = sender.range.start;
     if batch.layer_start != expected_start {
         active.remove(&batch.request_id);
-        if finished.insert(batch.request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
+        if finished.insert_allow_stale(batch.request_id) {
+            emit_head_event(&st, HeadEvent::Error {
                 request_id: batch.request_id,
                 code: 400,
                 message: format!(
@@ -1203,8 +1223,8 @@ fn handle_submit(
         Ok(f) => f,
         Err(e) => {
             active.remove(&batch.request_id);
-            if finished.insert(batch.request_id) {
-                let _ = st.event_tx.try_send(HeadEvent::Error {
+            if finished.insert_allow_stale(batch.request_id) {
+                emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
                     code: 500,
                     message: format!("encode activation: {e:#}"),
@@ -1219,8 +1239,8 @@ fn handle_submit(
     {
         active.remove(&batch.request_id);
         mark_peer_disconnected(st, &rank0, &format!("send failed: {e:#}"));
-        if finished.insert(batch.request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
+        if finished.insert_allow_stale(batch.request_id) {
+            emit_head_event(&st, HeadEvent::Error {
                 request_id: batch.request_id,
                 code: 502,
                 message: format!("failed to send to rank 0 peer {rank0}: {e:#}"),
@@ -1302,8 +1322,8 @@ fn handle_apply_assignments(
                 let ids: Vec<u64> = active.keys().copied().collect();
                 for request_id in ids {
                     active.remove(&request_id);
-                    if finished.insert(request_id) {
-                        let _ = st.event_tx.try_send(HeadEvent::Error {
+                    if finished.insert_allow_stale(request_id) {
+                        emit_head_event(&st, HeadEvent::Error {
                             request_id,
                             code: 502,
                             message: reason.clone(),
@@ -1370,10 +1390,10 @@ fn handle_cancel(
     finished: &mut RecentRequestIds,
     _rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
-    if finished.contains(&request_id) {
+    if !active.contains_key(&request_id) && finished.contains(&request_id) {
         return Ok(());
     }
-    let was_cancelled = !cancelled.insert(request_id);
+    let was_cancelled = !cancelled.insert_allow_stale(request_id);
     active.remove(&request_id);
     if !was_cancelled {
         net_dbg!("head cancel broadcast request_id={} reason={:?}", request_id, reason);
@@ -1397,8 +1417,8 @@ fn handle_cancel(
                 &st.stop,
             );
         }
-        if finished.insert(request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id, reason });
+        if finished.insert_allow_stale(request_id) {
+            emit_head_event(&st, HeadEvent::Cancelled { request_id, reason });
         }
     }
     Ok(())
@@ -1442,7 +1462,9 @@ fn handle_peer_frame(
         Frame::Activation { header, meta, payload, data_offset } => {
             let request_id = header.request_id;
             let seq = header.seq;
-            if cancelled.contains(&request_id) || finished.contains(&request_id) {
+            if !active.contains_key(&request_id)
+                && (cancelled.contains(&request_id) || finished.contains(&request_id))
+            {
                 return Ok(());
             }
             let Some(req) = active.get_mut(&request_id) else {
@@ -1471,8 +1493,8 @@ fn handle_peer_frame(
                 Err(e) => {
                     active.remove(&request_id);
                     cancelled.remove(&request_id);
-                    if finished.insert(request_id) {
-                        let _ = st.event_tx.try_send(HeadEvent::Error {
+                    if finished.insert_allow_stale(request_id) {
+                        emit_head_event(&st, HeadEvent::Error {
                             request_id,
                             code: 502,
                             message: format!("invalid activation from peer {peer_id}: {e:#}"),
@@ -1486,22 +1508,22 @@ fn handle_peer_frame(
                 req.done = true;
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
-                if finished.insert(request_id) {
+                if finished.insert_allow_stale(request_id) {
                     net_dbg!(
                         "head request terminal request_id={} seq={} layer_end={}",
                         request_id,
                         seq,
                         boundary_layer
                     );
-                    let _ = st.event_tx.try_send(HeadEvent::Terminal { request_id, seq, batch });
+                    emit_head_event(&st, HeadEvent::Terminal { request_id, seq, batch });
                 }
                 return Ok(());
             }
             let Some(next_node) = find_node_for_layer_start(&st.peer_senders, boundary_layer) else {
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
-                if finished.insert(request_id) {
-                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                if finished.insert_allow_stale(request_id) {
+                    emit_head_event(&st, HeadEvent::Error {
                         request_id,
                         code: 502,
                         message: format!(
@@ -1519,8 +1541,8 @@ fn handle_peer_frame(
             let Some(sender) = st.peer_senders.get(&next_node) else {
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
-                if finished.insert(request_id) {
-                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                if finished.insert_allow_stale(request_id) {
+                    emit_head_event(&st, HeadEvent::Error {
                         request_id,
                         code: 502,
                         message: format!("missing sender for next node {next_node}"),
@@ -1540,8 +1562,8 @@ fn handle_peer_frame(
                 Err(e) => {
                     active.remove(&request_id);
                     cancelled.remove(&request_id);
-                    if finished.insert(request_id) {
-                        let _ = st.event_tx.try_send(HeadEvent::Error {
+                    if finished.insert_allow_stale(request_id) {
+                        emit_head_event(&st, HeadEvent::Error {
                             request_id,
                             code: 500,
                             message: format!("encode activation: {e:#}"),
@@ -1556,8 +1578,8 @@ fn handle_peer_frame(
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
                 mark_peer_disconnected(st, &next_node, &format!("send failed: {e:#}"));
-                if finished.insert(request_id) {
-                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                if finished.insert_allow_stale(request_id) {
+                    emit_head_event(&st, HeadEvent::Error {
                         request_id,
                         code: 502,
                         message: format!("failed to forward to peer {next_node}: {e:#}"),
@@ -1673,16 +1695,16 @@ fn handle_peer_control(
                 message
             );
             if request_id != 0 {
-                if active.remove(&request_id).is_some() && !finished.contains(&request_id) {
+                if active.remove(&request_id).is_some() {
                     cancelled.remove(&request_id);
-                    if finished.insert(request_id) {
+                    if finished.insert_allow_stale(request_id) {
                         net_dbg!(
                             "head request error request_id={} code={} message={}",
                             request_id,
                             code,
                             message
                         );
-                        let _ = st.event_tx.try_send(HeadEvent::Error {
+                        emit_head_event(&st, HeadEvent::Error {
                             request_id,
                             code,
                             message,
@@ -1693,10 +1715,10 @@ fn handle_peer_control(
                 let ids: Vec<u64> = active.keys().copied().collect();
                 for rid in ids {
                     active.remove(&rid);
-                    if finished.insert(rid) {
+                    if finished.insert_allow_stale(rid) {
                         let msg = format!("peer {peer_id}: {message}");
                         net_dbg!("head request error request_id={} code={} message={}", rid, code, msg);
-                        let _ = st.event_tx.try_send(HeadEvent::Error {
+                        emit_head_event(&st, HeadEvent::Error {
                             request_id: rid,
                             code,
                             message: msg,
@@ -1717,10 +1739,10 @@ fn handle_peer_control(
             if request_id == 0 {
                 return Ok(());
             }
-            if ack || finished.contains(&request_id) {
+            if ack || (!active.contains_key(&request_id) && finished.contains(&request_id)) {
                 return Ok(());
             }
-            let was_cancelled = !cancelled.insert(request_id);
+            let was_cancelled = !cancelled.insert_allow_stale(request_id);
             active.remove(&request_id);
             if !was_cancelled {
                 let frame = Frame::control(
@@ -1746,8 +1768,8 @@ fn handle_peer_control(
                         &st.stop,
                     );
                 }
-                if finished.insert(request_id) {
-                    let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id, reason });
+                if finished.insert_allow_stale(request_id) {
+                    emit_head_event(&st, HeadEvent::Cancelled { request_id, reason });
                 }
             }
             Ok(())
@@ -1774,8 +1796,8 @@ fn fail_requests_for_peer(
     let ids: Vec<u64> = active.keys().copied().collect();
     for request_id in ids {
         active.remove(&request_id);
-        if finished.insert(request_id) {
-            let _ = st.event_tx.try_send(HeadEvent::Error {
+        if finished.insert_allow_stale(request_id) {
+            emit_head_event(&st, HeadEvent::Error {
                 request_id,
                 code: 502,
                 message: format!("{reason} (peer {peer_id})"),
@@ -1825,6 +1847,51 @@ fn send_peer_frame(
         }
         Err(TrySendError::Full(_)) => bail!("peer {peer_id} outbound queue full (backpressure)"),
         Err(TrySendError::Disconnected(_)) => bail!("peer {peer_id} outbound queue disconnected"),
+    }
+}
+
+fn flush_head_events(st: &RouterState) {
+    let mut stash = st.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(ev) = stash.pop_front() {
+        match st.event_tx.try_send(ev) {
+            Ok(()) => {}
+            Err(TrySendError::Full(ev)) => {
+                stash.push_front(ev);
+                break;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                stash.clear();
+                break;
+            }
+        }
+    }
+}
+
+fn emit_head_event(st: &RouterState, event: HeadEvent) {
+    let mut stash = st.event_stash.lock().unwrap_or_else(|e| e.into_inner());
+    if stash.is_empty() {
+        match st.event_tx.try_send(event) {
+            Ok(()) => return,
+            Err(TrySendError::Full(ev)) => {
+                stash.push_back(ev);
+                return;
+            }
+            Err(TrySendError::Disconnected(_)) => return,
+        }
+    }
+    stash.push_back(event);
+    while let Some(ev) = stash.pop_front() {
+        match st.event_tx.try_send(ev) {
+            Ok(()) => {}
+            Err(TrySendError::Full(ev)) => {
+                stash.push_front(ev);
+                break;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                stash.clear();
+                break;
+            }
+        }
     }
 }
 
@@ -2798,6 +2865,22 @@ mod tests {
     }
 
     #[test]
+    fn recent_request_ids_bounded_when_min_active_pinned() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 * 4) {
+            ids.insert(id);
+            ids.advance_floor(Some(1));
+        }
+        assert!(ids.len() <= RECENT_REQUEST_RETENTION + 8);
+        let stale = 2;
+        assert!(ids.contains(stale));
+        assert!(!ids.insert(stale));
+        let recent = RECENT_REQUEST_RETENTION as u64 * 4;
+        assert!(ids.contains(recent));
+        assert!(!ids.insert(recent));
+    }
+
+    #[test]
     fn head_drops_stale_response_seq_and_keeps_router_alive() {
         use crate::net::transport::FramedConnection;
 
@@ -2886,5 +2969,56 @@ mod tests {
         head.shutdown();
         let _ = head.join();
         worker_jh.join().expect("worker join").expect("worker ok");
+    }
+
+    #[test]
+    fn head_terminal_events_not_lost_under_event_backpressure() {
+        let w0 = spawn_test_worker(
+            "w0",
+            "m",
+            LayerRange { start: 0, end: 2 },
+            MockExecutor::new(LayerRange { start: 0, end: 2 }),
+        );
+        let w1 = spawn_test_worker(
+            "w1",
+            "m",
+            LayerRange { start: 2, end: 4 },
+            MockExecutor::new(LayerRange { start: 2, end: 4 }),
+        );
+        let cluster = make_cluster(
+            "m",
+            4,
+            &[
+                ("w0", &w0.addr, LayerRange { start: 0, end: 2 }),
+                ("w1", &w1.addr, LayerRange { start: 2, end: 4 }),
+            ],
+        );
+        let mut cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        cfg.event_cap = 1;
+        let head = HeadRuntime::connect(&cluster, cfg).expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let total = 6u64;
+        for rid in 1..=total {
+            let batch =
+                BoundaryBatch::hidden(rid, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match head.submit(batch.clone()) {
+                    Ok(()) => break,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("submit {rid} failed: {e:#}"),
+                }
+            }
+            let _ = recv_terminal(&head, rid);
+        }
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
     }
 }

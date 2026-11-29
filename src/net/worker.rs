@@ -24,16 +24,24 @@ struct RecentRequestIds {
 }
 
 impl RecentRequestIds {
-    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
-        let id = *id.borrow();
-        id <= self.pruned_floor || self.ids.contains(&id)
+    fn window_floor(&self) -> u64 {
+        self.max_seen.saturating_sub(RECENT_REQUEST_RETENTION as u64)
     }
 
-    fn insert(&mut self, id: u64) -> bool {
-        if self.contains(&id) {
+    fn contains(&self, id: impl std::borrow::Borrow<u64>) -> bool {
+        let id = *id.borrow();
+        id <= self.pruned_floor || id < self.window_floor() || self.ids.contains(&id)
+    }
+
+    fn insert_allow_stale(&mut self, id: u64) -> bool {
+        let window_floor = self.window_floor();
+        if id <= self.pruned_floor || self.ids.contains(&id) {
             return false;
         }
         self.max_seen = self.max_seen.max(id);
+        if id < window_floor {
+            return true;
+        }
         self.ids.insert(id);
         self.order.push_back(id);
         self.prune();
@@ -41,17 +49,9 @@ impl RecentRequestIds {
     }
 
     fn prune(&mut self) {
-        while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(&old) = self.order.front() else {
-                break;
-            };
-            if old <= self.pruned_floor {
-                self.order.pop_front();
-                self.ids.remove(&old);
-            } else {
-                break;
-            }
-        }
+        let window_floor = self.window_floor();
+        self.ids.retain(|id| *id > self.pruned_floor && *id >= window_floor);
+        self.order.retain(|id| *id > self.pruned_floor && *id >= window_floor);
     }
 
     fn advance_floor(&mut self, min_active: Option<u64>) {
@@ -59,20 +59,8 @@ impl RecentRequestIds {
         let new_floor = safe_below.saturating_sub(1);
         if new_floor > self.pruned_floor {
             self.pruned_floor = new_floor;
-            self.ids.retain(|id| *id > self.pruned_floor);
-            self.order.retain(|id| *id > self.pruned_floor);
         }
-        while self.order.len() > RECENT_REQUEST_RETENTION {
-            let Some(&old) = self.order.front() else {
-                break;
-            };
-            if old <= self.pruned_floor {
-                self.order.pop_front();
-                self.ids.remove(&old);
-            } else {
-                break;
-            }
-        }
+        self.prune();
     }
 
     #[cfg(test)]
@@ -623,10 +611,10 @@ fn compute_loop<E: StageExecutor>(
                         for rid in active_ids {
                             let _ = st.executor.cancel(rid);
                             st.active_requests.remove(&rid);
-                            st.retired.insert(rid);
+                            st.retired.insert_allow_stale(rid);
                         }
                         if req_id != 0 {
-                            st.retired.insert(req_id);
+                            st.retired.insert_allow_stale(req_id);
                         }
                         let _ = st.executor.reset();
                         let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
@@ -748,10 +736,13 @@ fn handle_control<E: StageExecutor>(
             if ack {
                 return Ok(());
             }
-            if !st.retired.insert(request_id) {
+            let was_active = st.active_requests.remove(&request_id).is_some();
+            if !was_active && !st.retired.insert_allow_stale(request_id) {
                 return Ok(());
             }
-            st.active_requests.remove(&request_id);
+            if was_active {
+                st.retired.insert_allow_stale(request_id);
+            }
             if let Err(e) = st
                 .executor
                 .cancel(request_id)
@@ -883,7 +874,7 @@ fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>)
     for request_id in ids {
         let _ = st.executor.cancel(request_id);
         st.active_requests.remove(&request_id);
-        st.retired.insert(request_id);
+        st.retired.insert_allow_stale(request_id);
     }
     st.executor.reset()?;
     Ok(())
@@ -996,7 +987,7 @@ fn handle_activation<E: StageExecutor>(
     out_tx: &SyncSender<OutboundMsg>,
 ) -> anyhow::Result<()> {
     ensure!(request_id != 0, "activation request_id must be non-zero");
-    if st.retired.contains(&request_id) {
+    if !st.active_requests.contains_key(&request_id) && st.retired.contains(&request_id) {
         return Ok(());
     }
     if let Some(assigned) = &st.assigned_model {
@@ -1018,7 +1009,7 @@ fn handle_activation<E: StageExecutor>(
         for old in old_ids {
             let _ = st.executor.cancel(old);
             st.active_requests.remove(&old);
-            st.retired.insert(old);
+            st.retired.insert_allow_stale(old);
             let frame = Frame::control(
                 old,
                 st.alloc_control_seq(),
@@ -1081,7 +1072,7 @@ fn handle_activation<E: StageExecutor>(
         seq,
         batch.nt
     );
-    if st.retired.contains(&request_id) {
+    if !st.active_requests.contains_key(&request_id) && st.retired.contains(&request_id) {
         net_dbg!("cancel observed node={} request_id={} seq={}", st.cfg.node_id, request_id, seq);
         st.executor.cancel(request_id)?;
         st.active_requests.remove(&request_id);
@@ -2056,6 +2047,22 @@ mod tests {
         }
         assert!(!ids.contains(RECENT_REQUEST_RETENTION as u64 + 11));
         assert!(ids.insert(RECENT_REQUEST_RETENTION as u64 + 11));
+    }
+
+    #[test]
+    fn recent_request_ids_bounded_when_min_active_pinned() {
+        let mut ids = RecentRequestIds::default();
+        for id in 1..=(RECENT_REQUEST_RETENTION as u64 * 4) {
+            ids.insert(id);
+            ids.advance_floor(Some(1));
+        }
+        assert!(ids.len() <= RECENT_REQUEST_RETENTION + 8);
+        let stale = 2;
+        assert!(ids.contains(stale));
+        assert!(!ids.insert(stale));
+        let recent = RECENT_REQUEST_RETENTION as u64 * 4;
+        assert!(ids.contains(recent));
+        assert!(!ids.insert(recent));
     }
 
     #[test]
