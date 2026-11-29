@@ -260,7 +260,6 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
-/// Load and validate static network config for Phase 5A CLI surface. No runtime wiring yet.
 fn load_network_cfg(
     path: Option<&Path>,
     node_id: Option<&str>,
@@ -269,11 +268,20 @@ fn load_network_cfg(
         anyhow::ensure!(node_id.is_none(), "--node-id requires --network-config");
         return Ok(None);
     };
-    let node_id = node_id.context("--node-id is required when --network-config is set")?;
-    let cfg = rusting_strata::net::config::ClusterConfig::from_path(path)?;
-    cfg.node(node_id)
-        .with_context(|| format!("node {node_id:?} not found in {}", path.display()))?;
-    Ok(Some((cfg, node_id.to_owned())))
+    let cfg = rusting_strata::net::config::ClusterConfig::from_path_lenient(path)?;
+    if let Some(node_id) = node_id {
+        cfg.node(node_id)
+            .with_context(|| format!("node {node_id:?} not found in {}", path.display()))?;
+        return Ok(Some((cfg, node_id.to_owned())));
+    }
+    let head_id = cfg
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, rusting_strata::net::config::NodeRole::Head))
+        .map(|n| n.node_id.clone())
+        .or_else(|| cfg.nodes.first().map(|n| n.node_id.clone()))
+        .context("network config has no nodes")?;
+    Ok(Some((cfg, head_id)))
 }
 
 /// `serve` options for a server that other people use (docs/HOSTING.md).
@@ -348,6 +356,8 @@ struct DistributedRunner<'a> {
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
     local_has_ple_table: bool,
+    local_storage_backed: bool,
+    local_storage_tier: rusting_strata::net::config::StorageTier,
 }
 
 impl<'a> DistributedRunner<'a> {
@@ -361,13 +371,18 @@ impl<'a> DistributedRunner<'a> {
         if self.remote.is_none() { return; }
         let head_stats = self.remote.as_ref().unwrap().stats();
         let mut nodes = head_stats.scheduler_samples();
+        let local_memory = rusting_strata::net::telemetry::MemoryPressureSampler.sample();
         nodes.push(rusting_strata::net::scheduler::SchedulerNodeSample {
             node_id: self.scheduler_node_id.clone(),
             current_range: Some(self.scheduler_local_range.clone()),
             queue_depth: 0,
             inflight_requests: 0,
             executor_stall_ms: 0.0,
-            memory: rusting_strata::net::telemetry::MemoryPressureSampler.sample(),
+            mmap_faults: local_memory.major_faults,
+            io_stall_ratio: local_memory.io_stall_ratio,
+            storage_backed: self.local_storage_backed,
+            storage_tier: self.local_storage_tier,
+            memory: local_memory,
             has_ple_table: self.local_has_ple_table,
             ..Default::default()
         });
@@ -2184,11 +2199,10 @@ enum Cmd {
         /// default models folder]. The servers start when the page first asks for them.
         #[arg(long)]
         mcp: Option<PathBuf>,
-        /// Networked cluster config (JSON). When set, static cluster membership is loaded and validated; distributed
-        /// runtime wiring lands in Phase 5B. Single-node behavior is unchanged when omitted.
+        /// Networked cluster config (TOML or JSON). Minimal TOML with node addresses is supported; capabilities can be auto-discovered at handshake.
         #[arg(long)]
         network_config: Option<PathBuf>,
-        /// This node's id in --network-config. Required when --network-config is set.
+        /// This node's id in --network-config. Optional when the head node can be inferred.
         #[arg(long)]
         node_id: Option<String>,
         #[command(flatten)]
@@ -2206,7 +2220,7 @@ enum Cmd {
         /// This node's id in --network-config.
         #[arg(long)]
         node_id: String,
-        /// Networked cluster config (JSON).
+        /// Networked cluster config (TOML or JSON).
         #[arg(long)]
         network_config: PathBuf,
         #[command(flatten)]
@@ -2800,33 +2814,36 @@ fn worker_validate_model_compat(
     cfg_model: &ModelConfig,
     actual_fingerprint: &str,
 ) -> anyhow::Result<()> {
-    if !spec.arch.trim().is_empty() {
+    let auto = spec.arch == "auto" || spec.model_id == "auto";
+    if !auto {
+        if !spec.arch.trim().is_empty() {
+            anyhow::ensure!(
+                spec.arch == cfg_model.arch,
+                "model arch mismatch: cluster spec {}, gguf {}",
+                spec.arch,
+                cfg_model.arch
+            );
+        }
         anyhow::ensure!(
-            spec.arch == cfg_model.arch,
-            "model arch mismatch: cluster spec {}, gguf {}",
-            spec.arch,
-            cfg_model.arch
+            spec.n_layer == cfg_model.n_layer as u32,
+            "model n_layer mismatch: cluster spec {}, gguf {}",
+            spec.n_layer,
+            cfg_model.n_layer
         );
-    }
-    anyhow::ensure!(
-        spec.n_layer == cfg_model.n_layer as u32,
-        "model n_layer mismatch: cluster spec {}, gguf {}",
-        spec.n_layer,
-        cfg_model.n_layer
-    );
-    anyhow::ensure!(
-        spec.n_embd == cfg_model.n_embd as u32,
-        "model n_embd mismatch: cluster spec {}, gguf {}",
-        spec.n_embd,
-        cfg_model.n_embd
-    );
-    if let Some(v) = spec.vocab_size {
         anyhow::ensure!(
-            v == cfg_model.n_vocab as u32,
-            "model vocab_size mismatch: cluster spec {}, gguf {}",
-            v,
-            cfg_model.n_vocab
+            spec.n_embd == cfg_model.n_embd as u32,
+            "model n_embd mismatch: cluster spec {}, gguf {}",
+            spec.n_embd,
+            cfg_model.n_embd
         );
+        if let Some(v) = spec.vocab_size {
+            anyhow::ensure!(
+                v == cfg_model.n_vocab as u32,
+                "model vocab_size mismatch: cluster spec {}, gguf {}",
+                v,
+                cfg_model.n_vocab
+            );
+        }
     }
     if let Some(expected) = &spec.fingerprint {
         anyhow::ensure!(
@@ -2865,10 +2882,10 @@ fn run_worker(
     }
     engine.ds_env()?;
 
-    let cluster = ClusterConfig::from_path(&network_config)?;
+    let mut cluster = ClusterConfig::from_path_lenient(&network_config)?;
     let node = cluster.node(&node_id).with_context(|| {
         format!("node {node_id:?} not found in {}", network_config.display())
-    })?;
+    })?.clone();
     anyhow::ensure!(
         node.role == NodeRole::Worker,
         "node {node_id:?} has role {:?}, but `worker` command requires a worker node",
@@ -2876,30 +2893,50 @@ fn run_worker(
     );
     anyhow::ensure!(model.exists(), "model not found: {}", model.display());
 
-    let model_spec = worker_select_model_spec(&cluster, node, &model)?;
-    if !node.local_models.is_empty() {
-        anyhow::ensure!(
-            node.has_local_model(&model_spec.model_id),
-            "node {} does not declare local model {} in cluster config",
-            node.node_id,
-            model_spec.model_id
-        );
-    }
-
+    let model_spec_cfg = worker_select_model_spec(&cluster, &node, &model)?;
+    let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     let g_raw = Gguf::open(&model)?;
     let cfg_model = ModelConfig::from_gguf(&g_raw)?;
     let model_fingerprint = g_raw.weight_fingerprint();
-    worker_validate_model_compat(model_spec, &g_raw, &cfg_model, &model_fingerprint)?;
-    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec.model_id) {
-        if let Some(expected) = &lm.fingerprint {
-            anyhow::ensure!(
-                expected == &model_fingerprint,
-                "model fingerprint mismatch for model {} on node {}: local_models config {}, local {}",
-                model_spec.model_id,
-                node.node_id,
-                expected,
-                model_fingerprint
-            );
+    worker_validate_model_compat(model_spec_cfg, &g_raw, &cfg_model, &model_fingerprint)?;
+    let model_id = if model_spec_cfg_id == "auto" {
+        model.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+    } else {
+        model_spec_cfg_id.clone()
+    };
+    let actual_model_spec = rusting_strata::net::config::ModelSpec {
+        model_id: model_id.clone(),
+        fingerprint: Some(model_fingerprint.clone()),
+        arch: cfg_model.arch.clone(),
+        n_layer: cfg_model.n_layer as u32,
+        n_embd: cfg_model.n_embd as u32,
+        vocab_size: Some(cfg_model.n_vocab as u32),
+        context_len: None,
+        dtype: None,
+        path_hint: Some(model.to_path_buf()),
+        n_embd_ple: cfg_model.n_embd_ple as u32,
+        extra: serde_json::Map::new(),
+    };
+    if let Some(slot) = cluster.models.iter_mut().find(|mm| mm.model_id == model_spec_cfg_id) {
+        *slot = actual_model_spec.clone();
+    } else if cluster.models.is_empty() {
+        cluster.models.push(actual_model_spec.clone());
+    } else {
+        cluster.models[0] = actual_model_spec.clone();
+    }
+    let model_spec = &actual_model_spec;
+    if !node.local_models.is_empty() {
+        if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec_cfg_id || lm.model_id == model_id) {
+            if let Some(expected) = &lm.fingerprint {
+                anyhow::ensure!(
+                    expected == &model_fingerprint,
+                    "model fingerprint mismatch for model {} on node {}: local_models config {}, local {}",
+                    model_id,
+                    node.node_id,
+                    expected,
+                    model_fingerprint
+                );
+            }
         }
     }
     engine.own_warn(&g_raw);
@@ -2913,7 +2950,7 @@ fn run_worker(
     let ple_layers = rusting_strata::net::partition::model_effective_ple_layers(m);
     let require_rank0_ple = rusting_strata::net::partition::model_requires_ple(m);
     let local_has_ple_table = rusting_strata::net::partition::model_has_ple_table(m);
-    let range = if let Some(r) = worker_range_from_extra(node)? {
+    let range = if let Some(r) = worker_range_from_extra(&node)? {
         anyhow::ensure!(
             r.end <= total_layers,
             "configured layer range {}..{} exceeds model layers {}",
@@ -2995,15 +3032,39 @@ fn run_worker(
     rt_cfg.has_ple_table = node.capabilities.has_ple_table || local_has_ple_table;
 
     let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
+    let mem_sample = rusting_strata::net::telemetry::sample_memory_pressure();
+    let detected_cpu_cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
+    let detected_gpu = want_gpu
+        || node.capabilities.has_gpu
+        || std::path::Path::new("/dev/nvidia0").exists()
+        || std::path::Path::new("/dev/nvidiactl").exists()
+        || std::path::Path::new("/dev/kfd").exists();
+    let local_caps = rusting_strata::net::protocol::NodeWireCaps {
+        has_gpu: detected_gpu,
+        gpu_name: node.capabilities.gpu_name.clone(),
+        gpu_vram_bytes: node.capabilities.gpu_vram_bytes,
+        cpu_cores: detected_cpu_cores.or(node.capabilities.cpu_cores),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        cpu_executor: true,
+        gpu_executor: want_gpu || node.capabilities.gpu_executor || detected_gpu,
+        has_ple_table: node.capabilities.has_ple_table || local_has_ple_table,
+        memory_budget_bytes: node.memory.budget_bytes.or(mem_sample.total_bytes),
+        memory_allocatable_bytes: node.memory.allocatable_bytes.or(mem_sample.available_bytes),
+        memory_reserve_bytes: Some(node.memory.reserve_bytes),
+        storage_tier: node.capabilities.storage_tier.as_str().to_string(),
+        mmap_weights: node.capabilities.mmap_weights,
+        storage_bytes: node.memory.storage_bytes,
+    };
     let local_hello = HelloParams {
         node_id: node_id.clone(),
         models: rt_cfg.allowed_models.clone(),
         max_frame_len: cluster.transport.max_frame_len,
-        has_ple_table: node.capabilities.has_ple_table || local_has_ple_table,
+        has_ple_table: local_caps.has_ple_table,
         model_fingerprints: vec![rusting_strata::net::protocol::ModelFingerprint {
             model_id: model_spec.model_id.clone(),
             fingerprint: model_fingerprint.clone(),
         }],
+        caps: local_caps,
     };
     let hs_expect = HandshakeExpect {
         expected_protocol: 0,
@@ -7894,21 +7955,49 @@ fn build_distributed_runner<'a>(
         node.role == NodeRole::Head,
         "node {node_id:?} must have role head for distributed serve"
     );
-    let model_spec = worker_select_model_spec(cluster, node, model_path)?;
+    let model_spec_cfg = worker_select_model_spec(cluster, node, model_path)?;
+    let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     let model_fingerprint = m.w.g.weight_fingerprint();
-    worker_validate_model_compat(model_spec, &m.w.g, &m.cfg, &model_fingerprint)?;
-    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec.model_id) {
+    worker_validate_model_compat(model_spec_cfg, &m.w.g, &m.cfg, &model_fingerprint)?;
+    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec_cfg_id) {
         if let Some(expected) = &lm.fingerprint {
             anyhow::ensure!(
                 expected == &model_fingerprint,
                 "model fingerprint mismatch for model {} on node {}: local_models config {}, local {}",
-                model_spec.model_id,
+                model_spec_cfg_id,
                 node.node_id,
                 expected,
                 model_fingerprint
             );
         }
     }
+    let mut cluster = cluster.clone();
+    let model_id = if model_spec_cfg_id == "auto" {
+        model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+    } else {
+        model_spec_cfg_id.clone()
+    };
+    let actual_model_spec = rusting_strata::net::config::ModelSpec {
+        model_id: model_id.clone(),
+        fingerprint: Some(model_fingerprint.clone()),
+        arch: m.cfg.arch.clone(),
+        n_layer: m.cfg.n_layer as u32,
+        n_embd: m.cfg.n_embd as u32,
+        vocab_size: Some(m.cfg.n_vocab as u32),
+        context_len: None,
+        dtype: None,
+        path_hint: Some(model_path.to_path_buf()),
+        n_embd_ple: m.cfg.n_embd_ple as u32,
+        extra: serde_json::Map::new(),
+    };
+    if let Some(slot) = cluster.models.iter_mut().find(|mm| mm.model_id == model_spec_cfg_id) {
+        *slot = actual_model_spec.clone();
+    } else if cluster.models.is_empty() {
+        cluster.models.push(actual_model_spec.clone());
+    } else {
+        cluster.models[0] = actual_model_spec.clone();
+    }
+    let model_spec = &actual_model_spec;
     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
     if engine.llama_numerics {
         unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") }
@@ -8085,7 +8174,7 @@ fn build_distributed_runner<'a>(
     let remote = if remote_assignments.is_empty() {
         None
     } else {
-        let mut hr_cfg = HeadRuntimeConfig::from_cluster(cluster, node_id.to_string());
+        let mut hr_cfg = HeadRuntimeConfig::from_cluster(&cluster, node_id.to_string());
         hr_cfg.max_active_requests = 64;
         hr_cfg.event_cap = 256;
         hr_cfg.inbound_cap = 256;
@@ -8095,7 +8184,7 @@ fn build_distributed_runner<'a>(
             fingerprint: model_fingerprint.clone(),
         }];
         Some(HeadRuntime::connect_with_assignments(
-            cluster,
+            &cluster,
             hr_cfg,
             &model_spec.model_id,
             total_layers,
@@ -8209,6 +8298,9 @@ fn build_distributed_runner<'a>(
         ple_layers,
         require_rank0_ple,
         local_has_ple_table,
+        local_storage_backed: node.capabilities.mmap_weights
+            || node.capabilities.storage_tier.is_storage_backed(),
+        local_storage_tier: node.capabilities.storage_tier,
     })
 }
 

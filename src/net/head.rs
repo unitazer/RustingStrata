@@ -81,6 +81,11 @@ pub struct PeerSnapshot {
     pub last_heartbeat_unix_ms: Option<u64>,
     pub outbound_queue_depth: usize,
     pub has_ple_table: bool,
+    pub caps: crate::net::protocol::NodeWireCaps,
+    pub memory: crate::net::telemetry::MemoryPressureSample,
+    pub mmap_residency_ratio: Option<f64>,
+    pub io_stall_ratio: Option<f64>,
+    pub storage_backed: bool,
 }
 
 /// Head stats snapshot.
@@ -106,12 +111,17 @@ impl HeadStatsSnapshot {
                         avg_ms_per_layer: None,
                         queue_depth: p.link.queue_depth,
                         inflight_requests: 0,
-                        memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                        memory: p.memory.clone(),
                         links: vec![p.link.clone()],
                     },
                     p.range.as_ref().map(|r| r.start..r.end),
                 );
                 s.has_ple_table = p.has_ple_table;
+                s.mmap_residency_ratio = p.mmap_residency_ratio;
+                s.io_stall_ratio = p.io_stall_ratio.or(p.memory.io_stall_ratio);
+                s.mmap_faults = p.memory.major_faults;
+                s.storage_backed = p.storage_backed;
+                s.storage_tier = storage_tier_from_caps(&p.caps.storage_tier);
                 s
             })
             .collect()
@@ -264,6 +274,7 @@ impl HeadRuntime {
             );
             {
                 let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                let pi = &peer.peer_info;
                 st.peers.insert(
                     node.node_id.clone(),
                     PeerStatsInner {
@@ -278,7 +289,13 @@ impl HeadRuntime {
                         link: LinkStats::default(),
                         last_heartbeat_unix_ms: None,
                         outbound_queue_depth: 0,
-                        has_ple_table: node.capabilities.has_ple_table,
+                        has_ple_table: pi.has_ple_table || pi.caps.has_ple_table || node.capabilities.has_ple_table,
+                        caps: pi.caps.clone(),
+                        memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                        mmap_residency_ratio: None,
+                        io_stall_ratio: None,
+                        storage_backed: pi.caps.mmap_weights
+                            || storage_tier_from_caps(&pi.caps.storage_tier).is_storage_backed(),
                     },
                 );
             }
@@ -511,6 +528,11 @@ struct PeerStatsInner {
     last_heartbeat_unix_ms: Option<u64>,
     outbound_queue_depth: usize,
     has_ple_table: bool,
+    caps: crate::net::protocol::NodeWireCaps,
+    memory: crate::net::telemetry::MemoryPressureSample,
+    mmap_residency_ratio: Option<f64>,
+    io_stall_ratio: Option<f64>,
+    storage_backed: bool,
 }
 
 #[derive(Debug)]
@@ -539,6 +561,11 @@ impl HeadStatsInner {
                 last_heartbeat_unix_ms: p.last_heartbeat_unix_ms,
                 outbound_queue_depth: p.outbound_queue_depth,
                 has_ple_table: p.has_ple_table,
+                caps: p.caps.clone(),
+                memory: p.memory.clone(),
+                mmap_residency_ratio: p.mmap_residency_ratio,
+                io_stall_ratio: p.io_stall_ratio,
+                storage_backed: p.storage_backed,
             })
             .collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
@@ -554,6 +581,7 @@ struct ConnectedPeer {
     runtime: PeerRuntime,
     out_tx: SyncSender<PeerOutbound>,
     outbound_depth: Arc<AtomicU64>,
+    peer_info: crate::net::transport::PeerInfo,
 }
 
 #[derive(Debug)]
@@ -561,6 +589,16 @@ struct ActiveRequest {
     next_seq: u64,
     last_stage: usize,
     done: bool,
+}
+
+fn storage_tier_from_caps(s: &str) -> crate::net::config::StorageTier {
+    match s {
+        "ram" => crate::net::config::StorageTier::Ram,
+        "ssd" => crate::net::config::StorageTier::Ssd,
+        "nvme" => crate::net::config::StorageTier::Nvme,
+        "hdd" => crate::net::config::StorageTier::Hdd,
+        _ => crate::net::config::StorageTier::Unknown,
+    }
 }
 
 fn node_weight(node: &crate::net::config::NodeConfig) -> f32 {
@@ -587,14 +625,32 @@ fn connect_peer(
     let mut conn = FramedConnection::connect(&node.address, &cluster.transport)
         .with_context(|| format!("tcp connect {}", node.address))?;
     let head_node = cluster.nodes.iter().find(|n| n.role == NodeRole::Head);
+    let mem_sample = crate::net::telemetry::sample_memory_pressure();
+    let head_caps = crate::net::protocol::NodeWireCaps {
+        has_gpu: head_node.map(|n| n.capabilities.has_gpu).unwrap_or(false),
+        gpu_name: head_node.and_then(|n| n.capabilities.gpu_name.clone()),
+        gpu_vram_bytes: head_node.and_then(|n| n.capabilities.gpu_vram_bytes),
+        cpu_cores: std::thread::available_parallelism().ok().map(|n| n.get() as u32).or_else(|| head_node.and_then(|n| n.capabilities.cpu_cores)),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        cpu_executor: true,
+        gpu_executor: head_node.map(|n| n.capabilities.gpu_executor).unwrap_or(false),
+        has_ple_table: head_node.map(|n| n.capabilities.has_ple_table).unwrap_or(false),
+        memory_budget_bytes: head_node.and_then(|n| n.memory.budget_bytes).or(mem_sample.total_bytes),
+        memory_allocatable_bytes: head_node.and_then(|n| n.memory.allocatable_bytes).or(mem_sample.available_bytes),
+        memory_reserve_bytes: head_node.map(|n| n.memory.reserve_bytes),
+        storage_tier: head_node.map(|n| n.capabilities.storage_tier.as_str().to_string()).unwrap_or_default(),
+        mmap_weights: head_node.map(|n| n.capabilities.mmap_weights).unwrap_or(false),
+        storage_bytes: head_node.and_then(|n| n.memory.storage_bytes),
+    };
     let hello = HelloParams {
         node_id: head_node
             .map(|n| n.node_id.clone())
             .unwrap_or_else(|| "head".to_string()),
         models: cluster.models.iter().map(|m| m.model_id.clone()).collect(),
         max_frame_len: cluster.transport.max_frame_len,
-        has_ple_table: head_node.map(|n| n.capabilities.has_ple_table).unwrap_or(false),
+        has_ple_table: head_caps.has_ple_table,
         model_fingerprints: model_fingerprints.to_vec(),
+        caps: head_caps,
     };
     let expect = HandshakeExpect {
         expected_protocol: crate::net::protocol::PROTOCOL_VERSION,
@@ -647,7 +703,13 @@ fn connect_peer(
         link: LinkStats { peer_id: node.node_id.clone(), ..LinkStats::default() },
         last_heartbeat_unix_ms: None,
         outbound_queue_depth: 0,
-        has_ple_table: peer_info.has_ple_table,
+        has_ple_table: peer_info.has_ple_table || peer_info.caps.has_ple_table,
+        caps: peer_info.caps.clone(),
+        memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+        mmap_residency_ratio: None,
+        io_stall_ratio: None,
+        storage_backed: peer_info.caps.mmap_weights
+            || storage_tier_from_caps(&peer_info.caps.storage_tier).is_storage_backed(),
     }));
     let (out_tx, out_rx) = sync_channel::<PeerOutbound>(outbound_cap.max(1));
 
@@ -679,6 +741,7 @@ fn connect_peer(
         },
         out_tx,
         outbound_depth,
+        peer_info,
     })
 }
 
@@ -1233,6 +1296,34 @@ fn handle_peer_control(
                 if p.link.rtt.ewma.is_none() {
                     p.link.rtt.ewma = Some(p.link.rtt.last);
                 }
+                let total = metrics.rss_bytes.saturating_add(metrics.available_bytes);
+                let (available_ratio, pressure_ratio) = if total > 0 {
+                    let avail_ratio = (metrics.available_bytes as f64 / total as f64).clamp(0.0, 1.0);
+                    (Some(avail_ratio), Some((1.0 - avail_ratio).clamp(0.0, 1.0)))
+                } else {
+                    (p.memory.available_ratio, p.memory.pressure_ratio)
+                };
+                p.memory = crate::net::telemetry::MemoryPressureSample {
+                    source: crate::net::telemetry::MemoryPressureSource::Fallback,
+                    total_bytes: if total > 0 { Some(total) } else { p.memory.total_bytes },
+                    available_bytes: if metrics.available_bytes > 0 { Some(metrics.available_bytes) } else { p.memory.available_bytes },
+                    rss_bytes: if metrics.rss_bytes > 0 { Some(metrics.rss_bytes) } else { p.memory.rss_bytes },
+                    available_ratio,
+                    pressure_ratio,
+                    minor_faults: if metrics.minor_faults > 0 { Some(metrics.minor_faults) } else { p.memory.minor_faults },
+                    major_faults: if metrics.major_faults > 0 { Some(metrics.major_faults) } else { p.memory.major_faults },
+                    io_stall_ratio: if metrics.io_stall_ratio > 0.0 { Some(metrics.io_stall_ratio as f64) } else { p.memory.io_stall_ratio },
+                    mapped_bytes: p.memory.mapped_bytes,
+                };
+                if metrics.mmap_residency_ratio > 0.0 {
+                    p.mmap_residency_ratio = Some(metrics.mmap_residency_ratio.clamp(0.0, 1.0) as f64);
+                }
+                if metrics.io_stall_ratio > 0.0 {
+                    p.io_stall_ratio = Some(metrics.io_stall_ratio.clamp(0.0, 1.0) as f64);
+                }
+                p.storage_backed = p.storage_backed
+                    || p.caps.mmap_weights
+                    || storage_tier_from_caps(&p.caps.storage_tier).is_storage_backed();
             }
             Ok(())
         }
@@ -1486,7 +1577,6 @@ mod tests {
     use crate::net::protocol::LayerRange;
     use crate::net::transport::{accept, bind_listener, server_handshake, HandshakeExpect, HelloParams};
     use crate::net::worker::{spawn_worker, spawn_worker_with_factory, ExecutorReloadFactory, WorkerRuntimeConfig};
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use std::thread;
@@ -1585,6 +1675,7 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);
@@ -1781,6 +1872,7 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);

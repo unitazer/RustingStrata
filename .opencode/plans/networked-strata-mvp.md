@@ -82,7 +82,7 @@ Implement distributed contiguous pipeline-parallel inference for RustingStrata a
 ### 4) Protocol/config designed for multi-model and static-run cluster membership
 - Node/model identity includes model fingerprint (GGUF metadata hash/file hash + arch/layer count/n_embd/vocab/dtype), not just path.
 - Cluster membership is static for the lifetime of a run: all nodes are declared in config/startup and validated at handshake. No runtime join/leave/add/discovery protocol required. Protocol schema should still be versioned/extensible for future evolution, but dynamic membership is out of scope.
-- Config format (TOML/JSON/serde) describes fixed nodes, capabilities, addresses, models, scheduler policy, and limits. No hardcoded qwen38fn assumptions.
+- Config format (TOML/JSON/serde) describes fixed nodes, capabilities, addresses, models, scheduler policy, and limits. No hardcoded qwen4exp assumptions.
 
 ### 5) Termux/portability (low priority, real constraint)
 - Keep net/control/scheduler/core CPU path pure Rust. Avoid new C-heavy deps.

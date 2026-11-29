@@ -420,15 +420,51 @@ RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only mar
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
 `STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
 
+## Networked config (TOML/JSON)
+
+`--network-config` accepts TOML or JSON. Static cluster membership is fixed at startup by node addresses; capabilities can be auto-discovered during handshake.
+
+Minimal TOML example:
+
+```toml
+cluster_id = "lab"
+
+[[nodes]]
+address = "10.0.0.1:9100"
+role = "head"
+
+[[nodes]]
+address = "10.0.0.2:9100"
+```
+
+You can also give nodes as a simple address list:
+
+```toml
+nodes = ["10.0.0.1:9100", "10.0.0.2:9100"]
+```
+
+Head can be inferred (first node or explicit `role = "head"`). `--node-id` is optional for `serve` when the head is inferable. Model path is provided by the normal CLI `--model` argument; model arch/layers/embedding/PLE metadata are taken from the loaded GGUF, and workers/head exchange runtime capabilities in the handshake.
+
+Autodiscovery flow:
+
+1. Config provides static node addresses/membership for the run.
+2. Head connects to workers and performs Hello/HelloAck handshake.
+3. Workers advertise runtime metadata (CPU cores, arch, memory budget, GPU/backend/executor availability, PLE table presence, model fingerprints).
+4. Head builds its cluster view from discovered metadata and computes contiguous layer assignments, then broadcasts assignments.
+
 ## CPU-only and Termux
 
-The distributed network path (`--network-config`, `worker`/head roles) and the CPU range executor are pure Rust and do not require CUDA, Vulkan, HIP, or NVRTC. On Termux/Android ARM64 or other CPU-only hosts, build and run without GPU backends; GPU features are loaded at runtime only when selected, but a CPU-only build is the safest portability target when GPU toolkits are unavailable.
+The distributed network path (`--network-config`, `worker`/head roles) and the CPU range executor are pure Rust and do not require CUDA, Vulkan, HIP, or NVRTC. On Termux/Android ARM64 or other CPU-only hosts, build and run without GPU backends; GPU features are loaded at runtime only when selected.
 
 Typical CPU-only checks:
 
 ```sh
 cargo build --release --locked
-cargo test --locked
+cargo test --locked --lib net::
 ```
 
-If your environment cannot provide GPU dependencies, build the default binary on a host/target that has the required Rust toolchain and run with CPU-only configuration (`--gpu` omitted, CPU executor/worker role). Termux builds should expect lower available RAM, no swap assumptions, and possible `/proc`/`madvise`/`mincore` differences; memory and mmap telemetry are best-effort and fall back to static budgets when kernel signals are unavailable. No new C-heavy dependencies were added for the Phase 6A scheduler/observability hook.
+If your environment cannot provide GPU dependencies, run with CPU-only configuration (`--gpu` omitted, CPU executor/worker role). Memory and mmap telemetry are best-effort and fall back to static budgets when kernel signals are unavailable.
+
+## Distributed SSD/mmap balancing
+
+Distributed nodes may serve model weights from mmap-backed storage. A node with limited RAM can still participate when the working set is paged from SSD/NVMe/HDD; the scheduler treats paging/IO pressure as a performance signal, not a liveness failure. Node config can declare storage-backed capacity with `capabilities.storage_tier` (`ram|ssd|nvme|hdd|unknown`), `capabilities.mmap_weights`, and `memory.storage_bytes`. Runtime telemetry propagates best-effort memory pressure, major/minor faults, and Linux `/proc/pressure/io` stall ratio; scheduler decisions downweight or repartition IO-pressured nodes at safe request boundaries.

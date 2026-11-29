@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"STRN";
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 32;
 /// Hard cap for one frame on the wire (header + payload). Prevents unbounded allocation.
 pub const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -76,6 +76,7 @@ pub struct LayerRange {
 
 /// Node capability/load snapshot reported to the head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NodeMetrics {
     pub tokens_per_sec: f32,
     pub queue_depth: u32,
@@ -86,6 +87,30 @@ pub struct NodeMetrics {
     pub jitter_us: u64,
     pub bandwidth_bps: u64,
     pub loss_ppm: u32,
+    pub major_faults: u64,
+    pub minor_faults: u64,
+    pub mmap_residency_ratio: f32,
+    pub io_stall_ratio: f32,
+}
+
+impl Default for NodeMetrics {
+    fn default() -> Self {
+        Self {
+            tokens_per_sec: 0.0,
+            queue_depth: 0,
+            avg_ms_per_layer: 0.0,
+            rss_bytes: 0,
+            available_bytes: 0,
+            rtt_us: 0,
+            jitter_us: 0,
+            bandwidth_bps: 0,
+            loss_ppm: 0,
+            major_faults: 0,
+            minor_faults: 0,
+            mmap_residency_ratio: 0.0,
+            io_stall_ratio: 0.0,
+        }
+    }
 }
 
 /// Metadata for an activation frame. The tensor payload travels as raw bytes.
@@ -116,6 +141,25 @@ pub struct ModelFingerprint {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NodeWireCaps {
+    pub has_gpu: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_bytes: Option<u64>,
+    pub cpu_cores: Option<u32>,
+    pub arch: Option<String>,
+    pub cpu_executor: bool,
+    pub gpu_executor: bool,
+    pub has_ple_table: bool,
+    pub memory_budget_bytes: Option<u64>,
+    pub memory_allocatable_bytes: Option<u64>,
+    pub memory_reserve_bytes: Option<u64>,
+    pub storage_tier: String,
+    pub mmap_weights: bool,
+    pub storage_bytes: Option<u64>,
+}
+
 /// Control-plane messages. Encoded with bincode v2 serde mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
@@ -128,6 +172,8 @@ pub enum ControlMsg {
         has_ple_table: bool,
         #[serde(default)]
         model_fingerprints: Vec<ModelFingerprint>,
+        #[serde(default)]
+        caps: NodeWireCaps,
     },
     HelloAck {
         node_id: String,
@@ -138,6 +184,8 @@ pub enum ControlMsg {
         has_ple_table: bool,
         #[serde(default)]
         model_fingerprints: Vec<ModelFingerprint>,
+        #[serde(default)]
+        caps: NodeWireCaps,
     },
     /// Contiguous partition assignment for a model.
     Assignment {
@@ -451,7 +499,8 @@ mod tests {
                 model_id: "qwen3".to_string(),
                 fingerprint: "sha256:abc".to_string(),
             }],
-        };
+            caps: crate::net::protocol::NodeWireCaps::default(),
+};
         let frame = Frame::control(42, 3, msg.clone()).unwrap();
         let bytes = frame.encode_to_vec().unwrap();
         let (decoded, used) = Frame::decode_from_slice(&bytes).unwrap();
@@ -590,7 +639,8 @@ mod tests {
                     model_id: "m".into(),
                     fingerprint: "sha256:def".into(),
                 }],
-            },
+                caps: crate::net::protocol::NodeWireCaps::default(),
+},
             ControlMsg::Assignment { model_id: "m".into(), generation: 2, range: LayerRange { start: 0, end: 8 } },
             ControlMsg::Metrics {
                 node_id: "n".into(),
@@ -605,6 +655,7 @@ mod tests {
                     jitter_us: 20,
                     bandwidth_bps: 1_000_000,
                     loss_ppm: 0,
+                    ..NodeMetrics::default()
                 },
             },
             ControlMsg::Cancel { request_id: 5, reason: Some("stop".into()) },

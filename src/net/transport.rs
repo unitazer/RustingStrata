@@ -465,13 +465,14 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> anyhow::Result<ReadS
 }
 
 /// Parameters for local Hello message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HelloParams {
     pub node_id: String,
     pub models: Vec<String>,
     pub max_frame_len: u32,
     pub has_ple_table: bool,
     pub model_fingerprints: Vec<ModelFingerprint>,
+    pub caps: crate::net::protocol::NodeWireCaps,
 }
 
 impl HelloParams {
@@ -483,6 +484,7 @@ impl HelloParams {
             max_frame_len: self.max_frame_len,
             has_ple_table: self.has_ple_table,
             model_fingerprints: self.model_fingerprints.clone(),
+            caps: self.caps.clone(),
         }
     }
 }
@@ -504,7 +506,7 @@ pub struct HandshakeExpect {
 }
 
 /// Peer identity/capabilities extracted from a successful handshake.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerInfo {
     pub node_id: String,
     pub protocol: u8,
@@ -512,6 +514,7 @@ pub struct PeerInfo {
     pub max_frame_len: u32,
     pub has_ple_table: bool,
     pub model_fingerprints: Vec<ModelFingerprint>,
+    pub caps: crate::net::protocol::NodeWireCaps,
 }
 
 /// Client-side handshake: send Hello, receive HelloAck.
@@ -539,7 +542,8 @@ pub fn client_handshake(
                     reason,
                     has_ple_table,
                     model_fingerprints,
-                },
+                    caps,
+},
             ..
         } = frame
         else {
@@ -572,6 +576,7 @@ pub fn client_handshake(
             max_frame_len: 0,
             has_ple_table,
             model_fingerprints,
+            caps,
         })
     })();
     match &result {
@@ -612,7 +617,8 @@ pub fn server_handshake(
                     max_frame_len,
                     has_ple_table,
                     model_fingerprints,
-                },
+                    caps,
+},
             ..
         } = frame
         else {
@@ -636,6 +642,7 @@ pub fn server_handshake(
                 reason: None,
                 has_ple_table: local.has_ple_table,
                 model_fingerprints: local.model_fingerprints.clone(),
+                caps: local.caps.clone(),
             },
             Err(e) => ControlMsg::HelloAck {
                 node_id: local.node_id.clone(),
@@ -644,6 +651,7 @@ pub fn server_handshake(
                 reason: Some(format!("{e:#}")),
                 has_ple_table: local.has_ple_table,
                 model_fingerprints: local.model_fingerprints.clone(),
+                caps: local.caps.clone(),
             },
         };
         let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
@@ -657,6 +665,7 @@ pub fn server_handshake(
             max_frame_len,
             has_ple_table,
             model_fingerprints,
+            caps,
         })
     })();
     match &result {
@@ -908,6 +917,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -915,6 +925,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
@@ -941,6 +952,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -948,6 +960,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
@@ -1016,6 +1029,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![bad_fp.clone()],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -1023,6 +1037,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![bad_fp.clone()],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
@@ -1063,6 +1078,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -1070,6 +1086,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![fp.clone()],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,
@@ -1103,6 +1120,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![fp.clone()],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let server_hello = HelloParams {
             node_id: "server".into(),
@@ -1110,6 +1128,7 @@ mod tests {
             max_frame_len: cfg.max_frame_len,
             has_ple_table: false,
             model_fingerprints: vec![fp.clone()],
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let expect = HandshakeExpect {
             expected_protocol: PROTOCOL_VERSION,

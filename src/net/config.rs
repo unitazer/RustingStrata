@@ -1,7 +1,7 @@
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Schema version for forward-compatible config evolution.
 pub const CONFIG_VERSION: u32 = 1;
@@ -56,6 +56,14 @@ fn default_rtt_jitter_high_us() -> u64 {
 
 fn default_loss_high_ppm() -> u32 {
     10_000
+}
+
+fn default_io_stall_high() -> f32 {
+    0.20
+}
+
+fn default_mmap_fault_high() -> u64 {
+    256
 }
 
 /// Top-level cluster configuration. Cluster membership is static during a run:
@@ -147,25 +155,131 @@ impl ClusterConfig {
         self.models.iter().find(|m| m.model_id == model_id)
     }
 
-    /// Load a cluster config from a JSON file and validate static membership.
-    pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+    pub fn from_path(path: &Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("reading network config {}", path.display()))?;
-        let cfg = Self::from_json_bytes(&bytes)
+        let mut cfg = Self::from_bytes_auto(&bytes, Some(path))
             .with_context(|| format!("parsing network config {}", path.display()))?;
-        cfg.validate()
+        if let Err(e) = cfg.validate() {
+            cfg.normalize_discovery_defaults();
+            cfg.validate_lenient().with_context(|| {
+                format!("invalid network config {} (strict: {e:#})", path.display())
+            })?;
+            return Ok(cfg);
+        }
+        Ok(cfg)
+    }
+
+    pub fn from_path_lenient(path: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading network config {}", path.display()))?;
+        let mut cfg = Self::from_bytes_auto(&bytes, Some(path))
+            .with_context(|| format!("parsing network config {}", path.display()))?;
+        cfg.normalize_discovery_defaults();
+        cfg.validate_lenient()
             .with_context(|| format!("invalid network config {}", path.display()))?;
         Ok(cfg)
     }
 
-    /// Parse and validate a cluster config from JSON bytes.
+    pub fn from_bytes_auto(bytes: &[u8], path: Option<&Path>) -> anyhow::Result<Self> {
+        let ext = path
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "toml" => Self::from_toml_bytes(bytes),
+            "json" => Self::from_json_bytes(bytes),
+            _ => Self::from_json_bytes(bytes).or_else(|je| {
+                Self::from_toml_bytes(bytes).map_err(|te| {
+                    anyhow::anyhow!("config must be valid JSON ({je:#}) or TOML ({te:#})")
+                })
+            }),
+        }
+    }
+
     pub fn from_json_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         serde_json::from_slice(bytes).context("cluster config must be valid JSON")
     }
 
-    /// Parse and validate a cluster config from a JSON string.
     pub fn from_json_str(s: &str) -> anyhow::Result<Self> {
         Self::from_json_bytes(s.as_bytes())
+    }
+
+    pub fn from_toml_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let s = std::str::from_utf8(bytes).context("TOML config must be valid UTF-8")?;
+        Self::from_toml_str(s)
+    }
+
+    pub fn from_toml_str(s: &str) -> anyhow::Result<Self> {
+        let raw: toml::Value = toml::from_str(s).context("cluster config must be valid TOML")?;
+        Self::from_toml_value(raw)
+    }
+
+    fn from_toml_value(raw: toml::Value) -> anyhow::Result<Self> {
+        let table = raw
+            .as_table()
+            .ok_or_else(|| anyhow::anyhow!("TOML config must be a table"))?
+            .clone();
+        if table.get("nodes").is_some() || table.get("cluster_id").is_some() || table.get("version").is_some() {
+            let mut normalized = toml::Value::Table(table);
+            normalize_toml_minimal(&mut normalized)?;
+            let cfg: Self = normalized
+                .try_into()
+                .context("invalid TOML cluster config")?;
+            return Ok(cfg);
+        }
+        bail!("TOML config must define nodes or cluster_id")
+    }
+
+    pub fn normalize_discovery_defaults(&mut self) {
+        if self.cluster_id.trim().is_empty() {
+            self.cluster_id = "strata-cluster".to_string();
+        }
+        let has_head = self.nodes.iter().any(|n| matches!(n.role, NodeRole::Head));
+        if !has_head {
+            if let Some(first) = self.nodes.first_mut() {
+                first.role = NodeRole::Head;
+            }
+        }
+        for (i, n) in self.nodes.iter_mut().enumerate() {
+            if n.node_id.trim().is_empty() {
+                n.node_id = sanitize_node_id(&n.address, i);
+            }
+            if n.address.trim().is_empty() && !n.node_id.trim().is_empty() {
+                n.address = n.node_id.clone();
+            }
+        }
+        if self.models.is_empty() {
+            self.models.push(ModelSpec {
+                model_id: "auto".to_string(),
+                arch: "auto".to_string(),
+                n_layer: 1,
+                n_embd: 1,
+                ..ModelSpec::default()
+            });
+        }
+    }
+
+    pub fn validate_lenient(&self) -> anyhow::Result<()> {
+        ensure!(self.version == CONFIG_VERSION, "unsupported config version {}", self.version);
+        ensure!(!self.cluster_id.trim().is_empty(), "cluster_id must not be empty");
+        ensure!(!self.nodes.is_empty(), "cluster must declare at least one node");
+        let mut node_ids = BTreeSet::new();
+        for node in &self.nodes {
+            node.validate()
+                .with_context(|| format!("node {}", node.node_id))?;
+            ensure!(node_ids.insert(node.node_id.as_str()), "duplicate node_id {}", node.node_id);
+        }
+        let mut model_ids = BTreeSet::new();
+        for model in &self.models {
+            model.validate_lenient()
+                .with_context(|| format!("model {}", model.model_id))?;
+            ensure!(model_ids.insert(model.model_id.as_str()), "duplicate model_id {}", model.model_id);
+        }
+        self.scheduler.validate()?;
+        self.transport.validate()?;
+        Ok(())
     }
 }
 
@@ -252,6 +366,39 @@ impl NodeClass {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageTier {
+    #[default]
+    Unknown,
+    Ram,
+    Ssd,
+    Nvme,
+    Hdd,
+}
+
+impl StorageTier {
+    pub fn is_storage_backed(self) -> bool {
+        matches!(self, Self::Ssd | Self::Nvme | Self::Hdd)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ram => "ram",
+            Self::Ssd => "ssd",
+            Self::Nvme => "nvme",
+            Self::Hdd => "hdd",
+        }
+    }
+}
+
+impl std::fmt::Display for StorageTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Static capabilities and hints. Scheduler may also use live telemetry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -272,6 +419,10 @@ pub struct NodeCapabilities {
     /// Whether this node has the PLE/engram table available locally.
     #[serde(default)]
     pub has_ple_table: bool,
+    #[serde(default)]
+    pub storage_tier: StorageTier,
+    #[serde(default)]
+    pub mmap_weights: bool,
 }
 
 impl Default for NodeCapabilities {
@@ -287,6 +438,8 @@ impl Default for NodeCapabilities {
             cpu_executor: true,
             gpu_executor: false,
             has_ple_table: false,
+            storage_tier: StorageTier::Unknown,
+            mmap_weights: false,
         }
     }
 }
@@ -333,6 +486,8 @@ pub struct MemoryBudget {
     pub kv_bytes_limit: Option<u64>,
     /// Max activation buffer bytes, if configured.
     pub activation_bytes_limit: Option<u64>,
+    /// Storage budget available for mmap-backed weight paging.
+    pub storage_bytes: Option<u64>,
 }
 
 impl Default for MemoryBudget {
@@ -343,6 +498,7 @@ impl Default for MemoryBudget {
             reserve_bytes: 256 * 1024 * 1024,
             kv_bytes_limit: None,
             activation_bytes_limit: None,
+            storage_bytes: None,
         }
     }
 }
@@ -436,13 +592,22 @@ impl Default for ModelSpec {
 
 impl ModelSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            !self.model_id.trim().is_empty(),
-            "model_id must not be empty"
-        );
+        ensure!(!self.model_id.trim().is_empty(), "model_id must not be empty");
         ensure!(!self.arch.trim().is_empty(), "arch must not be empty");
         ensure!(self.n_layer > 0, "n_layer must be > 0");
         ensure!(self.n_embd > 0, "n_embd must be > 0");
+        Ok(())
+    }
+
+    pub fn validate_lenient(&self) -> anyhow::Result<()> {
+        ensure!(!self.model_id.trim().is_empty(), "model_id must not be empty");
+        if self.arch != "auto" {
+            ensure!(!self.arch.trim().is_empty(), "arch must not be empty");
+        }
+        if self.arch != "auto" {
+            ensure!(self.n_layer > 0, "n_layer must be > 0");
+            ensure!(self.n_embd > 0, "n_embd must be > 0");
+        }
         Ok(())
     }
 }
@@ -473,6 +638,10 @@ pub struct SchedulerConfig {
     pub allow_decode_step_rebalance: bool,
     /// Prefer recompute over KV transfer above this link cost ratio.
     pub recompute_prefer_ratio: Option<f32>,
+    #[serde(default = "default_io_stall_high")]
+    pub io_stall_high: f32,
+    #[serde(default = "default_mmap_fault_high")]
+    pub mmap_fault_high: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -486,6 +655,8 @@ impl Default for SchedulerConfig {
             loss_high_ppm: default_loss_high_ppm(),
             allow_decode_step_rebalance: false,
             recompute_prefer_ratio: None,
+            io_stall_high: default_io_stall_high(),
+            mmap_fault_high: default_mmap_fault_high(),
         }
     }
 }
@@ -513,6 +684,10 @@ impl SchedulerConfig {
                 "recompute_prefer_ratio must be finite and > 0"
             );
         }
+        ensure!(
+            self.io_stall_high.is_finite() && (0.0..=1.0).contains(&self.io_stall_high),
+            "io_stall_high must be finite and in [0,1]"
+        );
         Ok(())
     }
 }
@@ -573,6 +748,120 @@ impl TransportConfig {
         ensure!(self.io_timeout_ms > 0, "io_timeout_ms must be > 0");
         Ok(())
     }
+}
+
+fn sanitize_node_id(address: &str, idx: usize) -> String {
+    let mut s: String = address
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() {
+        format!("node-{idx}")
+    } else {
+        s
+    }
+}
+
+fn normalize_toml_minimal(root: &mut toml::Value) -> anyhow::Result<()> {
+    let Some(table) = root.as_table_mut() else { return Ok(()); };
+
+    if let Some(cluster) = table.remove("cluster") {
+        if let Some(ct) = cluster.as_table() {
+            for (k, v) in ct {
+                table.entry(k.clone()).or_insert(v.clone());
+            }
+        }
+    }
+
+    if let Some(model) = table.get_mut("model") {
+        if let Some(mt) = model.as_table_mut() {
+            if !mt.contains_key("model_id") {
+                if let Some(id) = mt.remove("id") {
+                    mt.insert("model_id".to_string(), id);
+                } else if let Some(path) = mt.get("path").and_then(|v| v.as_str()) {
+                    let stem = Path::new(path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model");
+                    mt.insert("model_id".to_string(), toml::Value::String(stem.to_string()));
+                }
+            }
+            mt.entry("arch".to_string()).or_insert(toml::Value::String("auto".to_string()));
+            mt.entry("n_layer".to_string()).or_insert(toml::Value::Integer(1));
+            mt.entry("n_embd".to_string()).or_insert(toml::Value::Integer(1));
+        }
+    }
+
+    if let Some(nodes) = table.get_mut("nodes") {
+        match nodes {
+            toml::Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    match item {
+                        toml::Value::String(addr) => {
+                            let mut nt = toml::map::Map::new();
+                            nt.insert("address".to_string(), toml::Value::String(addr.clone()));
+                            nt.insert("node_id".to_string(), toml::Value::String(sanitize_node_id(addr, i)));
+                            if i == 0 && !arr.iter().any(|n| n.as_table().and_then(|t| t.get("role")).and_then(|r| r.as_str()) == Some("head")) {
+                                nt.insert("role".to_string(), toml::Value::String("head".to_string()));
+                            } else {
+                                nt.insert("role".to_string(), toml::Value::String("worker".to_string()));
+                            }
+                            out.push(toml::Value::Table(nt));
+                        }
+                        toml::Value::Table(t) => {
+                            let mut nt = t.clone();
+                            let addr = nt.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            if !nt.contains_key("node_id") {
+                                let id = nt.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                    .unwrap_or_else(|| sanitize_node_id(&addr, i));
+                                nt.insert("node_id".to_string(), toml::Value::String(id));
+                            }
+                            if !nt.contains_key("role") {
+                                nt.insert("role".to_string(), toml::Value::String(if i == 0 { "head" } else { "worker" }.to_string()));
+                            }
+                            out.push(toml::Value::Table(nt));
+                        }
+                        _ => bail!("nodes entries must be strings or tables"),
+                    }
+                }
+                *nodes = toml::Value::Array(out);
+            }
+            _ => bail!("nodes must be an array"),
+        }
+    }
+
+    if let Some(models) = table.get_mut("models") {
+        if let Some(arr) = models.as_array_mut() {
+            for (i, m) in arr.iter_mut().enumerate() {
+                if let Some(mt) = m.as_table_mut() {
+                    if !mt.contains_key("model_id") {
+                        if let Some(id) = mt.remove("id") {
+                            mt.insert("model_id".to_string(), id);
+                        } else {
+                            mt.insert("model_id".to_string(), toml::Value::String(format!("model-{i}")));
+                        }
+                    }
+                    mt.entry("arch".to_string()).or_insert(toml::Value::String("auto".to_string()));
+                    mt.entry("n_layer".to_string()).or_insert(toml::Value::Integer(1));
+                    mt.entry("n_embd".to_string()).or_insert(toml::Value::Integer(1));
+                }
+            }
+        }
+    }
+
+    if !table.contains_key("scheduler") {
+        table.insert("scheduler".to_string(), toml::Value::Table(toml::map::Map::new()));
+    }
+    if !table.contains_key("transport") {
+        table.insert("transport".to_string(), toml::Value::Table(toml::map::Map::new()));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -807,5 +1096,45 @@ mod tests {
         assert!(!cfg.nodes[0].capabilities.has_ple_table);
         assert!(!cfg.nodes[0].local_models[0].has_ple_table);
         assert_eq!(cfg.models[0].n_embd_ple, 0);
+    }
+
+    #[test]
+    fn minimal_toml_nodes_list_parses() {
+        let toml = r#"
+cluster_id = "lab"
+nodes = ["10.0.0.1:9100", "10.0.0.2:9100"]
+"#;
+        let cfg = ClusterConfig::from_toml_str(toml).expect("parse toml");
+        let cfg = {
+            let mut c = cfg;
+            c.normalize_discovery_defaults();
+            c.validate_lenient().expect("lenient");
+            c
+        };
+        assert_eq!(cfg.nodes.len(), 2);
+        assert_eq!(cfg.nodes[0].role, NodeRole::Head);
+        assert_eq!(cfg.nodes[1].role, NodeRole::Worker);
+        assert!(!cfg.nodes[0].node_id.is_empty());
+    }
+
+    #[test]
+    fn minimal_toml_table_nodes_parses() {
+        let toml = r#"
+cluster_id = "lab"
+
+[[nodes]]
+address = "10.0.0.1:9100"
+role = "head"
+
+[[nodes]]
+address = "10.0.0.2:9100"
+"#;
+        let cfg = ClusterConfig::from_toml_str(toml).expect("parse");
+        let mut cfg = cfg;
+        cfg.normalize_discovery_defaults();
+        cfg.validate_lenient().expect("lenient");
+        assert_eq!(cfg.nodes.len(), 2);
+        assert_eq!(cfg.nodes[0].node_id, "10-0-0-1-9100");
+        assert_eq!(cfg.nodes[1].role, NodeRole::Worker);
     }
 }

@@ -6,7 +6,7 @@ use crate::net::transport::FramedConnection;
 use anyhow::{anyhow, bail, ensure, Context};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -369,16 +369,20 @@ fn send_inbound(
     }
 }
 
-fn recv_inbound(rx: &Receiver<InboundMsg>, shared: &Shared) -> Option<InboundMsg> {
-    match rx.recv() {
+fn recv_inbound(
+    rx: &Receiver<InboundMsg>,
+    shared: &Shared,
+    timeout: std::time::Duration,
+) -> Result<InboundMsg, std::sync::mpsc::RecvTimeoutError> {
+    match rx.recv_timeout(timeout) {
         Ok(msg) => {
             let prev = shared.inbound_depth.load(Ordering::Relaxed);
             let d = prev.saturating_sub(1);
             shared.inbound_depth.store(d, Ordering::Relaxed);
             shared.set_inbound_depth(d as usize);
-            Some(msg)
+            Ok(msg)
         }
-        Err(_) => None,
+        Err(e) => Err(e),
     }
 }
 
@@ -512,33 +516,40 @@ fn compute_loop<E: StageExecutor>(
     cfg: WorkerRuntimeConfig,
 ) -> anyhow::Result<()> {
     let mut st = ComputeState::new(executor, reload, cfg);
+    let mut last_metrics = Instant::now();
+    let metrics_interval = std::time::Duration::from_millis(1000);
     while !stop.load(Ordering::Relaxed) {
-        let Some(msg) = recv_inbound(&in_rx, &shared) else {
-            break;
-        };
-        match msg {
-            InboundMsg::Eof => break,
-            InboundMsg::RxError(e) => {
-                shared.record_error(format!("rx: {e}"));
-                let _ = send_error_frame(
-                    &out_tx,
-                    &shared,
-                    &mut st,
-                    CONTROL_REQUEST_ID,
-                    502,
-                    format!("rx error: {e}"),
-                );
-                break;
-            }
-            InboundMsg::Frame(frame) => {
-                let req_id = frame.header().request_id;
-                if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
-                    let msg = format!("{e:#}");
-                    shared.record_error(format!("compute: {msg}"));
-                    let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
+        match recv_inbound(&in_rx, &shared, std::time::Duration::from_millis(200)) {
+            Ok(msg) => match msg {
+                InboundMsg::Eof => break,
+                InboundMsg::RxError(e) => {
+                    shared.record_error(format!("rx: {e}"));
+                    let _ = send_error_frame(
+                        &out_tx,
+                        &shared,
+                        &mut st,
+                        CONTROL_REQUEST_ID,
+                        502,
+                        format!("rx error: {e}"),
+                    );
+                    break;
                 }
-                shared.set_executor_stats(st.executor.stats());
-            }
+                InboundMsg::Frame(frame) => {
+                    let req_id = frame.header().request_id;
+                    if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
+                        let msg = format!("{e:#}");
+                        shared.record_error(format!("compute: {msg}"));
+                        let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
+                    }
+                    shared.set_executor_stats(st.executor.stats());
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if last_metrics.elapsed() >= metrics_interval {
+            let _ = send_metrics_frame(&out_tx, &shared, &mut st);
+            last_metrics = Instant::now();
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -706,9 +717,9 @@ fn handle_control<E: StageExecutor>(
             // RTT accounting can be added when worker-originated pings are tracked.
             Ok(())
         }
+        ControlMsg::Metrics { .. } => Ok(()),
         ControlMsg::Hello { .. }
         | ControlMsg::HelloAck { .. }
-        | ControlMsg::Metrics { .. }
         | ControlMsg::Activation { .. } => {
             bail!("unexpected control message in worker runtime: {msg:?}")
         }
@@ -1058,6 +1069,50 @@ fn encode_floats(values: &[f32], dtype: DType) -> anyhow::Result<Vec<u8>> {
     }
 }
 
+fn send_metrics_frame<E: StageExecutor>(
+    out_tx: &SyncSender<OutboundMsg>,
+    shared: &Shared,
+    st: &mut ComputeState<E>,
+) -> anyhow::Result<()> {
+    let mem = crate::net::telemetry::sample_memory_pressure();
+    let (rtt_us, jitter_us, bandwidth_bps, loss_ppm, queue_depth) = {
+        let snap = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            (snap.link.rtt.ewma.unwrap_or(snap.link.rtt.last) * 1_000_000.0) as u64,
+            (snap.link.rtt.stddev.unwrap_or(0.0) * 1_000_000.0) as u64,
+            snap.link.bandwidth_bps.unwrap_or(0.0) as u64,
+            snap.link.loss_ppm,
+            snap.link.queue_depth,
+        )
+    };
+    let metrics = crate::net::protocol::NodeMetrics {
+        tokens_per_sec: 0.0,
+        queue_depth,
+        avg_ms_per_layer: 0.0,
+        rss_bytes: mem.rss_bytes.unwrap_or(0),
+        available_bytes: mem.available_bytes.unwrap_or(0),
+        rtt_us,
+        jitter_us,
+        bandwidth_bps,
+        loss_ppm,
+        major_faults: mem.major_faults.unwrap_or(0),
+        minor_faults: mem.minor_faults.unwrap_or(0),
+        mmap_residency_ratio: 0.0,
+        io_stall_ratio: mem.io_stall_ratio.unwrap_or(0.0) as f32,
+    };
+    let frame = Frame::control(
+        CONTROL_REQUEST_ID,
+        st.alloc_control_seq(),
+        ControlMsg::Metrics {
+            node_id: st.cfg.node_id.clone(),
+            model_id: st.assigned_model.clone().unwrap_or_default(),
+            metrics,
+        },
+    )
+    .context("encode metrics frame")?;
+    send_outbound(out_tx, shared, OutboundMsg::Frame(frame)).map_err(|_| anyhow!("outbound queue closed"))
+}
+
 fn send_error_frame<E: StageExecutor>(
     out_tx: &SyncSender<OutboundMsg>,
     shared: &Shared,
@@ -1216,6 +1271,7 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1229,6 +1285,7 @@ mod tests {
             max_frame_len: 64 * 1024 * 1024,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");
@@ -1546,6 +1603,7 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
@@ -1559,6 +1617,7 @@ mod tests {
             max_frame_len: 64 * 1024 * 1024,
             has_ple_table: false,
             model_fingerprints: Vec::new(),
+            caps: crate::net::protocol::NodeWireCaps::default(),
         };
         let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
         let handle = jh.join().expect("join");
