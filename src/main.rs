@@ -488,10 +488,8 @@ impl<'a> DistributedRunner<'a> {
             ple_capable.insert(self.scheduler_node_id.clone());
         }
         if let Some(remote) = self.remote.as_ref() {
-            for p in remote.stats().peers {
-                if p.has_ple_table {
-                    ple_capable.insert(p.node_id);
-                }
+            for node_id in remote.trusted_ple_nodes() {
+                ple_capable.insert(node_id.clone());
             }
         }
         if let Err(e) = rusting_strata::net::partition::validate_ple_assignment(
@@ -8370,6 +8368,10 @@ fn build_distributed_runner<'a>(
             model_id: model_spec.model_id.clone(),
             fingerprint: model_fingerprint.clone(),
         }];
+        hr_cfg.head_local_has_ple_table = cluster
+            .node(node_id)
+            .is_some_and(|n| n.capabilities.has_ple_table)
+            || local_model_has_ple;
         Some(HeadRuntime::connect_with_assignments(
             &cluster,
             hr_cfg,

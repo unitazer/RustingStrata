@@ -935,7 +935,6 @@ fn apply_assignment<E: StageExecutor>(
             range.start,
             range.end
         );
-        clear_active_requests_at_boundary(st)?;
         let factory = st.reload.as_mut().expect("reload factory checked above");
         let mut new_executor = match factory(range.clone()).with_context(|| {
             format!("reload executor for assignment {}..{}", range.start, range.end)
@@ -970,7 +969,9 @@ fn apply_assignment<E: StageExecutor>(
             );
             return Err(err);
         }
-        if let Err(e) = new_executor.reset() {
+        if let Err(e) = new_executor.reset().with_context(|| {
+            format!("reset reloaded executor for assignment {}..{}", range.start, range.end)
+        }) {
             net_dbg!(
                 "repartition reload failure node={} model={} range={}..{} err={e:#}",
                 st.cfg.node_id,
@@ -980,6 +981,7 @@ fn apply_assignment<E: StageExecutor>(
             );
             return Err(e);
         }
+        clear_active_requests_at_boundary(st)?;
         st.executor = new_executor;
         net_dbg!(
             "repartition reload success node={} model={} range={}..{}",
@@ -1846,6 +1848,80 @@ mod tests {
         assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
         let snap = handle.stats();
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 2, end: 4 }));
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_reload_failure_keeps_old_executor_and_requests() {
+        let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let factory: ExecutorReloadFactory<MockExecutor> = Box::new(move |range| {
+            reloads2.fetch_add(1, AtomicOrdering::Relaxed);
+            if range.start == 2 {
+                bail!("mock reload failure");
+            }
+            Ok(MockExecutor::new(range))
+        });
+        let mut cfg = test_cfg("wr-fail");
+        cfg.expected_range = None;
+        let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
+
+        let assign1 = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign1");
+        head.write_frame(&assign1).expect("write assign1");
+        send_activation(&mut head, 10, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+
+        let assign2 = Frame::control(
+            0,
+            2,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 2,
+                range: LayerRange { start: 2, end: 4 },
+            },
+        )
+        .expect("assign2");
+        head.write_frame(&assign2).expect("write assign2");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                msg: ControlMsg::Error { message, .. },
+                ..
+            } = f
+            {
+                assert!(message.contains("mock reload failure"), "{message}");
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected reload failure error");
+
+        send_activation(&mut head, 11, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 11);
+        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        let snap = handle.stats();
+        assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);

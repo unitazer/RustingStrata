@@ -6,7 +6,7 @@ use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange,
 use crate::net::telemetry::{BandwidthEstimator, LinkStats};
 use crate::net::transport::{client_handshake, FramedConnection, HandshakeExpect, HelloParams};
 use anyhow::{anyhow, bail, ensure, Context};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -104,6 +104,8 @@ pub struct HeadRuntimeConfig {
     /// Assignment generation broadcast to workers.
     pub assignment_generation: u64,
     pub model_fingerprints: Vec<ModelFingerprint>,
+    /// Trusted PLE capability for the head node (configured capability or local model PLE table known at runtime).
+    pub head_local_has_ple_table: bool,
 }
 
 impl HeadRuntimeConfig {
@@ -117,6 +119,7 @@ impl HeadRuntimeConfig {
             ping_interval_ms: cluster.transport.ping_interval_ms,
             assignment_generation: 1,
             model_fingerprints: Vec::new(),
+            head_local_has_ple_table: false,
         }
     }
 }
@@ -210,6 +213,7 @@ pub struct HeadRuntime {
     peers: Vec<PeerRuntime>,
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
+    trusted_ple_nodes: BTreeSet<String>,
 }
 
 struct PeerRuntime {
@@ -349,7 +353,7 @@ impl HeadRuntime {
                         link: LinkStats::default(),
                         last_heartbeat_unix_ms: None,
                         outbound_queue_depth: 0,
-                        has_ple_table: pi.has_ple_table || pi.caps.has_ple_table || node.capabilities.has_ple_table,
+                        has_ple_table: node.capabilities.has_ple_table,
                         caps: pi.caps.clone(),
                         memory: crate::net::telemetry::MemoryPressureSample::fallback(),
                         mmap_residency_ratio: None,
@@ -402,6 +406,15 @@ impl HeadRuntime {
                 }
             })
             .unwrap_or((Vec::new(), false));
+        let mut trusted_ple_nodes = BTreeSet::new();
+        for n in &cluster.nodes {
+            if n.capabilities.has_ple_table {
+                trusted_ple_nodes.insert(n.node_id.clone());
+            }
+        }
+        if cfg.head_local_has_ple_table {
+            trusted_ple_nodes.insert(cfg.node_id.clone());
+        }
         Ok(Self {
             stop,
             event_rx: Mutex::new(event_rx),
@@ -412,6 +425,7 @@ impl HeadRuntime {
             peers,
             ple_layers,
             require_rank0_ple,
+            trusted_ple_nodes,
         })
     }
 
@@ -452,16 +466,10 @@ impl HeadRuntime {
     /// requests are in flight or membership changes.
     pub fn apply_assignments(&self, assignments: Vec<Assignment>, generation: u64) -> anyhow::Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
-        let mut ple_capable = std::collections::BTreeSet::new();
-        for p in self.stats().peers {
-            if p.has_ple_table {
-                ple_capable.insert(p.node_id);
-            }
-        }
         crate::net::partition::validate_ple_assignment(
             &assignments,
             &self.ple_layers,
-            &ple_capable,
+            &self.trusted_ple_nodes,
             self.require_rank0_ple,
         )?;
         let (tx, rx) = sync_channel(1);
@@ -524,6 +532,10 @@ impl HeadRuntime {
 
     pub fn stats(&self) -> HeadStatsSnapshot {
         self.stats.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    }
+
+    pub fn trusted_ple_nodes(&self) -> &BTreeSet<String> {
+        &self.trusted_ple_nodes
     }
 
     pub fn shutdown(&self) {
@@ -793,7 +805,7 @@ fn connect_peer(
         link: LinkStats { peer_id: node.node_id.clone(), ..LinkStats::default() },
         last_heartbeat_unix_ms: None,
         outbound_queue_depth: 0,
-        has_ple_table: peer_info.has_ple_table || peer_info.caps.has_ple_table,
+        has_ple_table: node.capabilities.has_ple_table,
         caps: peer_info.caps.clone(),
         memory: crate::net::telemetry::MemoryPressureSample::fallback(),
         mmap_residency_ratio: None,
@@ -2237,6 +2249,16 @@ mod tests {
     }
 
     fn spawn_test_worker(node_id: &str, model_id: &str, range: LayerRange, exec: MockExecutor) -> SpawnedWorker {
+        spawn_test_worker_with_handshake(node_id, model_id, range, exec, false)
+    }
+
+    fn spawn_test_worker_with_handshake(
+        node_id: &str,
+        model_id: &str,
+        range: LayerRange,
+        exec: MockExecutor,
+        advertised_has_ple_table: bool,
+    ) -> SpawnedWorker {
         let listener = bind_listener("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
         let nid = node_id.to_string();
@@ -2248,9 +2270,12 @@ mod tests {
                 node_id: nid.clone(),
                 models: vec![mid.clone()],
                 max_frame_len: 64 * 1024 * 1024,
-                has_ple_table: false,
+                has_ple_table: advertised_has_ple_table,
                 model_fingerprints: Vec::new(),
-            caps: crate::net::protocol::NodeWireCaps::default(),
+                caps: crate::net::protocol::NodeWireCaps {
+                    has_ple_table: advertised_has_ple_table,
+                    ..crate::net::protocol::NodeWireCaps::default()
+                },
             };
             let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())?;
             let mut cfg = WorkerRuntimeConfig::new(nid);
@@ -2656,6 +2681,53 @@ mod tests {
             spawn_worker_with_factory(conn, initial, Some(factory), cfg)
         });
         SpawnedWorker { addr, join: jh }
+    }
+
+    #[test]
+    fn head_runtime_ple_authorization_ignores_inflated_peer_stats() {
+        let w0 = spawn_test_worker(
+            "w0",
+            "m",
+            LayerRange { start: 0, end: 2 },
+            MockExecutor::new(LayerRange { start: 0, end: 2 }),
+        );
+        let w1 = spawn_test_worker_with_handshake(
+            "w1",
+            "m",
+            LayerRange { start: 2, end: 4 },
+            MockExecutor::new(LayerRange { start: 2, end: 4 }),
+            true,
+        );
+        let mut cluster = make_cluster(
+            "m",
+            4,
+            &[
+                ("w0", &w0.addr, LayerRange { start: 0, end: 2 }),
+                ("w1", &w1.addr, LayerRange { start: 2, end: 4 }),
+            ],
+        );
+        cluster.nodes.iter_mut().for_each(|n| {
+            n.capabilities.has_ple_table = false;
+        });
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head"))
+            .expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        assert!(!head.trusted_ple_nodes().contains("w1"));
+        let stats = head.stats();
+        let p1 = stats.peers.iter().find(|p| p.node_id == "w1").expect("w1 peer");
+        assert!(!p1.has_ple_table, "inflated peer stats must not be trusted");
+        let samples = stats.scheduler_samples();
+        let s1 = samples.iter().find(|s| s.node_id == "w1").expect("w1 sample");
+        assert!(!s1.has_ple_table, "scheduler sample must not trust inflated peer PLE");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
     }
 
     #[test]
