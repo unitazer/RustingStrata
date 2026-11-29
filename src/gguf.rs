@@ -228,12 +228,26 @@ impl Gguf {
     pub fn weight_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        for (map, _) in &self.files {
-            hasher.update(&map.0[..]);
+        hasher.update((self.files.len() as u64).to_le_bytes());
+        for (map, data_offset) in &self.files {
+            hasher.update((map.0.len() as u64).to_le_bytes());
+            hasher.update((*data_offset as u64).to_le_bytes());
+        }
+        hasher.update((self.tensors.len() as u64).to_le_bytes());
+        for (name, t) in &self.tensors {
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((t.dims.len() as u64).to_le_bytes());
+            for d in &t.dims {
+                hasher.update(d.to_le_bytes());
+            }
+            hasher.update(t.ty.to_le_bytes());
+            hasher.update(t.offset.to_le_bytes());
+            hasher.update((t.file as u64).to_le_bytes());
         }
         let digest = hasher.finalize();
-        let mut out = String::with_capacity(7 + digest.len() * 2);
-        out.push_str("sha256:");
+        let mut out = String::with_capacity("manifest-sha256:".len() + digest.len() * 2);
+        out.push_str("manifest-sha256:");
         for b in digest {
             use std::fmt::Write;
             let _ = write!(out, "{b:02x}");
