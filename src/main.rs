@@ -360,6 +360,7 @@ struct DistributedRunner<'a> {
     local_storage_backed: bool,
     local_storage_tier: rusting_strata::net::config::StorageTier,
     pending_events: Vec<rusting_strata::net::head::HeadEvent>,
+    fatal_error: Option<String>,
 }
 
 fn alloc_monotonic_request_id(counter: &mut u64, active: &mut u64) -> u64 {
@@ -372,6 +373,28 @@ fn alloc_monotonic_request_id(counter: &mut u64, active: &mut u64) -> u64 {
 impl<'a> DistributedRunner<'a> {
     fn next_request_id(&mut self) -> u64 {
         alloc_monotonic_request_id(&mut self.request_id_alloc, &mut self.request_id)
+    }
+
+    fn ensure_usable(&self) -> anyhow::Result<()> {
+        Self::ensure_usable_state(&self.fatal_error)
+    }
+
+    fn ensure_usable_state(fatal_error: &Option<String>) -> anyhow::Result<()> {
+        if let Some(reason) = fatal_error {
+            anyhow::bail!("distributed runner is unusable after fatal local executor failure: {reason}");
+        }
+        Ok(())
+    }
+
+    fn poison(&mut self, reason: impl Into<String>) {
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(reason.into());
+        }
+        self.request_id = 0;
+        self.pos = 0;
+        self.seq = 0;
+        self.next_seq = 1;
+        self.pending_events.clear();
     }
 
     fn evaluate_scheduler_boundary(&mut self, request_id: u64) -> anyhow::Result<()> {
@@ -773,7 +796,11 @@ impl<'a> DistributedRunner<'a> {
                 }
             }
         }
-        let _ = self.local.reset();
+        if let Err(e) = self.local.reset() {
+            self.pending_events = kept;
+            self.poison(format!("{reason}; local executor reset failed: {e:#}"));
+            return;
+        }
         self.pending_events = kept;
         self.pos = 0;
         self.seq = 0;
@@ -782,6 +809,7 @@ impl<'a> DistributedRunner<'a> {
     }
 
     fn begin(&mut self) -> anyhow::Result<u64> {
+        self.ensure_usable()?;
         let old_rid = self.request_id;
         let rid = self.next_request_id();
         self.pos = 0;
@@ -797,19 +825,32 @@ impl<'a> DistributedRunner<'a> {
             while remote.try_recv_event().ok().flatten().is_some() {}
         }
         if let Err(e) = self.evaluate_scheduler_boundary(rid) {
-            let _ = self.local.reset();
+            if let Err(reset_err) = self.local.reset() {
+                self.poison(format!(
+                    "distributed scheduler boundary apply failed: {e:#}; local executor reset failed: {reset_err:#}"
+                ));
+                return Err(anyhow::anyhow!(
+                    "distributed scheduler boundary apply failed: {e:#}; local executor reset failed: {reset_err:#}"
+                ));
+            }
             self.request_id = 0;
             return Err(e.context("distributed scheduler boundary apply failed"));
         }
-        if let Err(e) = self.local.reset().context("local reset at begin") {
-            let _ = self.local.reset();
-            self.request_id = 0;
-            return Err(e);
+        if let Err(e) = self.local.reset() {
+            self.poison(format!("local reset at begin failed: {e:#}"));
+            return Err(anyhow::anyhow!("local reset at begin failed: {e:#}"));
         }
-        if let Err(e) = self.local.begin_request(rid).context("local begin_request") {
-            let _ = self.local.reset();
+        if let Err(e) = self.local.begin_request(rid) {
+            if let Err(reset_err) = self.local.reset() {
+                self.poison(format!(
+                    "local begin_request failed: {e:#}; local executor reset failed: {reset_err:#}"
+                ));
+                return Err(anyhow::anyhow!(
+                    "local begin_request failed: {e:#}; local executor reset failed: {reset_err:#}"
+                ));
+            }
             self.request_id = 0;
-            return Err(e);
+            return Err(e.context("local begin_request"));
         }
         Ok(rid)
     }
@@ -1005,6 +1046,7 @@ impl<'a> DistributedRunner<'a> {
     }
 
     fn prefill_tokens(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.ensure_usable()?;
         anyhow::ensure!(!tokens.is_empty(), "empty prompt");
         let rid = self.begin()?;
         let batch = self.boundary_for_tokens(rid, 0, 0, tokens);
@@ -1016,6 +1058,7 @@ impl<'a> DistributedRunner<'a> {
     }
 
     fn step_token(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.ensure_usable()?;
         let rid = self.request_id;
         anyhow::ensure!(rid != 0, "distributed step before prefill");
         let seq = self.seq;
@@ -1131,6 +1174,7 @@ impl Runner<'_> {
             }
             Runner::Gpu(g) => g.reset(),
             Runner::Distributed(d) => {
+                d.ensure_usable()?;
                 d.pending_events.clear();
                 if let Some(remote) = &d.remote {
                     let _ = remote.cancel(d.request_id, Some("reset".into()));
@@ -1141,8 +1185,8 @@ impl Runner<'_> {
                 d.next_seq = 1;
                 d.request_id = 0;
                 if let Err(e) = d.local.reset() {
-                    let _ = d.local.reset();
-                    return Err(e);
+                    d.poison(format!("local executor reset failed: {e:#}"));
+                    return Err(anyhow::anyhow!("local executor reset failed: {e:#}"));
                 }
                 Ok(())
             }
@@ -8492,6 +8536,7 @@ fn build_distributed_runner<'a>(
             || node.capabilities.storage_tier.is_storage_backed(),
         local_storage_tier: node.capabilities.storage_tier,
         pending_events: Vec::new(),
+        fatal_error: None,
     })
 }
 
@@ -11005,5 +11050,15 @@ mod distributed_runner_tests {
         active = 0;
         let r4 = alloc_monotonic_request_id(&mut counter, &mut active);
         assert!(r4 > r3, "request id reused after reset: {r4} <= {r3}");
+    }
+
+    #[test]
+    fn distributed_runner_poisoned_state_is_unusable() {
+        DistributedRunner::ensure_usable_state(&None).expect("clean runner should be usable");
+        let err = DistributedRunner::ensure_usable_state(&Some("local executor reset failed: boom".into()))
+            .expect_err("poisoned runner should be unusable");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unusable"), "{msg}");
+        assert!(msg.contains("local executor reset failed: boom"), "{msg}");
     }
 }
