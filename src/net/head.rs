@@ -996,12 +996,47 @@ fn handle_submit(
         let _ = st.event_tx.try_send(HeadEvent::Cancelled { request_id: batch.request_id, reason: Some("cancelled".into()) });
         return Ok(());
     }
-    ensure!(!st.ordered_nodes.is_empty(), "no worker ranks configured");
-    let entry = if let Some(e) = active.get_mut(&batch.request_id) {
-        ensure!(batch.seq == e.next_seq, "request {} seq mismatch: expected {}, got {}", batch.request_id, e.next_seq, batch.seq);
-        e
+    if st.ordered_nodes.is_empty() {
+        let _ = st.event_tx.try_send(HeadEvent::Error {
+            request_id: batch.request_id,
+            code: 503,
+            message: "no worker ranks configured".to_string(),
+        });
+        return Ok(());
+    }
+    if let Some(existing) = active.get(&batch.request_id) {
+        let expected_seq = existing.next_seq;
+        let done = existing.done;
+        if batch.seq != expected_seq {
+            active.remove(&batch.request_id);
+            let _ = st.event_tx.try_send(HeadEvent::Error {
+                request_id: batch.request_id,
+                code: 400,
+                message: format!(
+                    "request {} seq mismatch: expected {}, got {}",
+                    batch.request_id, expected_seq, batch.seq
+                ),
+            });
+            return Ok(());
+        }
+        if done {
+            active.remove(&batch.request_id);
+            let _ = st.event_tx.try_send(HeadEvent::Error {
+                request_id: batch.request_id,
+                code: 409,
+                message: format!("request {} already completed", batch.request_id),
+            });
+            return Ok(());
+        }
     } else {
-        ensure!(active.len() < st.max_active_requests, "max active requests exceeded");
+        if active.len() >= st.max_active_requests {
+            let _ = st.event_tx.try_send(HeadEvent::Error {
+                request_id: batch.request_id,
+                code: 429,
+                message: "max active requests exceeded".to_string(),
+            });
+            return Ok(());
+        }
         active.insert(
             batch.request_id,
             ActiveRequest {
@@ -1010,10 +1045,6 @@ fn handle_submit(
                 done: false,
             },
         );
-        active.get_mut(&batch.request_id).unwrap()
-    };
-    if entry.done {
-        bail!("request {} already completed", batch.request_id);
     }
 
     let rank0 = st.ordered_nodes[0].clone();
@@ -1071,7 +1102,7 @@ fn handle_submit(
 
 fn handle_apply_assignments(
     st: &mut RouterState,
-    active: &HashMap<u64, ActiveRequest>,
+    active: &mut HashMap<u64, ActiveRequest>,
     rank_by_node: &mut HashMap<String, usize>,
     assignments: Vec<Assignment>,
     generation: u64,
@@ -1096,6 +1127,7 @@ fn handle_apply_assignments(
             "dynamic membership changes are not supported"
         );
 
+        let mut applied_nodes = Vec::new();
         for a in &assignments {
             let frame = Frame::control(
                 CONTROL_REQUEST_ID,
@@ -1114,7 +1146,7 @@ fn handle_apply_assignments(
                 .peer_senders
                 .get(&a.node_id)
                 .ok_or_else(|| anyhow!("missing sender for node {}", a.node_id))?;
-            send_peer_frame(
+            if let Err(e) = send_peer_frame(
                 &sender.tx,
                 &sender.outbound_depth,
                 &st.stats,
@@ -1122,7 +1154,28 @@ fn handle_apply_assignments(
                 frame,
                 &st.stop,
             )
-            .with_context(|| format!("send reassignment to {}", a.node_id))?;
+            .with_context(|| format!("send reassignment to {}", a.node_id))
+            {
+                let reason = format!(
+                    "assignment broadcast failed after partial apply (applied to {:?}): {e:#}",
+                    applied_nodes
+                );
+                for node_id in st.peer_senders.keys().cloned().collect::<Vec<_>>() {
+                    mark_peer_disconnected(st, &node_id, &reason);
+                }
+                let ids: Vec<u64> = active.keys().copied().collect();
+                for request_id in ids {
+                    active.remove(&request_id);
+                    let _ = st.event_tx.try_send(HeadEvent::Error {
+                        request_id,
+                        code: 502,
+                        message: reason.clone(),
+                    });
+                }
+                st.stop.store(true, Ordering::Relaxed);
+                bail!(reason);
+            }
+            applied_nodes.push(a.node_id.clone());
             net_dbg!(
                 "assignment sent peer={} model={} generation={} range={}..{}",
                 a.node_id,
@@ -2143,6 +2196,133 @@ mod tests {
         }
         assert!(saw_error, "expected error for request after peer failure");
         assert!(!head.stats().peers.is_empty(), "router should still be alive");
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        let _ = wh0.join();
+    }
+
+    #[test]
+    fn head_submit_validation_errors_do_not_kill_router() {
+        let mut exec0 = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        exec0.decode_delay_ms = 100;
+        let w0 = spawn_test_worker("w0", "m", LayerRange { start: 0, end: 2 }, exec0);
+        let w1 = spawn_test_worker("w1", "m", LayerRange { start: 2, end: 4 }, MockExecutor::new(LayerRange { start: 2, end: 4 }));
+        let cluster = make_cluster("m", 4, &[("w0", &w0.addr, LayerRange { start: 0, end: 2 }), ("w1", &w1.addr, LayerRange { start: 2, end: 4 })]);
+        let mut cfg = HeadRuntimeConfig::from_cluster(&cluster, "head");
+        cfg.max_active_requests = 1;
+        let head = HeadRuntime::connect(&cluster, cfg).expect("connect");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        let submit_with_retry = |h: &HeadRuntime, b: BoundaryBatch| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match h.submit(b.clone()) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if Instant::now() >= deadline {
+                            panic!("submit failed: {e:#}");
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        };
+
+        let batch1 = BoundaryBatch::hidden(10, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        submit_with_retry(&head, batch1);
+
+        let batch_backpressure = BoundaryBatch::hidden(11, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        submit_with_retry(&head, batch_backpressure);
+
+        let batch_seq_mismatch = BoundaryBatch::hidden(10, 7, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        submit_with_retry(&head, batch_seq_mismatch);
+
+        let mut saw_seq_mismatch = false;
+        let mut saw_backpressure = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_seq_mismatch && saw_backpressure) {
+            if let Some(ev) = head.recv_event_timeout(Duration::from_millis(50)).expect("recv") {
+                match ev {
+                    HeadEvent::Error { request_id: 10, code, .. } if code == 400 => saw_seq_mismatch = true,
+                    HeadEvent::Error { request_id: 11, code, .. } if code == 429 => saw_backpressure = true,
+                    HeadEvent::Terminal { request_id: 10, .. } => {}
+                    HeadEvent::Cancelled { request_id: 10, .. } => {}
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_seq_mismatch, "expected seq mismatch error");
+        assert!(saw_backpressure, "expected backpressure error");
+
+        let batch2 = BoundaryBatch::hidden(12, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.1, 0.2, 0.3, 0.4]);
+        submit_with_retry(&head, batch2);
+        let out = recv_terminal(&head, 12);
+        assert_eq!(out.request_id, 12);
+        assert_eq!(out.layer_end, 4);
+
+        head.shutdown();
+        let _ = head.join();
+        wh0.shutdown();
+        wh1.shutdown();
+        let _ = wh0.join();
+        let _ = wh1.join();
+    }
+
+    #[test]
+    fn head_apply_assignments_failure_forces_failed_state() {
+        let w0 = spawn_test_worker_reloadable("w0", "m", LayerRange { start: 0, end: 2 });
+        let w1 = spawn_test_worker_reloadable("w1", "m", LayerRange { start: 2, end: 4 });
+        let cluster = make_cluster(
+            "m",
+            4,
+            &[
+                ("w0", &w0.addr, LayerRange { start: 0, end: 2 }),
+                ("w1", &w1.addr, LayerRange { start: 2, end: 4 }),
+            ],
+        );
+        let head = HeadRuntime::connect(&cluster, HeadRuntimeConfig::from_cluster(&cluster, "head"))
+            .expect("connect head");
+        let wh0 = w0.join.join().expect("join w0").expect("worker0");
+        let wh1 = w1.join.join().expect("join w1").expect("worker1");
+
+        wh1.shutdown();
+        let _ = wh1.join();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let stats = head.stats();
+            if stats.peers.iter().any(|p| p.node_id == "w1" && !p.connected) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let err = head
+            .apply_assignments(
+                vec![
+                    crate::net::partition::Assignment {
+                        node_id: "w0".to_string(),
+                        rank: 0,
+                        layers: 0..1,
+                    },
+                    crate::net::partition::Assignment {
+                        node_id: "w1".to_string(),
+                        rank: 1,
+                        layers: 1..4,
+                    },
+                ],
+                2,
+            )
+            .expect_err("apply should fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("assignment broadcast failed") || msg.contains("send reassignment"), "{msg}");
+
+        let batch = BoundaryBatch::hidden(99, 0, 1, 0, 4, LayerRange { start: 0, end: 0 }, vec![0.0; 4]);
+        let submit_err = head.submit(batch).err();
+        assert!(submit_err.is_some() || head.recv_event_timeout(Duration::from_millis(200)).ok().flatten().is_some());
 
         head.shutdown();
         let _ = head.join();

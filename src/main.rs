@@ -732,11 +732,19 @@ impl<'a> DistributedRunner<'a> {
     }
 
     fn begin(&mut self) -> anyhow::Result<u64> {
+        let old_rid = self.request_id;
         let rid = self.next_request_id();
         self.pos = 0;
         self.seq = 0;
         self.next_seq = 1;
         self.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.pending_events.clear();
+        if let Some(remote) = self.remote.as_ref() {
+            if old_rid != 0 {
+                let _ = remote.cancel(old_rid, Some("superseded".into()));
+            }
+            while remote.try_recv_event().ok().flatten().is_some() {}
+        }
         self.evaluate_scheduler_boundary(rid);
         self.local.reset()?;
         self.local.begin_request(rid)?;
@@ -803,6 +811,15 @@ impl<'a> DistributedRunner<'a> {
             .context("submit to remote head runtime")?;
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut pending = std::mem::take(&mut self.pending_events);
+        pending.retain(|ev| match ev {
+            rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
+            | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+            | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+        });
+        if pending.len() > 128 {
+            let keep = pending.len() - 128;
+            pending.drain(0..keep);
+        }
         loop {
             if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 if rusting_strata::net::debug::enabled() {
@@ -862,7 +879,14 @@ impl<'a> DistributedRunner<'a> {
                     | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
                 };
                 if !is_match {
-                    pending.push(ev);
+                    let ev_request_id = match &ev {
+                        rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
+                        | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
+                        | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id,
+                    };
+                    if ev_request_id == out.request_id && pending.len() < 128 {
+                        pending.push(ev);
+                    }
                     continue;
                 }
                 ev
@@ -1024,8 +1048,10 @@ impl Runner<'_> {
             }
             Runner::Gpu(g) => g.reset(),
             Runner::Distributed(d) => {
+                d.pending_events.clear();
                 if let Some(remote) = &d.remote {
                     let _ = remote.cancel(d.request_id, Some("reset".into()));
+                    while remote.try_recv_event().ok().flatten().is_some() {}
                 }
                 d.pos = 0;
                 d.seq = 0;
