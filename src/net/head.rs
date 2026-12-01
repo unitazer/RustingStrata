@@ -467,6 +467,8 @@ impl HeadRuntime {
         let head_local_end = Arc::new(std::sync::atomic::AtomicU32::new(head_local_end_val));
         let head_local_for_router = head_local_end.clone();
         drop(inbound_tx);
+        let assignment_reservations = Arc::new(Mutex::new(HashMap::new()));
+        let assignment_reservations_for_router = assignment_reservations.clone();
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
             .spawn(move || {
@@ -496,6 +498,7 @@ impl HeadRuntime {
                     ple_layers: router_cfg.ple_layers.clone(),
                     require_rank0_ple: router_cfg.require_rank0_ple,
                     rollback_snapshots: HashMap::new(),
+                    assignment_reservations: assignment_reservations_for_router,
                 })
             })
             .context("spawn head router thread")?;
@@ -512,7 +515,7 @@ impl HeadRuntime {
             trusted_ple_nodes,
             model_fingerprints: cfg.model_fingerprints.clone(),
             head_local_end,
-            assignment_reservations: Arc::new(Mutex::new(HashMap::new())),
+            assignment_reservations,
         })
     }
 
@@ -1333,6 +1336,7 @@ struct RouterState {
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
     rollback_snapshots: HashMap<u64, ActiveRequest>,
+    assignment_reservations: Arc<Mutex<HashMap<String, (Assignment, String, String, std::time::Instant)>>>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1902,6 +1906,16 @@ fn handle_add_peer(
             let overlap = a.start < r.end && r.start < a.end;
             ensure!(!overlap, "assignment overlaps pending add for {nid}");
         }
+        {
+            let mut res = st.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            res.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+            for (nid, (a, _, _, _)) in res.iter() {
+                if nid == &node.node_id { continue; }
+                let overlap = assignment.layers.start < a.layers.end && a.layers.start < assignment.layers.end;
+                ensure!(!overlap, "assignment overlaps active reservation for {nid}");
+            }
+        }
         for (nid, ps) in &st.peer_senders {
             if nid == &node.node_id { continue; }
             let a = &assignment.layers;
@@ -2088,6 +2102,16 @@ fn handle_add_peer_ready(
             let a = &assignment.layers;
             let overlap = a.start < r.end && r.start < a.end;
             ensure!(!overlap, "stale add overlaps pending add for {nid}");
+        }
+        {
+            let mut res = st.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            res.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+            for (nid, (a, _, _, _)) in res.iter() {
+                if nid == &node.node_id { continue; }
+                let overlap = assignment.layers.start < a.layers.end && a.layers.start < assignment.layers.end;
+                ensure!(!overlap, "stale add overlaps active reservation for {nid}");
+            }
         }
         let needs_ple = (st.require_rank0_ple && assignment.layers.start == 0)
             || st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);

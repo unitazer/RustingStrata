@@ -502,7 +502,7 @@ pub(crate) fn run_worker(
         || std::path::Path::new("/dev/nvidia0").exists()
         || std::path::Path::new("/dev/nvidiactl").exists()
         || std::path::Path::new("/dev/kfd").exists();
-    let local_caps = rusting_strata::net::protocol::NodeWireCaps {
+    let mut local_caps = rusting_strata::net::protocol::NodeWireCaps {
         has_gpu: detected_gpu,
         gpu_name: node.capabilities.gpu_name.clone(),
         gpu_vram_bytes: node.capabilities.gpu_vram_bytes,
@@ -519,7 +519,7 @@ pub(crate) fn run_worker(
         storage_bytes: node.memory.storage_bytes,
         supports_rollback: !(want_gpu || node.capabilities.gpu_executor || detected_gpu),
     };
-    let local_hello = HelloParams {
+    let mut local_hello = HelloParams {
         node_id: node_id.clone(),
         models: rt_cfg.allowed_models.clone(),
         max_frame_len: cluster.transport.max_frame_len,
@@ -528,7 +528,7 @@ pub(crate) fn run_worker(
             model_id: model_spec.model_id.clone(),
             fingerprint: model_fingerprint.clone(),
         }],
-        caps: local_caps,
+        caps: local_caps.clone(),
     };
     let hs_expect = HandshakeExpect {
         expected_protocol: 0,
@@ -742,6 +742,11 @@ pub(crate) fn run_worker(
     if range.end == total_layers && m.cfg.n_nextn > 0 {
         exec.set_mtp_draft_n(4);
     }
+    local_caps.cpu_executor = true;
+    local_caps.gpu_executor = false;
+    local_caps.supports_rollback = true;
+    local_hello.caps = local_caps.clone();
+    local_hello.has_ple_table = local_caps.has_ple_table;
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
     let reload_mem_budget = mem_budget;
