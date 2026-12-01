@@ -919,11 +919,12 @@ fn handle_control<E: StageExecutor>(
             if st.retired.contains(&request_id) || !st.active_requests.contains_key(&request_id) {
                 return Ok(());
             }
-            if let Some(entry) = st.active_requests.get(&request_id).cloned() {
-                st.rollback_requests.insert(request_id, entry);
-            }
+            let entry = st.active_requests.get(&request_id).cloned();
             let ex = st.executor_mut(request_id)?;
             ex.save_rollback()?;
+            if let Some(entry) = entry {
+                st.rollback_requests.insert(request_id, entry);
+            }
             Ok(())
         }
         ControlMsg::RestoreRollback { request_id } => {
