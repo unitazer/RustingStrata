@@ -240,6 +240,147 @@ pub(crate) fn maybe_handle_worker_remote_shutdown(
 }
 
 
+fn worker_post_json(url: &str, body: &serde_json::Value, worker_key: Option<&str>) -> anyhow::Result<(u16, serde_json::Value)> {
+    let s = serde_json::to_string(body)?;
+    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    if let Some(k) = worker_key { req = req.header("X-Worker-Key", k); }
+    let mut resp = req.send(s.as_bytes()).map_err(|e| anyhow::anyhow!("POST {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let txt = resp.body_mut().read_to_string().unwrap_or_default();
+    let v = serde_json::from_str(&txt).unwrap_or_else(|_| serde_json::json!({"raw": txt}));
+    Ok((status, v))
+}
+
+fn worker_resp_message(v: &serde_json::Value) -> String {
+    v["error"]["message"].as_str()
+        .or_else(|| v["message"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn worker_auto_should_reregister(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("reservation missing") || m.contains("re-register") || m.contains("reregister")
+}
+
+fn worker_auto_retryable(status: u16, msg: &str) -> bool {
+    if status == 401 || status == 403 { return false; }
+    let m = msg.to_ascii_lowercase();
+    if m.contains("fingerprint mismatch") || (m.contains("ple") && m.contains("lacks required")) || m.contains("bad auth") {
+        return false;
+    }
+    if status == 400 { return false; }
+    if status == 409 || status == 503 || status == 429 { return true; }
+    m.contains("already in progress") || m.contains("retry") || m.contains("active request boundary")
+}
+
+fn worker_auto_register(
+    head_url: &str,
+    advertise_addr: &str,
+    node_id: &str,
+    model_fingerprint: &str,
+    has_gpu: bool,
+    has_ple_table: bool,
+    worker_key: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let register_url = format!("{}/api/worker/register", head_url.trim_end_matches('/'));
+    let mut attempt = 0u32;
+    loop {
+        let reg_body = serde_json::json!({
+            "node_id": node_id,
+            "addr": advertise_addr,
+            "model_fingerprint": model_fingerprint,
+            "caps": { "cpu_executor": true, "has_gpu": has_gpu, "has_ple_table": has_ple_table },
+        });
+        let (status, v) = worker_post_json(&register_url, &reg_body, worker_key)?;
+        let ok = status >= 200 && status < 300 && v["ok"].as_bool() == Some(true);
+        if ok { return Ok(v); }
+        let msg = worker_resp_message(&v);
+        if worker_auto_retryable(status, &msg) {
+            attempt += 1;
+            if attempt > 120 {
+                anyhow::bail!("worker register rejected after retries (status {status}): {v}");
+            }
+            let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
+            say!("worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms");
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            continue;
+        }
+        anyhow::bail!("worker register rejected (status {status}): {v}");
+    }
+}
+
+fn worker_auto_ready_with_retry(
+    head_url: &str,
+    advertise_addr: &str,
+    node_id: &str,
+    model_fingerprint: &str,
+    has_gpu: bool,
+    has_ple_table: bool,
+    worker_key: Option<&str>,
+    loaded_range: rusting_strata::net::protocol::LayerRange,
+    accept_stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    accepted_rx: &std::sync::mpsc::Receiver<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>,
+) -> anyhow::Result<()> {
+    let ready_url = format!("{}/api/worker/ready", head_url.trim_end_matches('/'));
+    let mut attempt = 0u32;
+    loop {
+        let ready_body = serde_json::json!({
+            "node_id": node_id,
+            "addr": advertise_addr,
+            "model_fingerprint": model_fingerprint,
+            "loaded_start": loaded_range.start,
+            "loaded_end": loaded_range.end,
+            "caps": { "cpu_executor": true, "has_gpu": has_gpu, "has_ple_table": has_ple_table },
+        });
+        let (status, resp) = worker_post_json(&ready_url, &ready_body, worker_key)?;
+        let ok = status >= 200 && status < 300 && resp["ok"].as_bool() == Some(true);
+        if ok {
+            let ra = &resp["assignment"];
+            let ready_range = rusting_strata::net::protocol::LayerRange {
+                start: ra["start"].as_u64().unwrap_or(loaded_range.start as u64) as u32,
+                end: ra["end"].as_u64().unwrap_or(loaded_range.end as u64) as u32,
+            };
+            if ready_range.start != loaded_range.start || ready_range.end != loaded_range.end {
+                accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    drop(conn);
+                    say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
+                }
+                anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, loaded_range.start, loaded_range.end);
+            }
+            say!("worker auto-discovery: ready with {head_url}");
+            return Ok(());
+        }
+        let msg = worker_resp_message(&resp);
+        if worker_auto_should_reregister(&msg) {
+            let reg = worker_auto_register(head_url, advertise_addr, node_id, model_fingerprint, has_gpu, has_ple_table, worker_key)?;
+            let a = &reg["assignment"];
+            let new_start = a["start"].as_u64().unwrap_or(loaded_range.start as u64) as u32;
+            let new_end = a["end"].as_u64().unwrap_or(loaded_range.end as u64) as u32;
+            if new_start != loaded_range.start || new_end != loaded_range.end {
+                anyhow::bail!("worker auto-discovery: re-register assigned {}..{} but loaded range is {}..{}; restart worker to load new range", new_start, new_end, loaded_range.start, loaded_range.end);
+            }
+            say!("worker auto-discovery: re-registered, retrying ready");
+            // retry ready immediately
+            continue;
+        }
+        if worker_auto_retryable(status, &msg) {
+            attempt += 1;
+            if attempt > 120 {
+                anyhow::bail!("worker ready rejected after retries (status {status}): {resp}");
+            }
+            let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
+            say!("worker auto-discovery: ready retryable status {status}: {msg}; retry in {backoff_ms}ms");
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            continue;
+        }
+        anyhow::bail!("worker ready rejected (status {status}): {resp}");
+    }
+}
+
 fn worker_advertise_addr(bind_addr: &str, listen_addr: &str, head_url: &str) -> String {
     let bind_host = bind_addr.rsplit(':').next_back().unwrap_or("");
     let is_wildcard = bind_addr.starts_with("0.0.0.0:") || bind_addr.starts_with("[::]:") || bind_addr == "0.0.0.0" || bind_addr == "[::]";
@@ -318,24 +459,33 @@ pub(crate) fn run_worker(
         let advertise_addr = worker_advertise_addr(&addr, &listen_addr, &head_url);
         auto_head_url = Some(head_url.clone());
         auto_advertise_addr = Some(advertise_addr.clone());
-        let reg_body = serde_json::json!({
-            "node_id": node_id,
-            "addr": advertise_addr,
-            "model_fingerprint": model_fingerprint,
-            "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") },
-        });
-        let resp: serde_json::Value = {
-            let s = serde_json::to_string(&reg_body)?;
-            let mut req = ureq::post(&register_url).header("Content-Type","application/json");
-            if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
-            let r = req.send(s.as_bytes())
-                .map_err(|e| anyhow::anyhow!("worker register failed: {e}"))?;
-            let mut body = r.into_body();
-            let txt = body.read_to_string().map_err(|e| anyhow::anyhow!("worker register response: {e}"))?;
-            serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker register json: {e}"))?
-        };
-        if resp["ok"].as_bool() != Some(true) {
-            anyhow::bail!("worker register rejected: {}", resp);
+        let mut resp: serde_json::Value;
+        let mut reg_attempt = 0u32;
+        loop {
+            let reg_body = serde_json::json!({
+                "node_id": node_id,
+                "addr": advertise_addr,
+                "model_fingerprint": model_fingerprint,
+                "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") },
+            });
+            let (status, v) = worker_post_json(&register_url, &reg_body, worker_key.as_deref())?;
+            let ok = status >= 200 && status < 300 && v["ok"].as_bool() == Some(true);
+            if ok {
+                resp = v;
+                break;
+            }
+            let msg = worker_resp_message(&v);
+            if worker_auto_retryable(status, &msg) {
+                reg_attempt += 1;
+                if reg_attempt > 120 {
+                    anyhow::bail!("worker register rejected after retries (status {status}): {}", v);
+                }
+                let backoff_ms = (500u64 * reg_attempt.min(10) as u64).min(5000);
+                say!("worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms");
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                continue;
+            }
+            anyhow::bail!("worker register rejected (status {status}): {}", v);
         }
         let model_id_resp = resp["model_id"].as_str().unwrap_or("model").to_string();
         let total_layers_resp = resp["total_layers"].as_u64().unwrap_or(cfg_model.n_layer as u64) as u32;
@@ -668,35 +818,7 @@ pub(crate) fn run_worker(
                 say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
             }
             if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
-                let ready_url = format!("{}/api/worker/ready", hurl.trim_end_matches('/'));
-                let ready_body = serde_json::json!({
-                    "node_id": node_id,
-                    "addr": aaddr,
-                    "model_fingerprint": model_fingerprint,
-                    "loaded_start": range.start,
-                    "loaded_end": range.end,
-                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
-                });
-                let s = serde_json::to_string(&ready_body)?;
-                let mut req = ureq::post(&ready_url).header("Content-Type","application/json");
-                if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
-                let r = req.send(s.as_bytes())
-                    .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
-                let mut rb = r.into_body();
-                let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
-                let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
-                if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
-                let ra = &resp["assignment"];
-                let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
-                if ready_range.start != range.start || ready_range.end != range.end {
-                    accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                        drop(conn);
-                        say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
-                    }
-                    anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
-                }
-                say!("worker auto-discovery: ready with {hurl}");
+                worker_auto_ready_with_retry(hurl, aaddr, &node_id, &model_fingerprint, engine.gpu, local_has_ple_table, worker_key.as_deref(), range, &accept_stop, &accepted_rx)?;
             }
             let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
             say!("worker: accepted connection from {peer_addr}");
@@ -794,35 +916,7 @@ pub(crate) fn run_worker(
         say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
     }
             if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
-                let ready_url = format!("{}/api/worker/ready", hurl.trim_end_matches('/'));
-                let ready_body = serde_json::json!({
-                    "node_id": node_id,
-                    "addr": aaddr,
-                    "model_fingerprint": model_fingerprint,
-                    "loaded_start": range.start,
-                    "loaded_end": range.end,
-                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
-                });
-                let s = serde_json::to_string(&ready_body)?;
-                let mut req = ureq::post(&ready_url).header("Content-Type","application/json");
-                if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
-                let r = req.send(s.as_bytes())
-                    .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
-                let mut rb = r.into_body();
-                let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
-                let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
-                if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
-                let ra = &resp["assignment"];
-                let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
-                if ready_range.start != range.start || ready_range.end != range.end {
-                    accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                        drop(conn);
-                        say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
-                    }
-                    anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
-                }
-                say!("worker auto-discovery: ready with {hurl}");
+                worker_auto_ready_with_retry(hurl, aaddr, &node_id, &model_fingerprint, engine.gpu, local_has_ple_table, worker_key.as_deref(), range, &accept_stop, &accepted_rx)?;
             }
     let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
     say!("worker: accepted connection from {peer_addr}");
