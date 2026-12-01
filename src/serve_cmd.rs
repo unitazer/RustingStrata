@@ -744,12 +744,18 @@ impl Serving {
                         break;
                     }
                     if pool.lock().unwrap().is_empty() {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            say!("distributed slot pool exhausted with no active requests");
+                            *next_res.lock().unwrap() = Some(Next::Stop);
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(10));
-                                continue;
+                        continue;
                     }
                     break;
                 }
                 if let Some(n) = next_res.lock().unwrap().take() {
+                    *self.parked.lock().unwrap() = Some((c, q, i, hold));
                     break n;
                 }
                 let runner = { pool.lock().unwrap().pop() };
@@ -779,8 +785,26 @@ impl Serving {
                     if let Some((p, w)) = local_next {
                         *next_c.lock().unwrap() = Some(Next::Load(p, w));
                     }
-                    if let Runner::Distributed(d) = l2.r {
-                        pool_c.lock().unwrap().push(d);
+                    if let Runner::Distributed(mut d) = l2.r {
+                        if let Some(reason) = d.fatal_error.clone() {
+                            say!("distributed slot {i}: dropping poisoned runner: {reason}");
+                            let replacement = {
+                                let mut p = pool_c.lock().unwrap();
+                                if let Some(src) = p.iter_mut().find(|r| r.fatal_error.is_none() && r.local_reload.is_some()) {
+                                    match src.fork_request_runner() {
+                                        Ok(r) => Some(r),
+                                        Err(e) => { say!("distributed slot {i}: replacement fork failed: {e:#}"); None }
+                                    }
+                                } else { None }
+                            };
+                            if let Some(r) = replacement {
+                                pool_c.lock().unwrap().push(Box::new(r));
+                            } else {
+                                say!("distributed slot {i}: no healthy replacement runner available; capacity reduced");
+                            }
+                        } else {
+                            pool_c.lock().unwrap().push(d);
+                        }
                     }
                     active_c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     serving.waiting.fetch_sub(1, Relaxed);
