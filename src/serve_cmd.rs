@@ -2293,7 +2293,7 @@ pub(crate) fn handle(
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
-            if assignment.layers.start != connected_prefix_end && assignment.layers.start != head_local_end {
+            if assignment.layers.start != connected_prefix_end {
                 hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));
             }

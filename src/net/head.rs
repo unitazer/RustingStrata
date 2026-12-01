@@ -236,6 +236,7 @@ pub struct HeadRuntime {
 }
 
 struct PeerRuntime {
+    node_id: String,
     stop: Arc<AtomicBool>,
     rx: Option<JoinHandle<anyhow::Result<()>>>,
     tx: Option<JoinHandle<anyhow::Result<()>>>,
@@ -1116,6 +1117,7 @@ fn connect_peer(
 
     Ok(ConnectedPeer {
         runtime: PeerRuntime {
+            node_id: node.node_id.clone(),
             stop,
             rx: Some(rx),
             tx: Some(tx),
@@ -1911,6 +1913,23 @@ fn handle_add_peer(
         st.peer_senders.remove(&node.node_id);
         st.ordered_nodes.retain(|n| n != &node.node_id);
         *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        let old_runtimes: Vec<PeerRuntime> = {
+            let mut runtimes = st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut keep = Vec::with_capacity(runtimes.len());
+            let mut old = Vec::new();
+            for rt in runtimes.drain(..) {
+                if rt.node_id == node.node_id { old.push(rt); } else { keep.push(rt); }
+            }
+            *runtimes = keep;
+            old
+        };
+        for mut rt in old_runtimes {
+            rt.stop.store(true, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                if let Some(j) = rt.rx.take() { let _ = j.join(); }
+                if let Some(j) = rt.tx.take() { let _ = j.join(); }
+            });
+        }
         let min_start = st.peer_senders.values().map(|s| s.range.start)
             .chain(st.pending_adds.values().map(|r| r.start))
             .min()

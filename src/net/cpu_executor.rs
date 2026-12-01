@@ -389,29 +389,37 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
 
 impl<'a> CpuRangeExecutor<'a> {
     fn generate_mtp_drafts(&mut self) -> anyhow::Result<()> {
-        if self.mtp_draft_n == 0 { return Ok(()); }
-        let Some(mtp) = self.mtp.as_mut() else { return Ok(()); };
-        let Some(hid) = self.last_hid.as_ref() else { return Ok(()); };
-        let Some(logits) = self.output_logits.as_ref() else { return Ok(()); };
+        if self.mtp_draft_n == 0 { self.draft_tokens.clear(); return Ok(()); }
+        let Some(mtp_snapshot) = self.mtp.clone() else { self.draft_tokens.clear(); return Ok(()); };
+        let Some(hid) = self.last_hid.as_ref() else { self.draft_tokens.clear(); return Ok(()); };
+        let Some(logits) = self.output_logits.as_ref() else { self.draft_tokens.clear(); return Ok(()); };
         let n_vocab = self.model.cfg.n_vocab;
-        if logits.len() < n_vocab { return Ok(()); }
-        let last_logits = &logits[logits.len()-n_vocab..];
-        let mut token = argmax_f32(last_logits) as u32;
-        // Sync MTP pos to current output position (pos of token being predicted).
+        if logits.len() < n_vocab { self.draft_tokens.clear(); return Ok(()); }
         let cur_pos = {
             let b = self.last_batch.as_ref().ok_or_else(|| anyhow!("no batch"))?;
             (b.pos + b.nt) as usize
         };
-        if mtp.pos != cur_pos { mtp.pos = cur_pos; }
+        if mtp_snapshot.pos != cur_pos {
+            // Committed MTP desynced; reset speculative state rather than drafting from corrupt KV.
+            self.mtp = Some(Mtp::default());
+            self.draft_tokens.clear();
+            return Ok(());
+        }
+        let last_logits = &logits[logits.len()-n_vocab..];
+        let mut token = argmax_f32(last_logits) as u32;
         let mut hid_cur = hid.clone();
         let mut drafts = Vec::with_capacity(self.mtp_draft_n);
-        for _ in 0..self.mtp_draft_n {
-            let (dl, nh) = self.model.mtp_step(mtp, &hid_cur, token);
-            let dt = argmax_f32(&dl) as u32;
-            drafts.push(dt);
-            token = dt;
-            hid_cur = nh;
+        {
+            let mtp = self.mtp.as_mut().expect("mtp checked present");
+            for _ in 0..self.mtp_draft_n {
+                let (dl, nh) = self.model.mtp_step(mtp, &hid_cur, token);
+                let dt = argmax_f32(&dl) as u32;
+                drafts.push(dt);
+                token = dt;
+                hid_cur = nh;
+            }
         }
+        self.mtp = Some(mtp_snapshot);
         self.draft_tokens = drafts;
         Ok(())
     }
