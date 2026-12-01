@@ -2057,8 +2057,11 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
-            if let Some(fp) = &req_fp {
-                if !hr.model_fingerprints().is_empty() && !hr.model_fingerprints().iter().any(|m| m.fingerprint == *fp) {
+            if !hr.model_fingerprints().is_empty() {
+                let Some(fp) = req_fp.as_deref() else {
+                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint required"}}));
+                };
+                if !hr.model_fingerprints().iter().any(|m| m.fingerprint == fp) {
                     return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
                 }
             }
@@ -2185,8 +2188,11 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
-            if let Some(fp) = &req_fp {
-                if !hr.model_fingerprints().is_empty() && !hr.model_fingerprints().iter().any(|m| m.fingerprint == *fp) {
+            if !hr.model_fingerprints().is_empty() {
+                let Some(fp) = req_fp.as_deref() else {
+                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint required"}}));
+                };
+                if !hr.model_fingerprints().iter().any(|m| m.fingerprint == fp) {
                     return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
                 }
             }
@@ -2276,8 +2282,10 @@ pub(crate) fn handle(
             if assignment.layers.start != connected_prefix_end {
                 return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
             }
-            let reserved = hr.peek_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
-            let assignment = reserved.clone().unwrap_or(assignment);
+            let Some(reserved) = hr.peek_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr) else {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"reservation missing or expired; re-register"}}));
+            };
+            let assignment = reserved.clone();
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
             let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
@@ -2293,9 +2301,7 @@ pub(crate) fn handle(
                 say!("worker ready: add_peer {}: {e:#}", node_id);
                 return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {e:#}")}}));
             }
-            if reserved.is_some() {
-                let _ = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
-            }
+            let _ = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }
         // Answered once the model has loaded (or failed to).

@@ -2080,8 +2080,10 @@ fn handle_add_peer_ready(
             },
         );
     }
-    if effective_has_ple {
-        st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
+    {
+        let mut trusted = st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if effective_has_ple { trusted.insert(node.node_id.clone()); }
+        else { trusted.remove(&node.node_id); }
     }
     let min_start = st.peer_senders.values().map(|s| s.range.start)
         .chain(st.pending_adds.values().map(|r| r.start))
