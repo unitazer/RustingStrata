@@ -1847,6 +1847,16 @@ fn handle_add_peer(
             let overlap = a.start < b.end && b.start < a.end;
             ensure!(!overlap, "assignment overlaps existing peer {nid}");
         }
+        {
+            let stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            for p in stats.peers.values() {
+                if p.node_id == node.node_id { continue; }
+                let Some(r) = p.range.as_ref() else { continue; };
+                let a = &assignment.layers;
+                let overlap = a.start < r.end && r.start < a.end;
+                ensure!(!overlap, "assignment overlaps known assigned peer {}", p.node_id);
+            }
+        }
         Ok(())
     })() {
         let _ = resp.send(Err(e));
@@ -1961,6 +1971,15 @@ fn handle_add_peer_ready(
             let a = &assignment.layers; let b = &ps.range;
             ensure!(!(a.start < b.end && b.start < a.end), "stale add overlaps peer {nid}");
         }
+        {
+            let stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            for p in stats.peers.values() {
+                if p.node_id == node.node_id { continue; }
+                let Some(r) = p.range.as_ref() else { continue; };
+                let a = &assignment.layers;
+                ensure!(!(a.start < r.end && r.start < a.end), "stale add overlaps known assigned peer {}", p.node_id);
+            }
+        }
         let needs_ple = st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
         ensure!(
             !needs_ple || effective_has_ple,
@@ -1979,8 +1998,11 @@ fn handle_add_peer_ready(
         st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
         peer.runtime.stop.store(true, Ordering::Relaxed);
         drop(peer.out_tx);
-        if let Some(j) = peer.runtime.rx.take() { let _ = j.join(); }
-        if let Some(j) = peer.runtime.tx.take() { let _ = j.join(); }
+        let mut runtime = peer.runtime;
+        std::thread::spawn(move || {
+            if let Some(j) = runtime.rx.take() { let _ = j.join(); }
+            if let Some(j) = runtime.tx.take() { let _ = j.join(); }
+        });
         let _ = resp.send(Err(e));
         return;
     }

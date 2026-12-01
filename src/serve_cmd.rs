@@ -1589,7 +1589,7 @@ pub(crate) fn build_distributed_runner<'a>(
         fatal_error: None,
         ple_prev: [-1, -1],
         last_draft_tokens: Vec::new(),
-        mtp_draft_n: 4,
+        mtp_draft_n: engine.mtp().min(4),
     })
 }
 
@@ -2050,8 +2050,8 @@ pub(crate) fn handle(
             // MVP guard: dynamic registration is safe only when no other remote workers are connected.
             let snap = hr.stats();
             let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
-            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other remote workers already connected; include worker in --network-config for multi-worker setup"}}));
+            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some())) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if let Some(fp) = &req_fp {
@@ -2083,9 +2083,7 @@ pub(crate) fn handle(
             for p in &snap.peers {
                 if p.node_id == node_id { continue; }
                 if let Some(r) = p.range.as_ref() {
-                    if p.connected || snap.pending_adds.iter().any(|(nid, _)| nid == &p.node_id) {
-                        occupied.push((p.node_id.clone(), r.start..r.end));
-                    }
+                    occupied.push((p.node_id.clone(), r.start..r.end));
                 }
             }
             for (nid, r) in &snap.pending_adds {
@@ -2170,8 +2168,8 @@ pub(crate) fn handle(
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             let snap = hr.stats();
             let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
-            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other remote workers already connected; include worker in --network-config for multi-worker setup"}}));
+            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some())) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if let Some(fp) = &req_fp {
@@ -2199,9 +2197,7 @@ pub(crate) fn handle(
             for p in &snap.peers {
                 if p.node_id == node_id { continue; }
                 if let Some(r) = p.range.as_ref() {
-                    if p.connected || snap.pending_adds.iter().any(|(nid, _)| nid == &p.node_id) {
-                        occupied.push((p.node_id.clone(), r.start..r.end));
-                    }
+                    occupied.push((p.node_id.clone(), r.start..r.end));
                 }
             }
             for (nid, r) in &snap.pending_adds {
