@@ -623,6 +623,7 @@ impl<E: StageExecutor> ComputeState<E> {
 
     fn retire_request(&mut self, request_id: u64, cancel: bool) {
         self.active_requests.remove(&request_id);
+        self.rollback_requests.remove(&request_id);
         if let Some(mut ex) = self.executors.remove(&request_id) {
             if cancel {
                 let _ = ex.cancel(request_id);
@@ -915,6 +916,9 @@ fn handle_control<E: StageExecutor>(
             Ok(())
         }
         ControlMsg::SaveRollback { request_id } => {
+            if st.retired.contains(&request_id) || !st.active_requests.contains_key(&request_id) {
+                return Ok(());
+            }
             if let Some(entry) = st.active_requests.get(&request_id).cloned() {
                 st.rollback_requests.insert(request_id, entry);
             }
@@ -922,6 +926,10 @@ fn handle_control<E: StageExecutor>(
             Ok(())
         }
         ControlMsg::RestoreRollback { request_id } => {
+            if st.retired.contains(&request_id) || !st.executors.contains_key(&request_id) {
+                st.rollback_requests.remove(&request_id);
+                return Ok(());
+            }
             if let Ok(ex) = st.executor_mut(request_id) { ex.restore_rollback()?; }
             if let Some(entry) = st.rollback_requests.get(&request_id).cloned() {
                 st.active_requests.insert(request_id, entry);

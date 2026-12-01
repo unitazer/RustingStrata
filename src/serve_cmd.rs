@@ -2037,6 +2037,11 @@ pub(crate) fn handle(
             };
             let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
+            // MVP guard: dynamic registration is safe only when no other remote workers are connected.
+            let snap = hr.stats();
+            if snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: other remote workers already connected; restart head with full --network-config for multi-worker topology changes"}}));
+            }
             let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
                 let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
                 n.node_id = node_id.clone();
@@ -2065,6 +2070,7 @@ pub(crate) fn handle(
             let a = rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: assignment.rank, layers: assignment.layers.clone() };
             if let Err(e) = hr.add_peer(node_cfg, a.clone()) {
                 say!("worker register: add_peer {}: {e:#}", node_id);
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker register/add_peer failed: {e:#}")}}));
             }
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": a.layers.start, "end": a.layers.end, "rank": a.rank}}))
         }

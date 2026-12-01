@@ -299,6 +299,55 @@ pub(crate) fn run_worker(
     let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
     let listen_addr = listener.local_addr().context("worker listener local addr")?.to_string();
 
+    // Accept+handshake in background so auto-discovery register doesn't deadlock while model loads.
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
+    let accept_listener = listener.try_clone().context("clone worker listener")?;
+    let accept_transport = cluster.transport.clone();
+    let accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accept_stop_t = accept_stop.clone();
+    let accept_node_id = node_id.clone();
+    let accept_fingerprint = model_fingerprint.clone();
+    let accept_model_id_early = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+    let accept_has_ple = cfg_model.n_embd_ple > 0;
+    let accept_hello = HelloParams {
+        node_id: accept_node_id.clone(),
+        models: vec![accept_model_id_early.clone()],
+        max_frame_len: accept_transport.max_frame_len,
+        has_ple_table: accept_has_ple,
+        model_fingerprints: vec![rusting_strata::net::protocol::ModelFingerprint { model_id: accept_model_id_early.clone(), fingerprint: accept_fingerprint.clone() }],
+        caps: rusting_strata::net::protocol::NodeWireCaps { cpu_executor: true, has_ple_table: accept_has_ple, ..Default::default() },
+    };
+    let accept_expect = HandshakeExpect {
+        expected_protocol: 0,
+        required_models: vec![],
+        min_peer_max_frame_len: 0,
+        require_ple_table: false,
+        expected_model_fingerprints: vec![rusting_strata::net::protocol::ModelFingerprint { model_id: accept_model_id_early.clone(), fingerprint: accept_fingerprint.clone() }],
+    };
+    std::thread::Builder::new().name(format!("worker-accept-{accept_node_id}")).spawn(move || {
+        while !accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+            match accept(&accept_listener, &accept_transport) {
+                Ok((mut stream, peer_addr)) => {
+                    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown).unwrap_or(false) {
+                        let _ = accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let mut conn = FramedConnection::from_stream(stream, accept_transport.max_frame_len);
+                    match server_handshake(&mut conn, &accept_hello, &accept_expect) {
+                        Ok(peer) => {
+                            if accepted_tx.send((conn, peer, peer_addr)).is_err() { break; }
+                        }
+                        Err(e) => { say!("worker: handshake failed from {peer_addr}: {e:#}"); }
+                    }
+                }
+                Err(_) => {
+                    if accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }).context("spawn worker accept thread")?;
+
     let (mut cluster, node, assigned_range) = if let Some(nc) = &network_config {
         let _ = nc;
         let node = cluster.node(&node_id).with_context(|| format!("node {node_id:?} not found in network config"))?.clone();
@@ -484,7 +533,6 @@ pub(crate) fn run_worker(
     rt_cfg.require_rank0_ple = require_rank0_ple;
     rt_cfg.has_ple_table = node.capabilities.has_ple_table || local_has_ple_table;
 
-    let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
     let mem_sample = rusting_strata::net::telemetry::sample_memory_pressure();
     let detected_cpu_cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
     let detected_gpu = want_gpu
@@ -622,18 +670,11 @@ pub(crate) fn run_worker(
             if rusting_strata::net::debug::enabled() {
                 say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
             }
-            let (mut stream, peer_addr) = accept(&listener, &cluster.transport)?;
+            let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
             say!("worker: accepted connection from {peer_addr}");
-            if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)? {
-                say!("worker: remote shutdown requested; exiting");
-                return Ok(());
-            }
             if rusting_strata::net::debug::enabled() {
                 say!("net: connection open node={} peer={peer_addr}", node_id);
             }
-            let mut conn = FramedConnection::from_stream(stream, cluster.transport.max_frame_len);
-            let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
-                .with_context(|| format!("handshake failed from {peer_addr}"))?;
             say!("worker: handshake ok with {} ({})", peer.node_id, peer_addr);
             let handle = spawn_worker_with_factory(conn, exec, Some(reload_factory), rt_cfg)
                 .context("spawn worker runtime")?;
@@ -718,18 +759,11 @@ pub(crate) fn run_worker(
     if rusting_strata::net::debug::enabled() {
         say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
     }
-    let (mut stream, peer_addr) = accept(&listener, &cluster.transport)?;
+    let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
     say!("worker: accepted connection from {peer_addr}");
-    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)? {
-        say!("worker: remote shutdown requested; exiting");
-        return Ok(());
-    }
     if rusting_strata::net::debug::enabled() {
         say!("net: connection open node={} peer={peer_addr}", node_id);
     }
-    let mut conn = FramedConnection::from_stream(stream, cluster.transport.max_frame_len);
-    let peer = server_handshake(&mut conn, &local_hello, &hs_expect)
-        .with_context(|| format!("handshake failed from {peer_addr}"))?;
     say!("worker: handshake ok with {} ({})", peer.node_id, peer_addr);
     let handle = spawn_worker_with_factory(conn, exec, Some(reload_factory), rt_cfg)
         .context("spawn worker runtime")?;

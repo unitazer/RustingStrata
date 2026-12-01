@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"STRN";
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const HEADER_LEN: usize = 32;
 /// Hard cap for one frame on the wire (header + payload). Prevents unbounded allocation.
 pub const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;

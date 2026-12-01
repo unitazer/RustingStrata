@@ -298,7 +298,7 @@ impl HeadRuntime {
                 )?;
             }
         }
-        let mut expected_start: Option<u32> = None;
+        let mut expected_start: Option<u32> = Some(0);
         for (idx, a) in assignments.iter().enumerate() {
             let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
             ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
@@ -308,6 +308,9 @@ impl HeadRuntime {
             }
             ensure!(a.layers.end <= n_layer, "range end {} exceeds total_layers {} for node {}", a.layers.end, n_layer, a.node_id);
             expected_start = Some(a.layers.end);
+        }
+        if let Some(end) = expected_start {
+            ensure!(end == n_layer, "assignment coverage ends at {end}, expected {n_layer}");
         }
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
@@ -1322,8 +1325,7 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::AddPeer { node, assignment, resp } => {
-            let r = handle_add_peer(st, active, rank_by_node, node, assignment);
-            let _ = resp.send(r);
+            handle_add_peer(st, active, rank_by_node, node, assignment, resp);
             Ok(false)
         }
         SubmitCmd::AddPeerReady { node, assignment, peer } => {
@@ -1668,10 +1670,27 @@ fn handle_add_peer(
     _rank_by_node: &mut HashMap<String, usize>,
     node: crate::net::config::NodeConfig,
     assignment: Assignment,
-) -> anyhow::Result<()> {
-    ensure!(active.is_empty(), "cannot add peer while requests are active");
+    resp: SyncSender<anyhow::Result<()>>,
+) {
+    if let Err(e) = (|| -> anyhow::Result<()> {
+        ensure!(active.is_empty(), "cannot add peer while requests are active");
+        ensure!(assignment.layers.end > assignment.layers.start, "empty assignment range");
+        ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
+        for (nid, ps) in &st.peer_senders {
+            if nid == &node.node_id { continue; }
+            let a = &assignment.layers;
+            let b = &ps.range;
+            let overlap = a.start < b.end && b.start < a.end;
+            ensure!(!overlap, "assignment overlaps existing peer {nid}");
+        }
+        Ok(())
+    })() {
+        let _ = resp.send(Err(e));
+        return;
+    }
     if st.peer_senders.contains_key(&node.node_id) {
-        return Ok(());
+        let _ = resp.send(Ok(()));
+        return;
     }
     let cluster = st.cluster.clone();
     let model_id = st.model_id.clone();
@@ -1681,20 +1700,25 @@ fn handle_add_peer(
     let stop = st.stop.clone();
     let submit_tx = st.submit_tx.clone();
     let node_id = node.node_id.clone();
-    std::thread::Builder::new()
+    let resp_thread = resp.clone();
+    let spawn_res = std::thread::Builder::new()
         .name(format!("head-connect-{node_id}"))
         .spawn(move || {
             match connect_peer(&node, &cluster, &model_id, &assignment, 64, assignment_generation, &model_fingerprints, inbound_tx, stop) {
                 Ok(peer) => {
-                    let _ = submit_tx.send(SubmitCmd::AddPeerReady { node, assignment, peer });
+                    let _ = submit_tx.send(SubmitCmd::AddPeerReady { node: node.clone(), assignment: assignment.clone(), peer });
+                    let _ = resp_thread.send(Ok(()));
                 }
                 Err(e) => {
-                    let _ = submit_tx.send(SubmitCmd::AddPeerFailed { node_id: node.node_id.clone(), error: format!("{e:#}") });
+                    let err = format!("{e:#}");
+                    let _ = submit_tx.send(SubmitCmd::AddPeerFailed { node_id: node.node_id.clone(), error: err.clone() });
+                    let _ = resp_thread.send(Err(anyhow!(err)));
                 }
             }
-        })
-        .context("spawn head add_peer connect thread")?;
-    Ok(())
+        });
+    if let Err(e) = spawn_res {
+        let _ = resp.send(Err(anyhow!(e).context("spawn head add_peer connect thread")));
+    }
 }
 
 fn handle_add_peer_ready(
@@ -1705,6 +1729,11 @@ fn handle_add_peer_ready(
     peer: ConnectedPeer,
 ) {
     if st.peer_senders.contains_key(&node.node_id) {
+        peer.runtime.stop.store(true, Ordering::Relaxed);
+        drop(peer.out_tx);
+        // best-effort cleanup; threads will observe stop
+        if let Some(j) = peer.runtime.rx { let _ = j.join(); }
+        if let Some(j) = peer.runtime.tx { let _ = j.join(); }
         return;
     }
     st.peer_senders.insert(
@@ -1808,10 +1837,15 @@ fn handle_rollback(request_id: u64, kind: RollbackKind, st: &RouterState) -> any
         RollbackKind::Clear => ControlMsg::ClearRollback { request_id },
     };
     let frame = Frame::control(CONTROL_REQUEST_ID, 0, msg).context("encode rollback control")?;
+    let mut first_err: Option<anyhow::Error> = None;
     for (node_id, sender) in &st.peer_senders {
-        let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, node_id, frame.clone(), &st.stop);
+        if let Err(e) = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, node_id, frame.clone(), &st.stop) {
+            if matches!(kind, RollbackKind::Save | RollbackKind::Restore) {
+                first_err = first_err.or(Some(e));
+            }
+        }
     }
-    Ok(())
+    if let Some(e) = first_err { Err(e) } else { Ok(()) }
 }
 
 fn handle_peer_inbound(
