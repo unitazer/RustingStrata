@@ -294,7 +294,19 @@ fn worker_auto_register(
             "model_fingerprint": model_fingerprint,
             "caps": { "cpu_executor": true, "has_gpu": has_gpu, "has_ple_table": has_ple_table },
         });
-        let (status, v) = worker_post_json(&register_url, &reg_body, worker_key)?;
+        let (status, v) = match worker_post_json(&register_url, &reg_body, worker_key) {
+            Ok(r) => r,
+            Err(e) => {
+                attempt += 1;
+                if attempt > 120 {
+                    return Err(e.context("worker register failed after retries"));
+                }
+                let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
+                say!("worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms");
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                continue;
+            }
+        };
         let ok = status >= 200 && status < 300 && v["ok"].as_bool() == Some(true);
         if ok { return Ok(v); }
         let msg = worker_resp_message(&v);
@@ -335,7 +347,19 @@ fn worker_auto_ready_with_retry(
             "loaded_end": loaded_range.end,
             "caps": { "cpu_executor": true, "has_gpu": has_gpu, "has_ple_table": has_ple_table },
         });
-        let (status, resp) = worker_post_json(&ready_url, &ready_body, worker_key)?;
+        let (status, resp) = match worker_post_json(&ready_url, &ready_body, worker_key) {
+            Ok(r) => r,
+            Err(e) => {
+                attempt += 1;
+                if attempt > 120 {
+                    return Err(e.context("worker ready failed after retries"));
+                }
+                let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
+                say!("worker auto-discovery: ready transport error: {e:#}; retry in {backoff_ms}ms");
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                continue;
+            }
+        };
         let ok = status >= 200 && status < 300 && resp["ok"].as_bool() == Some(true);
         if ok {
             let ra = &resp["assignment"];
@@ -468,7 +492,19 @@ pub(crate) fn run_worker(
                 "model_fingerprint": model_fingerprint,
                 "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") },
             });
-            let (status, v) = worker_post_json(&register_url, &reg_body, worker_key.as_deref())?;
+            let (status, v) = match worker_post_json(&register_url, &reg_body, worker_key.as_deref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    reg_attempt += 1;
+                    if reg_attempt > 120 {
+                        return Err(e.context("worker register failed after retries"));
+                    }
+                    let backoff_ms = (500u64 * reg_attempt.min(10) as u64).min(5000);
+                    say!("worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms");
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    continue;
+                }
+            };
             let ok = status >= 200 && status < 300 && v["ok"].as_bool() == Some(true);
             if ok {
                 resp = v;
