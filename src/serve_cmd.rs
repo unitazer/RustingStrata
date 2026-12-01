@@ -2063,10 +2063,25 @@ pub(crate) fn handle(
                 if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
                 if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
             }
-            // Dynamic registration into a live distributed runner requires safe repartition of local/remote
-            // executors and slot pools. Until that path exists, reject rather than reporting false success.
-            let _ = node_cfg;
-            return send(&mut w, "501 Not Implemented", json!({"error":{"message":"dynamic worker auto-discovery registration is not yet supported for live repartition; start head with --network-config including workers and use worker --model <path> --head <head-ip:port> [--node-id <id>] after restart", "type":"not_implemented"}}));
+            let head_local_end = hr.head_local_end();
+            if head_local_end >= total_layers {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
+            }
+            let assignment = rusting_strata::net::partition::Assignment {
+                node_id: node_id.clone(),
+                rank: 0,
+                layers: head_local_end..total_layers,
+            };
+            let ple_layers = hr.ple_layers();
+            let require_rank0_ple = hr.require_rank0_ple();
+            if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
+                return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
+            }
+            if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
+                say!("worker register: add_peer {}: {e:#}", node_id);
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker register/add_peer failed: {e:#}")}}));
+            }
+            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {

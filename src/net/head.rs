@@ -338,7 +338,7 @@ impl HeadRuntime {
             let assignment = assignment_by_node
                 .get(&node.node_id)
                 .ok_or_else(|| anyhow!("missing assignment for worker {}", node.node_id))?;
-            let peer = connect_peer(
+            match connect_peer(
                 &node,
                 cluster,
                 model_id,
@@ -348,44 +348,69 @@ impl HeadRuntime {
                 &cfg.model_fingerprints,
                 inbound_tx.clone(),
                 stop.clone(),
-            )
-            .with_context(|| format!("connect worker {}", node.node_id))?;
-            peer_senders.insert(
-                node.node_id.clone(),
-                PeerSender {
-                    tx: peer.out_tx.clone(),
-                    outbound_depth: peer.outbound_depth.clone(),
-                    range: assignment.layers.clone(),
-                },
-            );
-            {
-                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
-                let pi = &peer.peer_info;
-                st.peers.insert(
-                    node.node_id.clone(),
-                    PeerStatsInner {
-                        node_id: node.node_id.clone(),
-                        address: node.address.clone(),
-                        assigned_model: Some(model_id.to_string()),
-                        range: Some(LayerRange {
-                            start: assignment.layers.start,
-                            end: assignment.layers.end,
-                        }),
-                        connected: true,
-                        link: LinkStats::default(),
-                        last_heartbeat_unix_ms: None,
-                        outbound_queue_depth: 0,
-                        has_ple_table: node.capabilities.has_ple_table,
-                        caps: pi.caps.clone(),
-                        memory: crate::net::telemetry::MemoryPressureSample::fallback(),
-                        mmap_residency_ratio: None,
-                        io_stall_ratio: None,
-                        storage_backed: pi.caps.mmap_weights
-                            || storage_tier_from_caps(&pi.caps.storage_tier).is_storage_backed(),
-                    },
-                );
+            ) {
+                Ok(peer) => {
+                    peer_senders.insert(
+                        node.node_id.clone(),
+                        PeerSender {
+                            tx: peer.out_tx.clone(),
+                            outbound_depth: peer.outbound_depth.clone(),
+                            range: assignment.layers.clone(),
+                        },
+                    );
+                    {
+                        let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                        let pi = &peer.peer_info;
+                        st.peers.insert(
+                            node.node_id.clone(),
+                            PeerStatsInner {
+                                node_id: node.node_id.clone(),
+                                address: node.address.clone(),
+                                assigned_model: Some(model_id.to_string()),
+                                range: Some(LayerRange {
+                                    start: assignment.layers.start,
+                                    end: assignment.layers.end,
+                                }),
+                                connected: true,
+                                link: LinkStats::default(),
+                                last_heartbeat_unix_ms: None,
+                                outbound_queue_depth: 0,
+                                has_ple_table: node.capabilities.has_ple_table,
+                                caps: pi.caps.clone(),
+                                memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                                mmap_residency_ratio: None,
+                                io_stall_ratio: None,
+                                storage_backed: pi.caps.mmap_weights
+                                    || storage_tier_from_caps(&pi.caps.storage_tier).is_storage_backed(),
+                            },
+                        );
+                    }
+                    peers_arc.lock().unwrap().push(peer.runtime);
+                }
+                Err(e) => {
+                    net_dbg!("head: worker {} not reachable at startup (will allow auto-discovery/register): {e:#}", node.node_id);
+                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.peers.insert(
+                        node.node_id.clone(),
+                        PeerStatsInner {
+                            node_id: node.node_id.clone(),
+                            address: node.address.clone(),
+                            assigned_model: Some(model_id.to_string()),
+                            range: Some(LayerRange { start: assignment.layers.start, end: assignment.layers.end }),
+                            connected: false,
+                            link: LinkStats::default(),
+                            last_heartbeat_unix_ms: None,
+                            outbound_queue_depth: 0,
+                            has_ple_table: node.capabilities.has_ple_table,
+                            caps: crate::net::protocol::NodeWireCaps::default(),
+                            memory: crate::net::telemetry::MemoryPressureSample::fallback(),
+                            mmap_residency_ratio: None,
+                            io_stall_ratio: None,
+                            storage_backed: false,
+                        },
+                    );
+                }
             }
-            peers_arc.lock().unwrap().push(peer.runtime);
         }
         let router_stop = stop.clone();
         let router_stats = stats.clone();
