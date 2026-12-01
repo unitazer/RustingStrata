@@ -681,7 +681,7 @@ pub(crate) fn run_worker(
                     "node_id": node_id,
                     "addr": aaddr,
                     "model_fingerprint": model_fingerprint,
-                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": cfg_model.n_embd_ple > 0 },
+                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table || node.capabilities.has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;
                 let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())
@@ -787,7 +787,7 @@ pub(crate) fn run_worker(
                     "node_id": node_id,
                     "addr": aaddr,
                     "model_fingerprint": model_fingerprint,
-                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": cfg_model.n_embd_ple > 0 },
+                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table || node.capabilities.has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;
                 let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())

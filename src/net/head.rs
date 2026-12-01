@@ -1801,10 +1801,13 @@ fn handle_add_peer_ready(
     assignment: Assignment,
     peer: ConnectedPeer,
 ) {
+    if peer.runtime.stop.load(Ordering::Relaxed) {
+        drop(peer.out_tx);
+        return;
+    }
     if st.peer_senders.contains_key(&node.node_id) {
         peer.runtime.stop.store(true, Ordering::Relaxed);
         drop(peer.out_tx);
-        // best-effort cleanup; threads will observe stop
         if let Some(j) = peer.runtime.rx { let _ = j.join(); }
         if let Some(j) = peer.runtime.tx { let _ = j.join(); }
         return;
@@ -1937,23 +1940,20 @@ fn handle_peer_inbound(
 ) -> anyhow::Result<()> {
     match msg {
         PeerInbound::Frame { peer_id, conn_id, frame } => {
-            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
-                return Ok(());
-            }
+            let Some(sender) = st.peer_senders.get(&peer_id) else { return Ok(()); };
+            if sender.conn_id != conn_id { return Ok(()); }
             handle_peer_frame(peer_id, frame, st, active, cancelled, finished, rank_by_node)
         }
         PeerInbound::Eof { peer_id, conn_id } => {
-            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
-                return Ok(());
-            }
+            let Some(sender) = st.peer_senders.get(&peer_id) else { return Ok(()); };
+            if sender.conn_id != conn_id { return Ok(()); }
             mark_peer_disconnected(st, &peer_id, "peer eof");
             fail_requests_for_peer(st, active, finished, &peer_id, "peer disconnected");
             Ok(())
         }
         PeerInbound::Error { peer_id, conn_id, error } => {
-            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
-                return Ok(());
-            }
+            let Some(sender) = st.peer_senders.get(&peer_id) else { return Ok(()); };
+            if sender.conn_id != conn_id { return Ok(()); }
             mark_peer_disconnected(st, &peer_id, &format!("peer error: {error}"));
             fail_requests_for_peer(st, active, finished, &peer_id, &format!("peer error: {error}"));
             Ok(())

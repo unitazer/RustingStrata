@@ -517,8 +517,8 @@ impl<'a> DistributedRunner<'a> {
             pending_events: Vec::new(),
             fatal_error: None,
             ple_prev: [-1, -1],
-        last_draft_tokens: Vec::new(),
-        mtp_draft_n: 4,
+            last_draft_tokens: Vec::new(),
+            mtp_draft_n: self.mtp_draft_n,
         })
     }
 

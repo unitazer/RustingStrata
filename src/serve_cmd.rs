@@ -2039,8 +2039,9 @@ pub(crate) fn handle(
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             // MVP guard: dynamic registration is safe only when no other remote workers are connected.
             let snap = hr.stats();
-            if snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: other remote workers already connected; restart head with full --network-config for multi-worker topology changes"}}));
+            let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
+            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other remote workers already connected; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if let Some(fp) = &req_fp {
@@ -2093,8 +2094,9 @@ pub(crate) fn handle(
             let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             let snap = hr.stats();
-            if snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: other remote workers already connected; restart head with full --network-config for multi-worker topology changes"}}));
+            let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
+            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other remote workers already connected; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if let Some(fp) = &req_fp {
@@ -2117,7 +2119,27 @@ pub(crate) fn handle(
             if head_local_end >= total_layers {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
-            let assignment = rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers };
+            let mut nodes = cluster.nodes.clone();
+            if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
+            else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
+            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                .map(|n| rusting_strata::net::partition::NodePartitionSpec {
+                    node_id: n.node_id.clone(),
+                    weight: worker_node_weight(n),
+                    max_layers: None,
+                    has_ple_table: n.capabilities.has_ple_table,
+                }).collect();
+            let assignment = if specs.len() == 1 {
+                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers }
+            } else {
+                let remote_layers = total_layers.saturating_sub(head_local_end);
+                rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
+                    .ok()
+                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
+                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
+            };
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
             if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
