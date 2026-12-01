@@ -2050,7 +2050,9 @@ pub(crate) fn handle(
             // MVP guard: dynamic registration is safe only when no other remote workers are connected.
             let snap = hr.stats();
             let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
-            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some())) {
+            let other_pending = snap.pending_adds.iter().any(|(nid, _)| nid != &node_id);
+            let other_assigned_peer = snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
+            if !known_in_config && (other_assigned_peer || other_pending) {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
@@ -2168,7 +2170,9 @@ pub(crate) fn handle(
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             let snap = hr.stats();
             let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
-            if !known_in_config && snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some())) {
+            let other_pending = snap.pending_adds.iter().any(|(nid, _)| nid != &node_id);
+            let other_assigned_peer = snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
+            if !known_in_config && (other_assigned_peer || other_pending) {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
