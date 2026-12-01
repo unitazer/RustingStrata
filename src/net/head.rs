@@ -604,6 +604,19 @@ impl HeadRuntime {
     }
 
     pub fn reserve_assignment(&self, node_id: &str, assignment: Assignment, model_fingerprint: &str, addr: &str) -> bool {
+        // Reject overlaps against active router assignments/pending adds as well as reservations.
+        {
+            let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            for p in st.peers.values() {
+                if p.node_id == node_id { continue; }
+                let Some(r) = p.range.as_ref() else { continue; };
+                if assignment.layers.start < r.end && r.start < assignment.layers.end { return false; }
+            }
+            for (nid, r) in &st.pending_adds {
+                if nid == node_id { continue; }
+                if assignment.layers.start < r.end && r.start < assignment.layers.end { return false; }
+            }
+        }
         let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);

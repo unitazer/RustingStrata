@@ -938,6 +938,7 @@ impl<'a> DistributedRunner<'a> {
         self.seq = self.seq.saturating_add(1);
         self.last_draft_tokens = out2.draft_tokens.clone();
         let n = replay.len();
+        anyhow::ensure!(out2.x.len() >= n * n_vocab, "spec replay logits too small: got {}, need {}", out2.x.len(), n * n_vocab);
         let lg = &out2.x[(n - 1) * n_vocab..n * n_vocab];
         Ok((accepted, lg.to_vec()))
     }

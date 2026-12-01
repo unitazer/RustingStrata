@@ -2291,6 +2291,7 @@ pub(crate) fn handle(
             let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
                 || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
+                hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
             if assignment.layers.start != connected_prefix_end {
@@ -2299,6 +2300,7 @@ pub(crate) fn handle(
             }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
                 say!("worker ready: add_peer {}: {e:#}", node_id);
+                hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {e:#}")}}));
             }
             let _ = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
