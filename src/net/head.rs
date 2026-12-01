@@ -605,6 +605,15 @@ impl HeadRuntime {
         m.insert(node_id.to_string(), (assignment, model_fingerprint.to_string(), addr.to_string(), now));
     }
 
+    pub fn peek_assignment_reservation(&self, node_id: &str, model_fingerprint: &str, addr: &str) -> Option<Assignment> {
+        let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+        m.get(node_id)
+            .filter(|(_, fp, a, _)| fp == model_fingerprint && a == addr)
+            .map(|(asg, _, _, _)| asg.clone())
+    }
+
     pub fn consume_assignment_reservation(&self, node_id: &str, model_fingerprint: &str, addr: &str) -> Option<Assignment> {
         let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
@@ -1659,6 +1668,7 @@ fn handle_apply_assignments(
         );
         ensure!(st.pending_adds.is_empty(), "cannot apply assignments while peer adds pending");
         let mut expected_start: Option<u32> = None;
+        ensure!(!assignments.is_empty(), "assignments must not be empty");
         for (idx, a) in assignments.iter().enumerate() {
             let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
             ensure!(a.rank == expected_rank, "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}", a.rank);
@@ -1669,6 +1679,8 @@ fn handle_apply_assignments(
             ensure!(a.layers.end <= st.n_layer, "range end {} exceeds total_layers {} for node {}", a.layers.end, st.n_layer, a.node_id);
             expected_start = Some(a.layers.end);
         }
+        let final_end = assignments.last().map(|a| a.layers.end).unwrap_or(0);
+        ensure!(final_end == st.n_layer, "assignment coverage ends at {final_end}, expected {}", st.n_layer);
         let new_nodes: HashSet<String> = assignments.iter().map(|a| a.node_id.clone()).collect();
         let cur_nodes: HashSet<String> = st.peer_senders.keys().cloned().collect();
         ensure!(
