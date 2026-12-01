@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_QUEUE_CAP: usize = 64;
 const CONTROL_REQUEST_ID: u64 = 0;
+static NEXT_PEER_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const RECENT_REQUEST_RETENTION: usize = 8192;
 const MAX_EVENT_STASH: usize = 1024;
 
@@ -356,6 +357,7 @@ impl HeadRuntime {
                             tx: peer.out_tx.clone(),
                             outbound_depth: peer.outbound_depth.clone(),
                             range: assignment.layers.clone(),
+                            conn_id: peer.conn_id,
                         },
                     );
                     {
@@ -817,9 +819,9 @@ enum SubmitCmd {
 
 #[derive(Debug)]
 enum PeerInbound {
-    Frame { peer_id: String, frame: Frame },
-    Eof { peer_id: String },
-    Error { peer_id: String, error: String },
+    Frame { peer_id: String, conn_id: u64, frame: Frame },
+    Eof { peer_id: String, conn_id: u64 },
+    Error { peer_id: String, conn_id: u64, error: String },
 }
 
 #[derive(Debug)]
@@ -831,6 +833,7 @@ struct PeerSender {
     tx: SyncSender<PeerOutbound>,
     outbound_depth: Arc<AtomicU64>,
     range: std::ops::Range<u32>,
+    conn_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -898,6 +901,7 @@ struct ConnectedPeer {
     out_tx: SyncSender<PeerOutbound>,
     outbound_depth: Arc<AtomicU64>,
     peer_info: crate::net::transport::PeerInfo,
+    conn_id: u64,
 }
 
 #[derive(Debug)]
@@ -1028,15 +1032,17 @@ fn connect_peer(
             || storage_tier_from_caps(&peer_info.caps.storage_tier).is_storage_backed(),
     }));
     let (out_tx, out_rx) = sync_channel::<PeerOutbound>(outbound_cap.max(1));
+    let conn_id = NEXT_PEER_CONN_ID.fetch_add(1, Ordering::Relaxed);
 
     let rx_stop = stop.clone();
     let rx_global = global_stop.clone();
     let rx_peer = node.node_id.clone();
     let rx_stats = stats.clone();
     let rx_inbound = inbound_tx.clone();
+    let rx_conn_id = conn_id;
     let rx = thread::Builder::new()
         .name(format!("head-rx-{}", node.node_id))
-        .spawn(move || peer_rx_loop(rx_conn, rx_peer, rx_inbound, rx_stats, rx_stop, rx_global))
+        .spawn(move || peer_rx_loop(rx_conn, rx_peer, rx_conn_id, rx_inbound, rx_stats, rx_stop, rx_global))
         .context("spawn head peer rx")?;
 
     let tx_stop = stop.clone();
@@ -1045,9 +1051,10 @@ fn connect_peer(
     let tx_inbound = inbound_tx;
     let tx_stats = stats.clone();
     let tx_depth = outbound_depth.clone();
+    let tx_conn_id = conn_id;
     let tx = thread::Builder::new()
         .name(format!("head-tx-{}", node.node_id))
-        .spawn(move || peer_tx_loop(tx_conn, out_rx, tx_peer, tx_inbound, tx_stats, tx_depth, tx_stop, tx_global))
+        .spawn(move || peer_tx_loop(tx_conn, out_rx, tx_peer, tx_conn_id, tx_inbound, tx_stats, tx_depth, tx_stop, tx_global))
         .context("spawn head peer tx")?;
 
     Ok(ConnectedPeer {
@@ -1059,12 +1066,14 @@ fn connect_peer(
         out_tx,
         outbound_depth,
         peer_info,
+        conn_id,
     })
 }
 
 fn peer_rx_loop(
     mut conn: FramedConnection,
     peer_id: String,
+    conn_id: u64,
     inbound_tx: SyncSender<PeerInbound>,
     stats: Arc<Mutex<PeerStatsInner>>,
     stop: Arc<AtomicBool>,
@@ -1091,13 +1100,13 @@ fn peer_rx_loop(
                         st.link.bandwidth_bps = Some(bps);
                     }
                 }
-                if send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Frame { peer_id: peer_id.clone(), frame }).is_err() {
+                if send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Frame { peer_id: peer_id.clone(), conn_id, frame }).is_err() {
                     break;
                 }
             }
             Ok(None) => {
                 net_dbg!("head peer connection close peer={} reason=eof", peer_id);
-                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Eof { peer_id: peer_id.clone() });
+                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Eof { peer_id: peer_id.clone(), conn_id });
                 break;
             }
             Err(e) => {
@@ -1108,7 +1117,7 @@ fn peer_rx_loop(
                     st.connected = false;
                     st.link.last_error = Some(err.clone());
                 }
-                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Error { peer_id: peer_id.clone(), error: err });
+                let _ = send_peer_inbound(&inbound_tx, &stop, &global_stop, PeerInbound::Error { peer_id: peer_id.clone(), conn_id, error: err });
                 break;
             }
         }
@@ -1144,6 +1153,7 @@ fn peer_tx_loop(
     mut conn: FramedConnection,
     out_rx: Receiver<PeerOutbound>,
     peer_id: String,
+    conn_id: u64,
     inbound_tx: SyncSender<PeerInbound>,
     stats: Arc<Mutex<PeerStatsInner>>,
     outbound_depth: Arc<AtomicU64>,
@@ -1204,7 +1214,7 @@ fn peer_tx_loop(
             &inbound_tx,
             &stop,
             &global_stop,
-            PeerInbound::Error { peer_id: peer_id.clone(), error: err },
+            PeerInbound::Error { peer_id: peer_id.clone(), conn_id, error: err },
         );
     }
     Ok(())
@@ -1805,6 +1815,7 @@ fn handle_add_peer_ready(
             tx: peer.out_tx.clone(),
             outbound_depth: peer.outbound_depth.clone(),
             range: assignment.layers.clone(),
+            conn_id: peer.conn_id,
         },
     );
     if !st.ordered_nodes.iter().any(|n| n == &node.node_id) {
@@ -1925,15 +1936,24 @@ fn handle_peer_inbound(
     rank_by_node: &HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     match msg {
-        PeerInbound::Frame { peer_id, frame } => {
+        PeerInbound::Frame { peer_id, conn_id, frame } => {
+            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
+                return Ok(());
+            }
             handle_peer_frame(peer_id, frame, st, active, cancelled, finished, rank_by_node)
         }
-        PeerInbound::Eof { peer_id } => {
+        PeerInbound::Eof { peer_id, conn_id } => {
+            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
+                return Ok(());
+            }
             mark_peer_disconnected(st, &peer_id, "peer eof");
             fail_requests_for_peer(st, active, finished, &peer_id, "peer disconnected");
             Ok(())
         }
-        PeerInbound::Error { peer_id, error } => {
+        PeerInbound::Error { peer_id, conn_id, error } => {
+            if st.peer_senders.get(&peer_id).is_some_and(|s| s.conn_id != conn_id) {
+                return Ok(());
+            }
             mark_peer_disconnected(st, &peer_id, &format!("peer error: {error}"));
             fail_requests_for_peer(st, active, finished, &peer_id, &format!("peer error: {error}"));
             Ok(())
