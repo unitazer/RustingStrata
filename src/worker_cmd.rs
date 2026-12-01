@@ -684,6 +684,11 @@ pub(crate) fn run_worker(
                 let ra = &resp["assignment"];
                 let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
                 if ready_range.start != range.start || ready_range.end != range.end {
+                    accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                        drop(conn);
+                        say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
+                    }
                     anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
                 }
                 say!("worker auto-discovery: ready with {hurl}");
@@ -797,6 +802,11 @@ pub(crate) fn run_worker(
                 let ra = &resp["assignment"];
                 let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
                 if ready_range.start != range.start || ready_range.end != range.end {
+                    accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                        drop(conn);
+                        say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
+                    }
                     anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
                 }
                 say!("worker auto-discovery: ready with {hurl}");

@@ -229,6 +229,7 @@ pub struct HeadRuntime {
     trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
     model_fingerprints: Vec<ModelFingerprint>,
     head_local_end: Arc<std::sync::atomic::AtomicU32>,
+    assignment_reservations: Arc<Mutex<HashMap<String, (Assignment, String, String, std::time::Instant)>>>,
 }
 
 struct PeerRuntime {
@@ -499,6 +500,7 @@ impl HeadRuntime {
             trusted_ple_nodes,
             model_fingerprints: cfg.model_fingerprints.clone(),
             head_local_end,
+            assignment_reservations: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -594,6 +596,21 @@ impl HeadRuntime {
             TrySendError::Disconnected(_) => anyhow!("head router stopped"),
         })?;
         rx.recv().map_err(|_| anyhow!("head router dropped add_peer response"))?
+    }
+
+    pub fn reserve_assignment(&self, node_id: &str, assignment: Assignment, model_fingerprint: &str, addr: &str) {
+        let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+        m.insert(node_id.to_string(), (assignment, model_fingerprint.to_string(), addr.to_string(), now));
+    }
+
+    pub fn consume_assignment_reservation(&self, node_id: &str, model_fingerprint: &str, addr: &str) -> Option<Assignment> {
+        let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+        let ok = m.get(node_id).is_some_and(|(_, fp, a, _)| fp == model_fingerprint && a == addr);
+        if ok { m.remove(node_id).map(|(asg, _, _, _)| asg) } else { None }
     }
 
     pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {

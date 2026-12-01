@@ -2152,6 +2152,7 @@ pub(crate) fn handle(
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
+            hr.reserve_assignment(&node_id, assignment.clone(), req_fp.as_deref().unwrap_or(""), &addr);
             // Return assignment only; worker must call /api/worker/ready after executor is ready.
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }
@@ -2260,12 +2261,21 @@ pub(crate) fn handle(
             if assignment.layers.start != connected_prefix_end {
                 return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
             }
+            let assignment = if let Some(reserved) = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr) {
+                reserved
+            } else {
+                assignment
+            };
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
             let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
                 || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
+            }
+            if assignment.layers.start != connected_prefix_end && assignment.layers.start != head_local_end {
+                // reservation may be stale; recomputed assignment was contiguous, but reserved wasn't - reject clearly
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));
             }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
                 say!("worker ready: add_peer {}: {e:#}", node_id);
