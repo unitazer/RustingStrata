@@ -837,7 +837,13 @@ impl<'a> DistributedRunner<'a> {
         anyhow::ensure!(rid != 0, "distributed spec step before prefill");
 
         self.local.save_rollback()?;
-        if let Some(remote) = &self.remote { remote.save_rollback(rid)?; }
+        if let Some(remote) = &self.remote {
+            if let Err(e) = remote.save_rollback(rid) {
+                self.local.clear_rollback();
+                let _ = remote.clear_rollback(rid);
+                return Err(e.context("remote save_rollback failed; cleared local/remote rollback"));
+            }
+        }
 
         let seq = self.seq;
         let pos = self.pos;
@@ -849,8 +855,8 @@ impl<'a> DistributedRunner<'a> {
         let out = match self.run_local_and_maybe_remote(batch) {
             Ok(o) => o,
             Err(e) => {
-                let _ = self.local.restore_rollback();
-                if let Some(remote) = &self.remote { let _ = remote.restore_rollback(rid); }
+                // run_local_and_maybe_remote already performs recovery on its error paths;
+                // restoring rollback would undo that recovery and diverge local/remote state.
                 self.local.clear_rollback();
                 if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
                 return Err(e);
@@ -884,8 +890,21 @@ impl<'a> DistributedRunner<'a> {
         }
 
         // Mismatch: restore and replay accepted prefix (first_token + accepted drafts).
-        self.local.restore_rollback()?;
-        if let Some(remote) = &self.remote { remote.restore_rollback(rid)?; }
+        if let Err(e) = self.local.restore_rollback() {
+            self.local.clear_rollback();
+            if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+            self.poison(format!("spec mismatch local restore failed: {e:#}"));
+            return Err(e.context("spec mismatch local restore failed"));
+        }
+        if let Some(remote) = &self.remote {
+            if let Err(e) = remote.restore_rollback(rid) {
+                self.local.clear_rollback();
+                let _ = remote.clear_rollback(rid);
+                let msg = format!("spec mismatch remote restore failed after local restore: {e:#}");
+                self.poison(msg.clone());
+                return Err(anyhow::anyhow!(msg));
+            }
+        }
         self.local.clear_rollback();
         if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
 

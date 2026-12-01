@@ -1746,7 +1746,7 @@ fn handle_apply_assignments(
 fn handle_add_peer(
     st: &mut RouterState,
     active: &HashMap<u64, ActiveRequest>,
-    _rank_by_node: &mut HashMap<String, usize>,
+    rank_by_node: &mut HashMap<String, usize>,
     node: crate::net::config::NodeConfig,
     assignment: Assignment,
     resp: SyncSender<anyhow::Result<()>>,
@@ -1794,8 +1794,19 @@ fn handle_add_peer(
         // stale sender - allow replacement
         st.peer_senders.remove(&node.node_id);
         st.ordered_nodes.retain(|n| n != &node.node_id);
+        *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        let min_start = st.peer_senders.values().map(|s| s.range.start)
+            .chain(st.pending_adds.values().map(|r| r.start))
+            .min()
+            .unwrap_or(st.n_layer);
+        st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     }
     st.pending_adds.insert(node.node_id.clone(), assignment.layers.start..assignment.layers.end);
+    let min_start = st.peer_senders.values().map(|s| s.range.start)
+        .chain(st.pending_adds.values().map(|r| r.start))
+        .min()
+        .unwrap_or(st.n_layer);
+    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     let cluster = st.cluster.clone();
     let model_id = st.model_id.clone();
     let model_fingerprints = st.model_fingerprints.clone();
@@ -1903,7 +1914,7 @@ fn handle_add_peer_ready(
             },
         );
     }
-    if node.capabilities.has_ple_table || peer.peer_info.caps.has_ple_table {
+    if node.capabilities.has_ple_table {
         st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
     }
     let min_start = st.peer_senders.values().map(|s| s.range.start)

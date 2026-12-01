@@ -1130,7 +1130,10 @@ fn handle_activation<E: StageExecutor>(
     let is_new_request = !st.active_requests.contains_key(&request_id);
     if is_new_request {
         st.ensure_executor(request_id)?;
-        st.executor_mut(request_id)?.begin_request(request_id)?;
+        if let Err(e) = st.executor_mut(request_id)?.begin_request(request_id) {
+            st.retire_request(request_id, true);
+            return Err(e);
+        }
     }
     let entry = st
         .active_requests
