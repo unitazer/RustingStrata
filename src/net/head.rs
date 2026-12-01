@@ -1398,7 +1398,7 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
                     &mut active,
                     &mut cancelled,
                     &mut finished,
-                    &rank_by_node,
+                    &mut rank_by_node,
                 )?;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1512,7 +1512,7 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::Submit(batch) => {
-            handle_submit(batch, st, active, cancelled, finished)?;
+            handle_submit(batch, st, active, cancelled, finished, rank_by_node)?;
             Ok(false)
         }
     }
@@ -1522,8 +1522,9 @@ fn handle_submit(
     batch: BoundaryBatch,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
-    cancelled: &RecentRequestIds,
+    cancelled: &mut RecentRequestIds,
     finished: &mut RecentRequestIds,
+    rank_by_node: &mut HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     net_dbg!("head handle_submit enter request_id={} seq={} layer_end={}", batch.request_id, batch.seq, batch.layer_end);
     if let Some(existing) = active.get(&batch.request_id) {
@@ -1531,6 +1532,13 @@ fn handle_submit(
         let done = existing.done;
         if batch.seq != expected_seq {
             active.remove(&batch.request_id);
+            st.rollback_snapshots.remove(&batch.request_id);
+            if let Ok(frame) = Frame::control(CONTROL_REQUEST_ID, 0, ControlMsg::Cancel { request_id: batch.request_id, reason: Some("seq mismatch".into()), ack: false }) {
+                for (nid, sender) in &st.peer_senders {
+                    let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, nid, frame.clone(), &st.stop);
+                }
+            }
+            cancelled.insert_allow_stale(batch.request_id);
             if finished.insert_allow_stale(batch.request_id) {
                 emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
@@ -1545,6 +1553,13 @@ fn handle_submit(
         }
         if done {
             active.remove(&batch.request_id);
+            st.rollback_snapshots.remove(&batch.request_id);
+            if let Ok(frame) = Frame::control(CONTROL_REQUEST_ID, 0, ControlMsg::Cancel { request_id: batch.request_id, reason: Some("already completed".into()), ack: false }) {
+                for (nid, sender) in &st.peer_senders {
+                    let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, nid, frame.clone(), &st.stop);
+                }
+            }
+            cancelled.insert_allow_stale(batch.request_id);
             if finished.insert_allow_stale(batch.request_id) {
                 emit_head_event(&st, HeadEvent::Error {
                     request_id: batch.request_id,
@@ -1670,6 +1685,7 @@ fn handle_submit(
     {
         active.remove(&batch.request_id);
         mark_peer_disconnected(st, &rank0, &format!("send failed: {e:#}"));
+        *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
         if finished.insert_allow_stale(batch.request_id) {
             emit_head_event(&st, HeadEvent::Error {
                 request_id: batch.request_id,
@@ -2251,7 +2267,7 @@ fn handle_peer_inbound(
     active: &mut HashMap<u64, ActiveRequest>,
     cancelled: &mut RecentRequestIds,
     finished: &mut RecentRequestIds,
-    rank_by_node: &HashMap<String, usize>,
+    rank_by_node: &mut HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     match msg {
         PeerInbound::Frame { peer_id, conn_id, frame } => {
@@ -2263,6 +2279,7 @@ fn handle_peer_inbound(
             let Some(sender) = st.peer_senders.get(&peer_id) else { return Ok(()); };
             if sender.conn_id != conn_id { return Ok(()); }
             mark_peer_disconnected(st, &peer_id, "peer eof");
+            *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
             fail_requests_for_peer(st, active, finished, &peer_id, "peer disconnected");
             Ok(())
         }
@@ -2270,6 +2287,7 @@ fn handle_peer_inbound(
             let Some(sender) = st.peer_senders.get(&peer_id) else { return Ok(()); };
             if sender.conn_id != conn_id { return Ok(()); }
             mark_peer_disconnected(st, &peer_id, &format!("peer error: {error}"));
+            *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
             fail_requests_for_peer(st, active, finished, &peer_id, &format!("peer error: {error}"));
             Ok(())
         }
@@ -2283,7 +2301,7 @@ fn handle_peer_frame(
     active: &mut HashMap<u64, ActiveRequest>,
     cancelled: &mut RecentRequestIds,
     finished: &mut RecentRequestIds,
-    rank_by_node: &HashMap<String, usize>,
+    rank_by_node: &mut HashMap<String, usize>,
 ) -> anyhow::Result<()> {
     match frame {
         Frame::Activation { header, meta, payload, data_offset } => {
@@ -2432,6 +2450,7 @@ fn handle_peer_frame(
                 active.remove(&request_id);
                 cancelled.remove(&request_id);
                 mark_peer_disconnected(st, &next_node, &format!("send failed: {e:#}"));
+                *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
                 if finished.insert_allow_stale(request_id) {
                     emit_head_event(&st, HeadEvent::Error {
                         request_id,

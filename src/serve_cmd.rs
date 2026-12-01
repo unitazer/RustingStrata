@@ -2207,6 +2207,18 @@ pub(crate) fn handle(
             if !hr.reserve_assignment(&node_id, assignment.clone(), req_fp.as_deref().unwrap_or(""), &addr) {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"auto-discovery assignment conflicts with another active reservation; retry"}}));
             }
+            // Recheck contiguity after reserve to avoid stale-snapshot TOCTOU.
+            let fresh = hr.stats();
+            let mut fresh_prefix = hr.head_local_end();
+            loop {
+                let next = fresh.peers.iter().find(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == fresh_prefix));
+                let Some(p) = next else { break; };
+                fresh_prefix = p.range.as_ref().unwrap().end;
+            }
+            if assignment.layers.start != fresh_prefix {
+                hr.clear_assignment_reservation(&node_id);
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"auto-discovery assignment became stale; re-register worker"}}));
+            }
             // Return assignment only; worker must call /api/worker/ready after executor is ready.
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }
