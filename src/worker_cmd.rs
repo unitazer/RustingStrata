@@ -690,6 +690,11 @@ pub(crate) fn run_worker(
                 let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
                 let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
                 if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
+                let ra = &resp["assignment"];
+                let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
+                if ready_range.start != range.start || ready_range.end != range.end {
+                    anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
+                }
                 say!("worker auto-discovery: ready with {hurl}");
             }
             let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
@@ -796,6 +801,11 @@ pub(crate) fn run_worker(
                 let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
                 let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
                 if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
+                let ra = &resp["assignment"];
+                let ready_range = rusting_strata::net::protocol::LayerRange { start: ra["start"].as_u64().unwrap_or(range.start as u64) as u32, end: ra["end"].as_u64().unwrap_or(range.end as u64) as u32 };
+                if ready_range.start != range.start || ready_range.end != range.end {
+                    anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, range.start, range.end);
+                }
                 say!("worker auto-discovery: ready with {hurl}");
             }
     let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;

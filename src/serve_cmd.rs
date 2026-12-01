@@ -2130,8 +2130,17 @@ pub(crate) fn handle(
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
                 }).collect();
+            let rem_ple: Vec<u32> = hr.ple_layers().iter().copied().filter(|&l| l >= head_local_end && l < total_layers).map(|l| l - head_local_end).collect();
+            let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
             let assignment = if specs.len() == 1 {
                 rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers }
+            } else if !rem_ple.is_empty() || require_rank0_ple_remote {
+                let remote_layers = total_layers.saturating_sub(head_local_end);
+                rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
+                    .ok()
+                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
+                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
             } else {
                 let remote_layers = total_layers.saturating_sub(head_local_end);
                 rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
@@ -2140,6 +2149,9 @@ pub(crate) fn handle(
                     .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
                     .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
             };
+            if assignment.layers.start != head_local_end {
+                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with current head_local_end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, head_local_end)}}));
+            }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
             if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {

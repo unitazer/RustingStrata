@@ -1743,6 +1743,8 @@ fn handle_add_peer(
         ensure!(active.is_empty(), "cannot add peer while requests are active");
         ensure!(assignment.layers.end > assignment.layers.start, "empty assignment range");
         ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
+        let head_local_end = st.head_local_end.load(Ordering::Relaxed);
+        ensure!(assignment.layers.start == head_local_end, "assignment must be contiguous with head_local_end {head_local_end}");
         for (nid, ps) in &st.peer_senders {
             if nid == &node.node_id { continue; }
             let a = &assignment.layers;
