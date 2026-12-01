@@ -477,6 +477,7 @@ impl HeadRuntime {
                     submit_tx: submit_for_router,
                     trusted_ple_nodes: trusted_for_router,
                     head_local_end: head_local_for_router,
+                    pending_adds: HashMap::new(),
                 })
             })
             .context("spawn head router thread")?;
@@ -1250,6 +1251,7 @@ struct RouterState {
     submit_tx: SyncSender<SubmitCmd>,
     trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
     head_local_end: Arc<std::sync::atomic::AtomicU32>,
+    pending_adds: HashMap<String, std::ops::Range<u32>>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1398,6 +1400,7 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::AddPeerFailed { node_id, error } => {
+            st.pending_adds.remove(&node_id);
             net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
         }
@@ -1745,6 +1748,14 @@ fn handle_add_peer(
         ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
         let head_local_end = st.head_local_end.load(Ordering::Relaxed);
         ensure!(assignment.layers.start == head_local_end, "assignment must be contiguous with head_local_end {head_local_end}");
+        if st.pending_adds.contains_key(&node.node_id) {
+            anyhow::bail!("peer {} already has a pending add", node.node_id);
+        }
+        for (nid, r) in &st.pending_adds {
+            let a = &assignment.layers;
+            let overlap = a.start < r.end && r.start < a.end;
+            ensure!(!overlap, "assignment overlaps pending add for {nid}");
+        }
         for (nid, ps) in &st.peer_senders {
             if nid == &node.node_id { continue; }
             let a = &assignment.layers;
@@ -1767,6 +1778,7 @@ fn handle_add_peer(
         st.peer_senders.remove(&node.node_id);
         st.ordered_nodes.retain(|n| n != &node.node_id);
     }
+    st.pending_adds.insert(node.node_id.clone(), assignment.layers.start..assignment.layers.end);
     let cluster = st.cluster.clone();
     let model_id = st.model_id.clone();
     let model_fingerprints = st.model_fingerprints.clone();
@@ -1803,6 +1815,7 @@ fn handle_add_peer_ready(
     assignment: Assignment,
     peer: ConnectedPeer,
 ) {
+    st.pending_adds.remove(&node.node_id);
     if peer.runtime.stop.load(Ordering::Relaxed) {
         drop(peer.out_tx);
         return;
