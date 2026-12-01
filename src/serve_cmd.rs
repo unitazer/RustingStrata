@@ -2131,7 +2131,7 @@ pub(crate) fn handle(
             let mut connected_prefix_end = head_local_end;
             loop {
                 let next = snap.peers.iter().find(|p| {
-                    p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                    p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
                 });
                 let Some(p) = next else { break; };
                 connected_prefix_end = p.range.as_ref().unwrap().end;
@@ -2141,13 +2141,13 @@ pub(crate) fn handle(
                 let mut ok = true;
                 let mut seen = std::collections::BTreeSet::new();
                 loop {
-                    let next = snap.peers.iter().find(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
+                    let next = snap.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
                     let Some(p) = next else { break; };
                     if !seen.insert(p.node_id.clone()) { ok = false; break; }
                     end = p.range.as_ref().unwrap().end;
                 }
                 // any connected peer range outside contiguous connected prefix is bad
-                ok && !snap.peers.iter().any(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
+                ok && !snap.peers.iter().any(|p| p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
             };
             if !connected_noncontig {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
@@ -2288,7 +2288,7 @@ pub(crate) fn handle(
             let mut connected_prefix_end = head_local_end;
             loop {
                 let next = snap.peers.iter().find(|p| {
-                    p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                    p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
                 });
                 let Some(p) = next else { break; };
                 connected_prefix_end = p.range.as_ref().unwrap().end;
@@ -2298,13 +2298,13 @@ pub(crate) fn handle(
                 let mut ok = true;
                 let mut seen = std::collections::BTreeSet::new();
                 loop {
-                    let next = snap.peers.iter().find(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
+                    let next = snap.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
                     let Some(p) = next else { break; };
                     if !seen.insert(p.node_id.clone()) { ok = false; break; }
                     end = p.range.as_ref().unwrap().end;
                 }
                 // any connected peer range outside contiguous connected prefix is bad
-                ok && !snap.peers.iter().any(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
+                ok && !snap.peers.iter().any(|p| p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
             };
             if !connected_noncontig {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));

@@ -386,7 +386,7 @@ impl HeadRuntime {
                                 link: LinkStats::default(),
                                 last_heartbeat_unix_ms: None,
                                 outbound_queue_depth: 0,
-                                has_ple_table: node.capabilities.has_ple_table,
+                                has_ple_table: node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table,
                                 caps: pi.caps.clone(),
                                 memory: crate::net::telemetry::MemoryPressureSample::fallback(),
                                 mmap_residency_ratio: None,
@@ -442,9 +442,15 @@ impl HeadRuntime {
             })
             .unwrap_or((Vec::new(), false));
         let mut trusted_ple_nodes_set = BTreeSet::new();
-        for n in &cluster.nodes {
-            if n.capabilities.has_ple_table {
-                trusted_ple_nodes_set.insert(n.node_id.clone());
+        {
+            let st = stats.lock().unwrap_or_else(|e| e.into_inner());
+            for n in &cluster.nodes {
+                let trusted = if let Some(ps) = st.peers.get(&n.node_id) {
+                    if ps.connected { ps.has_ple_table } else { n.capabilities.has_ple_table }
+                } else {
+                    n.capabilities.has_ple_table
+                };
+                if trusted { trusted_ple_nodes_set.insert(n.node_id.clone()); }
             }
         }
         if cfg.head_local_has_ple_table {
