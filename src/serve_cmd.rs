@@ -2366,6 +2366,14 @@ pub(crate) fn handle(
                 hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
+            if let (Some(ls), Some(le)) = (v["loaded_start"].as_u64(), v["loaded_end"].as_u64()) {
+                let ls = ls as u32;
+                let le = le as u32;
+                if ls != assignment.layers.start || le != assignment.layers.end {
+                    hr.clear_assignment_reservation(&node_id);
+                    return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker loaded range {}..{} does not match assigned range {}..{}; re-register", ls, le, assignment.layers.start, assignment.layers.end)}}));
+                }
+            }
             if assignment.layers.start != connected_prefix_end {
                 hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));

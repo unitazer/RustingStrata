@@ -673,6 +673,8 @@ pub(crate) fn run_worker(
                     "node_id": node_id,
                     "addr": aaddr,
                     "model_fingerprint": model_fingerprint,
+                    "loaded_start": range.start,
+                    "loaded_end": range.end,
                     "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;
@@ -797,6 +799,8 @@ pub(crate) fn run_worker(
                     "node_id": node_id,
                     "addr": aaddr,
                     "model_fingerprint": model_fingerprint,
+                    "loaded_start": range.start,
+                    "loaded_end": range.end,
                     "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;

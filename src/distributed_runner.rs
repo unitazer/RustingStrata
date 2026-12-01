@@ -924,9 +924,14 @@ impl<'a> DistributedRunner<'a> {
         // Mismatch: restore and replay accepted prefix (first_token + accepted drafts).
         if let Err(e) = self.local.restore_rollback() {
             self.local.clear_rollback();
-            if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
-            self.poison(format!("spec mismatch local restore failed: {e:#}"));
-            return Err(e.context("spec mismatch local restore failed"));
+            if let Some(remote) = &self.remote {
+                let _ = remote.restore_rollback(rid);
+                let _ = remote.clear_rollback(rid);
+                remote.shutdown();
+            }
+            let msg = format!("spec mismatch local restore failed: {e:#}");
+            self.poison(msg.clone());
+            return Err(anyhow::anyhow!(msg));
         }
         if let Some(remote) = &self.remote {
             if let Err(e) = remote.restore_rollback(rid) {
