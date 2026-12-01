@@ -1720,6 +1720,7 @@ fn handle_apply_assignments(
         }
         let min_start = assignments.iter().map(|a| a.layers.start).min().unwrap_or(st.n_layer);
         st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+        st.assignment_generation = generation;
         let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
         for a in &assignments {
             if let Some(p) = stats.peers.get_mut(&a.node_id) {
@@ -1891,6 +1892,7 @@ fn handle_add_peer_ready(
     }
     st.ordered_nodes.sort_by_key(|n| st.peer_senders.get(n).map(|s| s.range.start).unwrap_or(u32::MAX));
     *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i,n)|(n.clone(),i)).collect();
+    let effective_has_ple = node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table;
     {
         let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
         let pi = &peer.peer_info;
@@ -1905,7 +1907,7 @@ fn handle_add_peer_ready(
                 link: LinkStats::default(),
                 last_heartbeat_unix_ms: None,
                 outbound_queue_depth: 0,
-                has_ple_table: node.capabilities.has_ple_table,
+                has_ple_table: effective_has_ple,
                 caps: pi.caps.clone(),
                 memory: crate::net::telemetry::MemoryPressureSample::fallback(),
                 mmap_residency_ratio: None,
@@ -1914,7 +1916,7 @@ fn handle_add_peer_ready(
             },
         );
     }
-    if node.capabilities.has_ple_table {
+    if effective_has_ple {
         st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
     }
     let min_start = st.peer_senders.values().map(|s| s.range.start)

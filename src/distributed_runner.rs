@@ -74,6 +74,7 @@ impl<'a> DistributedRunner<'a> {
         self.seq = 0;
         self.next_seq = 1;
         self.pending_events.clear();
+        self.last_draft_tokens.clear();
     }
 
     pub(crate) fn evaluate_scheduler_boundary(&mut self, request_id: u64) -> anyhow::Result<()> {
@@ -476,6 +477,7 @@ impl<'a> DistributedRunner<'a> {
         self.seq = 0;
         self.next_seq = 1;
         self.request_id = 0;
+        self.last_draft_tokens.clear();
     }
 
     pub(crate) fn fork_request_runner(&mut self) -> anyhow::Result<Self> {
@@ -533,6 +535,7 @@ impl<'a> DistributedRunner<'a> {
         self.cancelled
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.pending_events.clear();
+        self.last_draft_tokens.clear();
         if let Some(remote) = self.remote.as_ref() {
             if old_rid != 0 {
                 let _ = remote.cancel(old_rid, Some("superseded".into()));

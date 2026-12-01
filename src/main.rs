@@ -448,6 +448,7 @@ impl Runner<'_> {
             Runner::Distributed(d) => {
                 d.ensure_usable()?;
                 d.pending_events.clear();
+                d.last_draft_tokens.clear();
                 if let Some(remote) = &d.remote {
                     let rid = d.request_id;
                     let _ = remote.cancel(rid, Some("reset".into()));
