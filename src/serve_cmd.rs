@@ -2367,10 +2367,16 @@ pub(crate) fn handle(
                 hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));
             }
+            if hr.stats().pending_adds.iter().any(|(nid, _)| nid == &node_id) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"worker add already in progress; retry"}}));
+            }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
-                say!("worker ready: add_peer {}: {e:#}", node_id);
-                hr.clear_assignment_reservation(&node_id);
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {e:#}")}}));
+                let msg = format!("{e:#}");
+                say!("worker ready: add_peer {}: {msg}", node_id);
+                if !msg.contains("already has a pending add") {
+                    hr.clear_assignment_reservation(&node_id);
+                }
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {msg}")}}));
             }
             let _ = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))

@@ -1477,17 +1477,17 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::SaveRollback { request_id, resp } => {
-            let r = handle_rollback(request_id, RollbackKind::Save, st, active);
+            let r = handle_rollback(request_id, RollbackKind::Save, st, active, cancelled, finished);
             let _ = resp.send(r);
             Ok(false)
         }
         SubmitCmd::RestoreRollback { request_id, resp } => {
-            let r = handle_rollback(request_id, RollbackKind::Restore, st, active);
+            let r = handle_rollback(request_id, RollbackKind::Restore, st, active, cancelled, finished);
             let _ = resp.send(r);
             Ok(false)
         }
         SubmitCmd::ClearRollback { request_id } => {
-            let _ = handle_rollback(request_id, RollbackKind::Clear, st, active);
+            let _ = handle_rollback(request_id, RollbackKind::Clear, st, active, cancelled, finished);
             Ok(false)
         }
         SubmitCmd::ApplyAssignments {
@@ -1517,7 +1517,12 @@ fn handle_submit_cmd(
             {
                 let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
                 s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+                if let Some(p) = s.peers.get_mut(&node_id) {
+                    p.connected = false;
+                    p.has_ple_table = false;
+                }
             }
+            st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).remove(&node_id);
             let _ = resp.send(Err(anyhow!(error.clone())));
             net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
@@ -1965,6 +1970,11 @@ fn handle_add_peer(
         st.peer_senders.remove(&node.node_id);
         st.ordered_nodes.retain(|n| n != &node.node_id);
         *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).remove(&node.node_id);
+        if let Some(p) = st.stats.lock().unwrap_or_else(|e| e.into_inner()).peers.get_mut(&node.node_id) {
+            p.connected = false;
+            p.has_ple_table = false;
+        }
         let old_runtimes: Vec<PeerRuntime> = {
             let mut runtimes = st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner());
             let mut keep = Vec::with_capacity(runtimes.len());
@@ -2241,7 +2251,7 @@ fn handle_cancel(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RollbackKind { Save, Restore, Clear }
 
 fn handle_rollback(
@@ -2249,6 +2259,8 @@ fn handle_rollback(
     kind: RollbackKind,
     st: &mut RouterState,
     active: &mut HashMap<u64, ActiveRequest>,
+    cancelled: &mut RecentRequestIds,
+    finished: &mut RecentRequestIds,
 ) -> anyhow::Result<()> {
     ensure!(request_id != 0, "request_id must be non-zero");
     let msg = match kind {
@@ -2273,7 +2285,28 @@ fn handle_rollback(
         }
     }
     if let Some(e) = first_err {
-        if matches!(kind, RollbackKind::Save) {
+        if matches!(kind, RollbackKind::Save | RollbackKind::Restore) {
+            // Fail-closed: partial rollback broadcast can split-brain workers.
+            let _ = {
+                let reset = Frame::control(CONTROL_REQUEST_ID, 0, ControlMsg::Reset { reason: Some(format!("rollback {:?} broadcast failed for request {}", kind, request_id)) });
+                if let Ok(frame) = reset {
+                    for (node_id, sender) in &st.peer_senders {
+                        let _ = send_peer_frame(&sender.tx, &sender.outbound_depth, &st.stats, node_id, frame.clone(), &st.stop);
+                    }
+                }
+            };
+            let req_ids: Vec<u64> = active.keys().copied().collect();
+            for rid in req_ids {
+                active.remove(&rid);
+                st.rollback_snapshots.remove(&rid);
+                let _ = cancelled.insert_allow_stale(rid);
+                if finished.insert_allow_stale(rid) {
+                    emit_head_event(&st, HeadEvent::Error { request_id: rid, code: 502, message: format!("head rollback {:?} broadcast failed; router stopped: {e:#}", kind) });
+                }
+            }
+            st.rollback_snapshots.clear();
+            st.stop.store(true, Ordering::Relaxed);
+        } else {
             st.rollback_snapshots.remove(&request_id);
         }
         return Err(e);

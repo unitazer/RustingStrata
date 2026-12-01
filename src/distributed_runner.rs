@@ -932,6 +932,7 @@ impl<'a> DistributedRunner<'a> {
             if let Err(e) = remote.restore_rollback(rid) {
                 self.local.clear_rollback();
                 let _ = remote.clear_rollback(rid);
+                remote.shutdown();
                 let msg = format!("spec mismatch remote restore failed after local restore: {e:#}");
                 self.poison(msg.clone());
                 return Err(anyhow::anyhow!(msg));
