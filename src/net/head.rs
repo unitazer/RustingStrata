@@ -2389,6 +2389,8 @@ fn handle_peer_frame(
                     boundary_layer
                 );
                 emit_head_event(&st, HeadEvent::Terminal { request_id, seq, batch });
+                // Prevent duplicate terminal emission on replayed activation for same seq.
+                req.last_stage = usize::MAX;
                 return Ok(());
             }
             let Some(next_node) = find_node_for_layer_start(&st.peer_senders, boundary_layer) else {
