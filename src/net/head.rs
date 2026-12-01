@@ -1598,6 +1598,7 @@ fn handle_apply_assignments(
             active.is_empty(),
             "cannot apply assignments while requests are active (request boundary required)"
         );
+        ensure!(st.pending_adds.is_empty(), "cannot apply assignments while peer adds pending");
         let mut expected_start: Option<u32> = None;
         for (idx, a) in assignments.iter().enumerate() {
             let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
@@ -1804,6 +1805,7 @@ fn handle_add_peer(
             }
         });
     if let Err(e) = spawn_res {
+        st.pending_adds.remove(&node_id);
         let _ = resp.send(Err(anyhow!(e).context("spawn head add_peer connect thread")));
     }
 }
@@ -1813,18 +1815,27 @@ fn handle_add_peer_ready(
     rank_by_node: &mut HashMap<String, usize>,
     node: crate::net::config::NodeConfig,
     assignment: Assignment,
-    peer: ConnectedPeer,
+    mut peer: ConnectedPeer,
 ) {
     st.pending_adds.remove(&node.node_id);
-    if peer.runtime.stop.load(Ordering::Relaxed) {
-        drop(peer.out_tx);
-        return;
-    }
-    if st.peer_senders.contains_key(&node.node_id) {
+    let reject = (|| -> anyhow::Result<()> {
+        ensure!(!peer.runtime.stop.load(Ordering::Relaxed), "peer connection stopped");
+        ensure!(!st.peer_senders.contains_key(&node.node_id), "peer already connected");
+        let head_local_end = st.head_local_end.load(Ordering::Relaxed);
+        ensure!(assignment.layers.start == head_local_end, "stale add: assignment not contiguous with head_local_end");
+        ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
+        for (nid, ps) in &st.peer_senders {
+            let a = &assignment.layers; let b = &ps.range;
+            ensure!(!(a.start < b.end && b.start < a.end), "stale add overlaps peer {nid}");
+        }
+        Ok(())
+    })();
+    if let Err(e) = reject {
+        net_dbg!("head add_peer_ready rejected node={} err={e:#}", node.node_id);
         peer.runtime.stop.store(true, Ordering::Relaxed);
         drop(peer.out_tx);
-        if let Some(j) = peer.runtime.rx { let _ = j.join(); }
-        if let Some(j) = peer.runtime.tx { let _ = j.join(); }
+        if let Some(j) = peer.runtime.rx.take() { let _ = j.join(); }
+        if let Some(j) = peer.runtime.tx.take() { let _ = j.join(); }
         return;
     }
     st.peer_senders.insert(
@@ -1867,7 +1878,9 @@ fn handle_add_peer_ready(
     if node.capabilities.has_ple_table || peer.peer_info.caps.has_ple_table {
         st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
     }
-    let min_start = st.peer_senders.values().map(|s| s.range.start).min().unwrap_or(st.n_layer);
+    let min_start = st.peer_senders.values().map(|s| s.range.start)
+        .chain(st.pending_adds.values().map(|r| r.start))
+        .min().unwrap_or(st.n_layer);
     st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner()).push(peer.runtime);
 }
@@ -2342,7 +2355,9 @@ fn mark_peer_disconnected(st: &mut RouterState, peer_id: &str, reason: &str) {
     }
     st.peer_senders.remove(peer_id);
     st.ordered_nodes.retain(|n| n != peer_id);
-    let min_start = st.peer_senders.values().map(|s| s.range.start).min().unwrap_or(st.n_layer);
+    let min_start = st.peer_senders.values().map(|s| s.range.start)
+        .chain(st.pending_adds.values().map(|r| r.start))
+        .min().unwrap_or(st.n_layer);
     st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
 }
 
