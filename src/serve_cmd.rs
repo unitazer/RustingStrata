@@ -1462,6 +1462,7 @@ pub(crate) fn build_distributed_runner<'a>(
             .is_some_and(|n| n.capabilities.has_ple_table)
             || local_model_has_ple;
         hr_cfg.ple_layers = if local_model_has_ple { (0..total_layers).collect() } else { Vec::new() };
+        hr_cfg.require_rank0_ple = local_model_has_ple;
         Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
             &cluster,
             hr_cfg,
@@ -2094,6 +2095,12 @@ pub(crate) fn handle(
                     occupied.push((nid.clone(), r.start..r.end));
                 }
             }
+            for (nid, a) in hr.assignment_reservations_snapshot() {
+                if nid == node_id { continue; }
+                if !occupied.iter().any(|(n, _)| n == &nid) {
+                    occupied.push((nid, a.layers.start..a.layers.end));
+                }
+            }
             let mut connected_prefix_end = head_local_end;
             loop {
                 let next = occupied.iter().find(|(_, r)| r.start == connected_prefix_end).cloned();
@@ -2152,7 +2159,9 @@ pub(crate) fn handle(
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
-            hr.reserve_assignment(&node_id, assignment.clone(), req_fp.as_deref().unwrap_or(""), &addr);
+            if !hr.reserve_assignment(&node_id, assignment.clone(), req_fp.as_deref().unwrap_or(""), &addr) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"auto-discovery assignment conflicts with another active reservation; retry"}}));
+            }
             // Return assignment only; worker must call /api/worker/ready after executor is ready.
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }
@@ -2208,6 +2217,12 @@ pub(crate) fn handle(
                 if nid == &node_id { continue; }
                 if !occupied.iter().any(|(n, _)| n == nid) {
                     occupied.push((nid.clone(), r.start..r.end));
+                }
+            }
+            for (nid, a) in hr.assignment_reservations_snapshot() {
+                if nid == node_id { continue; }
+                if !occupied.iter().any(|(n, _)| n == &nid) {
+                    occupied.push((nid, a.layers.start..a.layers.end));
                 }
             }
             let mut connected_prefix_end = head_local_end;
@@ -2271,6 +2286,7 @@ pub(crate) fn handle(
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
             if assignment.layers.start != connected_prefix_end && assignment.layers.start != head_local_end {
+                hr.clear_assignment_reservation(&node_id);
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));
             }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {

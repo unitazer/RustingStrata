@@ -109,6 +109,8 @@ pub struct HeadRuntimeConfig {
     pub head_local_has_ple_table: bool,
     /// PLE layers present in the model; used to validate PLE-required assignments.
     pub ple_layers: Vec<u32>,
+    /// Whether rank 0 must have a PLE table when model has PLE.
+    pub require_rank0_ple: bool,
 }
 
 impl HeadRuntimeConfig {
@@ -124,6 +126,7 @@ impl HeadRuntimeConfig {
             model_fingerprints: Vec::new(),
             head_local_has_ple_table: false,
             ple_layers: Vec::new(),
+            require_rank0_ple: false,
         }
     }
 }
@@ -484,6 +487,7 @@ impl HeadRuntime {
                     head_local_end: head_local_for_router,
                     pending_adds: HashMap::new(),
                     ple_layers: router_cfg.ple_layers.clone(),
+                    require_rank0_ple: router_cfg.require_rank0_ple,
                 })
             })
             .context("spawn head router thread")?;
@@ -598,11 +602,16 @@ impl HeadRuntime {
         rx.recv().map_err(|_| anyhow!("head router dropped add_peer response"))?
     }
 
-    pub fn reserve_assignment(&self, node_id: &str, assignment: Assignment, model_fingerprint: &str, addr: &str) {
+    pub fn reserve_assignment(&self, node_id: &str, assignment: Assignment, model_fingerprint: &str, addr: &str) -> bool {
         let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+        let overlap = m.iter().any(|(nid, (a, _, _, _))| {
+            nid != node_id && a.layers.start < assignment.layers.end && assignment.layers.start < a.layers.end
+        });
+        if overlap { return false; }
         m.insert(node_id.to_string(), (assignment, model_fingerprint.to_string(), addr.to_string(), now));
+        true
     }
 
     pub fn peek_assignment_reservation(&self, node_id: &str, model_fingerprint: &str, addr: &str) -> Option<Assignment> {
@@ -620,6 +629,18 @@ impl HeadRuntime {
         m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
         let ok = m.get(node_id).is_some_and(|(_, fp, a, _)| fp == model_fingerprint && a == addr);
         if ok { m.remove(node_id).map(|(asg, _, _, _)| asg) } else { None }
+    }
+
+    pub fn clear_assignment_reservation(&self, node_id: &str) {
+        let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+        m.remove(node_id);
+    }
+
+    pub fn assignment_reservations_snapshot(&self) -> Vec<(String, Assignment)> {
+        let mut m = self.assignment_reservations.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        m.retain(|_, (_, _, _, t)| now.duration_since(*t).as_secs() < 600);
+        m.iter().map(|(k, (a, _, _, _))| (k.clone(), a.clone())).collect()
     }
 
     pub fn recv_event_timeout(&self, timeout: Duration) -> anyhow::Result<Option<HeadEvent>> {
@@ -1288,6 +1309,7 @@ struct RouterState {
     head_local_end: Arc<std::sync::atomic::AtomicU32>,
     pending_adds: HashMap<String, std::ops::Range<u32>>,
     ple_layers: Vec<u32>,
+    require_rank0_ple: bool,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1857,6 +1879,15 @@ fn handle_add_peer(
                 ensure!(!overlap, "assignment overlaps known assigned peer {}", p.node_id);
             }
         }
+        let needs_ple = (st.require_rank0_ple && assignment.layers.start == 0)
+            || st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
+        ensure!(
+            !needs_ple || node.capabilities.has_ple_table,
+            "peer {} lacks PLE table for PLE-required range {}..{}",
+            node.node_id,
+            assignment.layers.start,
+            assignment.layers.end
+        );
         Ok(())
     })() {
         let _ = resp.send(Err(e));
@@ -1985,7 +2016,8 @@ fn handle_add_peer_ready(
             let overlap = a.start < r.end && r.start < a.end;
             ensure!(!overlap, "stale add overlaps pending add for {nid}");
         }
-        let needs_ple = st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
+        let needs_ple = (st.require_rank0_ple && assignment.layers.start == 0)
+            || st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
         ensure!(
             !needs_ple || effective_has_ple,
             "peer {} lacks effective PLE table for PLE-required range {}..{}",

@@ -1033,6 +1033,7 @@ fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>)
         if let Some(mut ex) = st.executors.remove(request_id) {
             if let Err(e) = ex.reset() {
                 st.active_requests.remove(request_id);
+                st.rollback_requests.remove(request_id);
                 st.retired.insert_allow_stale(*request_id);
                 return Err(anyhow::Error::new(BoundaryClearResetFailure {
                     request_ids: ids.clone(),
@@ -1042,6 +1043,7 @@ fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>)
             st.idle.push(ex);
         }
         st.active_requests.remove(request_id);
+        st.rollback_requests.remove(request_id);
         st.retired.insert_allow_stale(*request_id);
     }
     Ok(())
