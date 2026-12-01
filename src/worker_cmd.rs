@@ -367,7 +367,7 @@ pub(crate) fn run_worker(
             "node_id": node_id,
             "addr": advertise_addr,
             "model_fingerprint": model_fingerprint,
-            "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") || cfg_model.n_embd_ple > 0 },
+            "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") },
         });
         let resp: serde_json::Value = {
             let s = serde_json::to_string(&reg_body)?;

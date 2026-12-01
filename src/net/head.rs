@@ -810,6 +810,7 @@ enum SubmitCmd {
         node: crate::net::config::NodeConfig,
         assignment: Assignment,
         peer: ConnectedPeer,
+        resp: SyncSender<anyhow::Result<()>>,
     },
     AddPeerFailed {
         node_id: String,
@@ -1395,12 +1396,16 @@ fn handle_submit_cmd(
             handle_add_peer(st, active, rank_by_node, node, assignment, resp);
             Ok(false)
         }
-        SubmitCmd::AddPeerReady { node, assignment, peer } => {
-            handle_add_peer_ready(st, rank_by_node, node, assignment, peer);
+        SubmitCmd::AddPeerReady { node, assignment, peer, resp } => {
+            handle_add_peer_ready(st, rank_by_node, node, assignment, peer, resp);
             Ok(false)
         }
         SubmitCmd::AddPeerFailed { node_id, error } => {
             st.pending_adds.remove(&node_id);
+    let min_start = st.peer_senders.values().map(|s| s.range.start)
+        .chain(st.pending_adds.values().map(|r| r.start))
+        .min().unwrap_or(st.n_layer);
+    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
             net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
         }
@@ -1794,8 +1799,7 @@ fn handle_add_peer(
         .spawn(move || {
             match connect_peer(&node, &cluster, &model_id, &assignment, 64, assignment_generation, &model_fingerprints, inbound_tx, stop) {
                 Ok(peer) => {
-                    let _ = submit_tx.send(SubmitCmd::AddPeerReady { node: node.clone(), assignment: assignment.clone(), peer });
-                    let _ = resp_thread.send(Ok(()));
+                    let _ = submit_tx.send(SubmitCmd::AddPeerReady { node: node.clone(), assignment: assignment.clone(), peer, resp: resp_thread });
                 }
                 Err(e) => {
                     let err = format!("{e:#}");
@@ -1806,6 +1810,10 @@ fn handle_add_peer(
         });
     if let Err(e) = spawn_res {
         st.pending_adds.remove(&node_id);
+    let min_start = st.peer_senders.values().map(|s| s.range.start)
+        .chain(st.pending_adds.values().map(|r| r.start))
+        .min().unwrap_or(st.n_layer);
+    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
         let _ = resp.send(Err(anyhow!(e).context("spawn head add_peer connect thread")));
     }
 }
@@ -1816,6 +1824,7 @@ fn handle_add_peer_ready(
     node: crate::net::config::NodeConfig,
     assignment: Assignment,
     mut peer: ConnectedPeer,
+    resp: SyncSender<anyhow::Result<()>>,
 ) {
     st.pending_adds.remove(&node.node_id);
     let reject = (|| -> anyhow::Result<()> {
@@ -1832,10 +1841,15 @@ fn handle_add_peer_ready(
     })();
     if let Err(e) = reject {
         net_dbg!("head add_peer_ready rejected node={} err={e:#}", node.node_id);
+        let min_start = st.peer_senders.values().map(|s| s.range.start)
+            .chain(st.pending_adds.values().map(|r| r.start))
+            .min().unwrap_or(st.n_layer);
+        st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
         peer.runtime.stop.store(true, Ordering::Relaxed);
         drop(peer.out_tx);
         if let Some(j) = peer.runtime.rx.take() { let _ = j.join(); }
         if let Some(j) = peer.runtime.tx.take() { let _ = j.join(); }
+        let _ = resp.send(Err(e));
         return;
     }
     st.peer_senders.insert(
@@ -1883,6 +1897,7 @@ fn handle_add_peer_ready(
         .min().unwrap_or(st.n_layer);
     st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner()).push(peer.runtime);
+    let _ = resp.send(Ok(()));
 }
 
 fn handle_cancel(
