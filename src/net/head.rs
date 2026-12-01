@@ -221,8 +221,9 @@ pub struct HeadRuntime {
     peers: Arc<Mutex<Vec<PeerRuntime>>>,
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
-    trusted_ple_nodes: BTreeSet<String>,
+    trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
     model_fingerprints: Vec<ModelFingerprint>,
+    head_local_end: u32,
 }
 
 struct PeerRuntime {
@@ -394,10 +395,32 @@ impl HeadRuntime {
         let model_id_for_router = model_id.clone();
         let router_stash = event_stash.clone();
         let router_stash_overflow = Arc::new(AtomicBool::new(false));
+        let (ple_layers, require_rank0_ple) = cluster
+            .model(&model_id)
+            .map(|m| {
+                if m.n_embd_ple > 0 {
+                    ((0..n_layer).collect::<Vec<u32>>(), true)
+                } else {
+                    (Vec::new(), false)
+                }
+            })
+            .unwrap_or((Vec::new(), false));
+        let mut trusted_ple_nodes_set = BTreeSet::new();
+        for n in &cluster.nodes {
+            if n.capabilities.has_ple_table {
+                trusted_ple_nodes_set.insert(n.node_id.clone());
+            }
+        }
+        if cfg.head_local_has_ple_table {
+            trusted_ple_nodes_set.insert(cfg.node_id.clone());
+        }
+        let trusted_ple_nodes = Arc::new(Mutex::new(trusted_ple_nodes_set));
+
         let cluster_owned = cluster.clone();
         let peers_for_router = peers_arc.clone();
         let inbound_for_router = inbound_tx.clone();
         let submit_for_router = submit_tx.clone();
+        let trusted_for_router = trusted_ple_nodes.clone();
         drop(inbound_tx);
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
@@ -422,29 +445,12 @@ impl HeadRuntime {
                     peer_runtimes: peers_for_router,
                     inbound_tx: inbound_for_router,
                     submit_tx: submit_for_router,
+                    trusted_ple_nodes: trusted_for_router,
                 })
             })
             .context("spawn head router thread")?;
 
-        let (ple_layers, require_rank0_ple) = cluster
-            .model(&model_id)
-            .map(|m| {
-                if m.n_embd_ple > 0 {
-                    ((0..n_layer).collect::<Vec<u32>>(), true)
-                } else {
-                    (Vec::new(), false)
-                }
-            })
-            .unwrap_or((Vec::new(), false));
-        let mut trusted_ple_nodes = BTreeSet::new();
-        for n in &cluster.nodes {
-            if n.capabilities.has_ple_table {
-                trusted_ple_nodes.insert(n.node_id.clone());
-            }
-        }
-        if cfg.head_local_has_ple_table {
-            trusted_ple_nodes.insert(cfg.node_id.clone());
-        }
+        let head_local_end = assignments.iter().map(|a| a.layers.start).min().unwrap_or(n_layer);
         Ok(Self {
             stop,
             event_rx: Mutex::new(event_rx),
@@ -457,6 +463,7 @@ impl HeadRuntime {
             require_rank0_ple,
             trusted_ple_nodes,
             model_fingerprints: cfg.model_fingerprints.clone(),
+            head_local_end,
         })
     }
 
@@ -522,10 +529,11 @@ impl HeadRuntime {
     /// requests are in flight or membership changes.
     pub fn apply_assignments(&self, assignments: Vec<Assignment>, generation: u64) -> anyhow::Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed), "head runtime is stopped");
+        let trusted = self.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         crate::net::partition::validate_ple_assignment(
             &assignments,
             &self.ple_layers,
-            &self.trusted_ple_nodes,
+            &trusted,
             self.require_rank0_ple,
         )?;
         let (tx, rx) = sync_channel(1);
@@ -679,8 +687,8 @@ impl HeadRuntime {
         self.stats.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
     }
 
-    pub fn trusted_ple_nodes(&self) -> &BTreeSet<String> {
-        &self.trusted_ple_nodes
+    pub fn trusted_ple_nodes(&self) -> BTreeSet<String> {
+        self.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn model_fingerprints(&self) -> &[ModelFingerprint] {
@@ -693,6 +701,10 @@ impl HeadRuntime {
 
     pub fn require_rank0_ple(&self) -> bool {
         self.require_rank0_ple
+    }
+
+    pub fn head_local_end(&self) -> u32 {
+        self.head_local_end
     }
 
     pub fn shutdown(&self) {
@@ -1199,6 +1211,7 @@ struct RouterState {
     peer_runtimes: Arc<Mutex<Vec<PeerRuntime>>>,
     inbound_tx: SyncSender<PeerInbound>,
     submit_tx: SyncSender<SubmitCmd>,
+    trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1785,6 +1798,9 @@ fn handle_add_peer_ready(
                 storage_backed: pi.caps.mmap_weights || storage_tier_from_caps(&pi.caps.storage_tier).is_storage_backed(),
             },
         );
+    }
+    if node.capabilities.has_ple_table || peer.peer_info.caps.has_ple_table {
+        st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
     }
     st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner()).push(peer.runtime);
 }

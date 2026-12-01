@@ -2063,26 +2063,28 @@ pub(crate) fn handle(
                 if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
                 if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
             }
-            let mut nodes = cluster.nodes.clone();
-            if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
-            else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
-            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
-                .map(|n| rusting_strata::net::partition::NodePartitionSpec {
-                    node_id: n.node_id.clone(),
-                    weight: worker_node_weight(n),
-                    max_layers: None,
-                    has_ple_table: n.capabilities.has_ple_table,
-                }).collect();
+            let head_local_end = hr.head_local_end();
+            if head_local_end >= total_layers {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker"}}));
+            }
+            // MVP: single-worker auto-discovery gets tail after head local range.
+            let mut assignment = Some(rusting_strata::net::partition::Assignment {
+                node_id: node_id.clone(),
+                rank: 0,
+                layers: head_local_end..total_layers,
+            });
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
-            let assignment = if !ple_layers.is_empty() || require_rank0_ple {
-                rusting_strata::net::partition::bootstrap_contiguous_with_ple(total_layers, &specs, ple_layers, require_rank0_ple)
-                    .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-            } else {
-                rusting_strata::net::partition::bootstrap_contiguous(total_layers, &specs)
-                    .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-            };
+            if !ple_layers.is_empty() || require_rank0_ple {
+                let trusted = hr.trusted_ple_nodes();
+                let mut ok = true;
+                if require_rank0_ple && head_local_end == 0 && !node_cfg.capabilities.has_ple_table { ok = false; }
+                for &pl in ple_layers {
+                    if pl >= head_local_end && pl < total_layers && !node_cfg.capabilities.has_ple_table { ok = false; }
+                }
+                let _ = trusted; // head may be trusted; worker validated by caps
+                if !ok { assignment = None; }
+            }
             let Some(assignment) = assignment else {
                 return send(&mut w, "500 Internal Server Error", json!({"error":{"message":"could not compute assignment"}}));
             };

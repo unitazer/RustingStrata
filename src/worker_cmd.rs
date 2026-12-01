@@ -363,7 +363,7 @@ pub(crate) fn run_worker(
             "node_id": node_id,
             "addr": advertise_addr,
             "model_fingerprint": model_fingerprint,
-            "caps": { "cpu_executor": true, "has_gpu": engine.gpu },
+            "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": cfg_model.n_embd_ple > 0 },
         });
         let resp: serde_json::Value = {
             let s = serde_json::to_string(&reg_body)?;
