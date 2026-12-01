@@ -1885,7 +1885,17 @@ fn handle_add_peer_ready(
         ensure!(!peer.runtime.stop.load(Ordering::Relaxed), "peer connection stopped");
         ensure!(!st.peer_senders.contains_key(&node.node_id), "peer already connected");
         let head_local_end = st.head_local_end.load(Ordering::Relaxed);
-        ensure!(assignment.layers.start == head_local_end, "stale add: assignment not contiguous with head_local_end");
+        let mut contiguous_prefix_end = head_local_end;
+        loop {
+            let next = st.peer_senders.iter().find(|(nid, ps)| *nid != &node.node_id && ps.range.start == contiguous_prefix_end);
+            let Some((_, ps)) = next else { break; };
+            contiguous_prefix_end = ps.range.end;
+        }
+        ensure!(
+            assignment.layers.start == head_local_end || assignment.layers.start == contiguous_prefix_end,
+            "stale add: assignment not contiguous with head_local_end/connected prefix (head_local_end={}, prefix_end={}, got {}..{})",
+            head_local_end, contiguous_prefix_end, assignment.layers.start, assignment.layers.end
+        );
         ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
         for (nid, ps) in &st.peer_senders {
             let a = &assignment.layers; let b = &ps.range;

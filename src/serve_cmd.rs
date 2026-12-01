@@ -2079,42 +2079,62 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
             let snap = hr.stats();
-            let connected: std::collections::BTreeSet<String> = snap.peers.iter()
-                .filter(|p| p.connected && p.node_id != node_id)
-                .map(|p| p.node_id.clone())
-                .collect();
+            let mut connected_prefix_end = head_local_end;
+            loop {
+                let next = snap.peers.iter().find(|p| {
+                    p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                });
+                let Some(p) = next else { break; };
+                let Some(r) = p.range.as_ref() else { break; };
+                connected_prefix_end = r.end;
+            }
+            let noncontig = snap.peers.iter().any(|p| {
+                p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end))
+            });
+            if noncontig {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+            }
+            let rejoin = snap.peers.iter().find(|p| {
+                p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
+            }).and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
+            let connected_other: std::collections::BTreeSet<String> = snap.peers.iter()
+                .filter(|p| p.connected && p.node_id != node_id)
+                .map(|p| p.node_id.clone())
+                .collect();
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected.contains(&n.node_id))
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected_other.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
                 }).collect();
-            let rem_ple: Vec<u32> = hr.ple_layers().iter().copied().filter(|&l| l >= head_local_end && l < total_layers).map(|l| l - head_local_end).collect();
-            let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
-            let assignment = if specs.len() == 1 {
-                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers }
-            } else if !rem_ple.is_empty() || require_rank0_ple_remote {
-                let remote_layers = total_layers.saturating_sub(head_local_end);
-                rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
-                    .ok()
-                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
+            let assignment = if let Some(r) = rejoin {
+                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: r.start..r.end }
             } else {
-                let remote_layers = total_layers.saturating_sub(head_local_end);
-                rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
-                    .ok()
-                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
+                let rem_ple: Vec<u32> = hr.ple_layers().iter().copied()
+                    .filter(|&l| l >= connected_prefix_end && l < total_layers)
+                    .map(|l| l - connected_prefix_end)
+                    .collect();
+                let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
+                let remote_layers = total_layers.saturating_sub(connected_prefix_end);
+                let chosen = if specs.len() == 1 {
+                    Some(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: 0..remote_layers })
+                } else if !rem_ple.is_empty() || require_rank0_ple_remote {
+                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
+                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                } else {
+                    rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
+                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                };
+                chosen.map(|mut a| { a.layers = (a.layers.start + connected_prefix_end)..(a.layers.end + connected_prefix_end); a })
+                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: connected_prefix_end..total_layers })
             };
-            if assignment.layers.start != head_local_end {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with current head_local_end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, head_local_end)}}));
+            if assignment.layers.start != connected_prefix_end {
+                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
             }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
@@ -2163,42 +2183,62 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
             let snap = hr.stats();
-            let connected: std::collections::BTreeSet<String> = snap.peers.iter()
-                .filter(|p| p.connected && p.node_id != node_id)
-                .map(|p| p.node_id.clone())
-                .collect();
+            let mut connected_prefix_end = head_local_end;
+            loop {
+                let next = snap.peers.iter().find(|p| {
+                    p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                });
+                let Some(p) = next else { break; };
+                let Some(r) = p.range.as_ref() else { break; };
+                connected_prefix_end = r.end;
+            }
+            let noncontig = snap.peers.iter().any(|p| {
+                p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end))
+            });
+            if noncontig {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+            }
+            let rejoin = snap.peers.iter().find(|p| {
+                p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
+            }).and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
+            let connected_other: std::collections::BTreeSet<String> = snap.peers.iter()
+                .filter(|p| p.connected && p.node_id != node_id)
+                .map(|p| p.node_id.clone())
+                .collect();
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected.contains(&n.node_id))
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected_other.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
                 }).collect();
-            let rem_ple: Vec<u32> = hr.ple_layers().iter().copied().filter(|&l| l >= head_local_end && l < total_layers).map(|l| l - head_local_end).collect();
-            let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
-            let assignment = if specs.len() == 1 {
-                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers }
-            } else if !rem_ple.is_empty() || require_rank0_ple_remote {
-                let remote_layers = total_layers.saturating_sub(head_local_end);
-                rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
-                    .ok()
-                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
+            let assignment = if let Some(r) = rejoin {
+                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: r.start..r.end }
             } else {
-                let remote_layers = total_layers.saturating_sub(head_local_end);
-                rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
-                    .ok()
-                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
-                    .map(|mut a| { a.layers = (a.layers.start + head_local_end)..(a.layers.end + head_local_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers })
+                let rem_ple: Vec<u32> = hr.ple_layers().iter().copied()
+                    .filter(|&l| l >= connected_prefix_end && l < total_layers)
+                    .map(|l| l - connected_prefix_end)
+                    .collect();
+                let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
+                let remote_layers = total_layers.saturating_sub(connected_prefix_end);
+                let chosen = if specs.len() == 1 {
+                    Some(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: 0..remote_layers })
+                } else if !rem_ple.is_empty() || require_rank0_ple_remote {
+                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
+                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                } else {
+                    rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
+                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                };
+                chosen.map(|mut a| { a.layers = (a.layers.start + connected_prefix_end)..(a.layers.end + connected_prefix_end); a })
+                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: connected_prefix_end..total_layers })
             };
-            if assignment.layers.start != head_local_end {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with current head_local_end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, head_local_end)}}));
+            if assignment.layers.start != connected_prefix_end {
+                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
             }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
