@@ -1460,6 +1460,7 @@ pub(crate) fn build_distributed_runner<'a>(
             .node(node_id)
             .is_some_and(|n| n.capabilities.has_ple_table)
             || local_model_has_ple;
+        hr_cfg.ple_layers = if local_model_has_ple { (0..total_layers).collect() } else { Vec::new() };
         Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
             &cluster,
             hr_cfg,

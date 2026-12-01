@@ -107,6 +107,8 @@ pub struct HeadRuntimeConfig {
     pub model_fingerprints: Vec<ModelFingerprint>,
     /// Trusted PLE capability for the head node (configured capability or local model PLE table known at runtime).
     pub head_local_has_ple_table: bool,
+    /// PLE layers present in the model; used to validate PLE-required assignments.
+    pub ple_layers: Vec<u32>,
 }
 
 impl HeadRuntimeConfig {
@@ -121,6 +123,7 @@ impl HeadRuntimeConfig {
             assignment_generation: 1,
             model_fingerprints: Vec::new(),
             head_local_has_ple_table: false,
+            ple_layers: Vec::new(),
         }
     }
 }
@@ -478,6 +481,7 @@ impl HeadRuntime {
                     trusted_ple_nodes: trusted_for_router,
                     head_local_end: head_local_for_router,
                     pending_adds: HashMap::new(),
+                    ple_layers: router_cfg.ple_layers.clone(),
                 })
             })
             .context("spawn head router thread")?;
@@ -1254,6 +1258,7 @@ struct RouterState {
     trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
     head_local_end: Arc<std::sync::atomic::AtomicU32>,
     pending_adds: HashMap<String, std::ops::Range<u32>>,
+    ple_layers: Vec<u32>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1853,6 +1858,7 @@ fn handle_add_peer_ready(
     resp: SyncSender<anyhow::Result<()>>,
 ) {
     st.pending_adds.remove(&node.node_id);
+    let effective_has_ple = node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table;
     let reject = (|| -> anyhow::Result<()> {
         ensure!(!peer.runtime.stop.load(Ordering::Relaxed), "peer connection stopped");
         ensure!(!st.peer_senders.contains_key(&node.node_id), "peer already connected");
@@ -1863,6 +1869,14 @@ fn handle_add_peer_ready(
             let a = &assignment.layers; let b = &ps.range;
             ensure!(!(a.start < b.end && b.start < a.end), "stale add overlaps peer {nid}");
         }
+        let needs_ple = st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
+        ensure!(
+            !needs_ple || effective_has_ple,
+            "peer {} lacks effective PLE table for PLE-required range {}..{}",
+            node.node_id,
+            assignment.layers.start,
+            assignment.layers.end
+        );
         Ok(())
     })();
     if let Err(e) = reject {
@@ -1892,7 +1906,6 @@ fn handle_add_peer_ready(
     }
     st.ordered_nodes.sort_by_key(|n| st.peer_senders.get(n).map(|s| s.range.start).unwrap_or(u32::MAX));
     *rank_by_node = st.ordered_nodes.iter().enumerate().map(|(i,n)|(n.clone(),i)).collect();
-    let effective_has_ple = node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table;
     {
         let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
         let pi = &peer.peer_info;
