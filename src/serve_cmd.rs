@@ -2315,9 +2315,6 @@ pub(crate) fn handle(
                 chosen.map(|mut a| { a.layers = (a.layers.start + connected_prefix_end)..(a.layers.end + connected_prefix_end); a })
                     .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: connected_prefix_end..total_layers })
             };
-            if assignment.layers.start != connected_prefix_end {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
-            }
             let Some(reserved) = hr.peek_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr) else {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"reservation missing or expired; re-register"}}));
             };
