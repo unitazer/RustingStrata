@@ -2063,37 +2063,10 @@ pub(crate) fn handle(
                 if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
                 if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
             }
-            let head_local_end = hr.head_local_end();
-            if head_local_end >= total_layers {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker"}}));
-            }
-            // MVP: single-worker auto-discovery gets tail after head local range.
-            let mut assignment = Some(rusting_strata::net::partition::Assignment {
-                node_id: node_id.clone(),
-                rank: 0,
-                layers: head_local_end..total_layers,
-            });
-            let ple_layers = hr.ple_layers();
-            let require_rank0_ple = hr.require_rank0_ple();
-            if !ple_layers.is_empty() || require_rank0_ple {
-                let trusted = hr.trusted_ple_nodes();
-                let mut ok = true;
-                if require_rank0_ple && head_local_end == 0 && !node_cfg.capabilities.has_ple_table { ok = false; }
-                for &pl in ple_layers {
-                    if pl >= head_local_end && pl < total_layers && !node_cfg.capabilities.has_ple_table { ok = false; }
-                }
-                let _ = trusted; // head may be trusted; worker validated by caps
-                if !ok { assignment = None; }
-            }
-            let Some(assignment) = assignment else {
-                return send(&mut w, "500 Internal Server Error", json!({"error":{"message":"could not compute assignment"}}));
-            };
-            let a = rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: assignment.rank, layers: assignment.layers.clone() };
-            if let Err(e) = hr.add_peer(node_cfg, a.clone()) {
-                say!("worker register: add_peer {}: {e:#}", node_id);
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker register/add_peer failed: {e:#}")}}));
-            }
-            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": a.layers.start, "end": a.layers.end, "rank": a.rank}}))
+            // Dynamic registration into a live distributed runner requires safe repartition of local/remote
+            // executors and slot pools. Until that path exists, reject rather than reporting false success.
+            let _ = node_cfg;
+            return send(&mut w, "501 Not Implemented", json!({"error":{"message":"dynamic worker auto-discovery registration is not yet supported for live repartition; start head with --network-config including workers and use worker --model <path> --head <head-ip:port> [--node-id <id>] after restart", "type":"not_implemented"}}));
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {

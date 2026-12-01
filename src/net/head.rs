@@ -223,7 +223,7 @@ pub struct HeadRuntime {
     require_rank0_ple: bool,
     trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
     model_fingerprints: Vec<ModelFingerprint>,
-    head_local_end: u32,
+    head_local_end: Arc<std::sync::atomic::AtomicU32>,
 }
 
 struct PeerRuntime {
@@ -421,6 +421,9 @@ impl HeadRuntime {
         let inbound_for_router = inbound_tx.clone();
         let submit_for_router = submit_tx.clone();
         let trusted_for_router = trusted_ple_nodes.clone();
+        let head_local_end_val = assignments.iter().map(|a| a.layers.start).min().unwrap_or(n_layer);
+        let head_local_end = Arc::new(std::sync::atomic::AtomicU32::new(head_local_end_val));
+        let head_local_for_router = head_local_end.clone();
         drop(inbound_tx);
         let router = thread::Builder::new()
             .name(format!("head-router-{}", cfg.node_id))
@@ -446,11 +449,10 @@ impl HeadRuntime {
                     inbound_tx: inbound_for_router,
                     submit_tx: submit_for_router,
                     trusted_ple_nodes: trusted_for_router,
+                    head_local_end: head_local_for_router,
                 })
             })
             .context("spawn head router thread")?;
-
-        let head_local_end = assignments.iter().map(|a| a.layers.start).min().unwrap_or(n_layer);
         Ok(Self {
             stop,
             event_rx: Mutex::new(event_rx),
@@ -704,7 +706,7 @@ impl HeadRuntime {
     }
 
     pub fn head_local_end(&self) -> u32 {
-        self.head_local_end
+        self.head_local_end.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn shutdown(&self) {
@@ -1212,6 +1214,7 @@ struct RouterState {
     inbound_tx: SyncSender<PeerInbound>,
     submit_tx: SyncSender<SubmitCmd>,
     trusted_ple_nodes: Arc<Mutex<BTreeSet<String>>>,
+    head_local_end: Arc<std::sync::atomic::AtomicU32>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1668,6 +1671,8 @@ fn handle_apply_assignments(
         for (i, n) in st.ordered_nodes.iter().enumerate() {
             rank_by_node.insert(n.clone(), i);
         }
+        let min_start = assignments.iter().map(|a| a.layers.start).min().unwrap_or(st.n_layer);
+        st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
         let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
         for a in &assignments {
             if let Some(p) = stats.peers.get_mut(&a.node_id) {
@@ -1802,6 +1807,8 @@ fn handle_add_peer_ready(
     if node.capabilities.has_ple_table || peer.peer_info.caps.has_ple_table {
         st.trusted_ple_nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(node.node_id.clone());
     }
+    let min_start = st.peer_senders.values().map(|s| s.range.start).min().unwrap_or(st.n_layer);
+    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     st.peer_runtimes.lock().unwrap_or_else(|e| e.into_inner()).push(peer.runtime);
 }
 
