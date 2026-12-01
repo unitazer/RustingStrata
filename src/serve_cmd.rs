@@ -2074,6 +2074,9 @@ pub(crate) fn handle(
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             // MVP guard: dynamic registration is safe only when no other remote workers are connected.
             let snap = hr.stats();
+            if snap.pending_adds.iter().any(|(nid, _)| nid == &node_id) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"worker add already in progress; retry"}}));
+            }
             let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
             let other_pending = snap.pending_adds.iter().any(|(nid, _)| nid != &node_id);
             let other_assigned_peer = snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));

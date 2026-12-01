@@ -623,6 +623,7 @@ impl HeadRuntime {
             let Some(r) = p.range.as_ref() else { continue; };
             if assignment.layers.start < r.end && r.start < assignment.layers.end { return false; }
         }
+        if st.pending_adds.iter().any(|(nid, _)| nid == node_id) { return false; }
         for (nid, r) in &st.pending_adds {
             if nid == node_id { continue; }
             if assignment.layers.start < r.end && r.start < assignment.layers.end { return false; }
