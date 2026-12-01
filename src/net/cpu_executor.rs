@@ -170,6 +170,13 @@ impl<'a> CpuRangeExecutor<'a> {
         self.output_logits = None;
         self.draft_tokens.clear();
         if self.is_last_part() {
+            let batch_tokens = self.last_batch.as_ref().unwrap().tokens.clone();
+            let can_commit_mtp = self.mtp.is_some() && batch_tokens.len() == nt_usize;
+            if self.mtp.is_some() && batch_tokens.len() != nt_usize {
+                // Without real tokens we cannot safely advance committed MTP state.
+                self.mtp = Some(Mtp::default());
+                self.draft_tokens.clear();
+            }
             let mut logits_out = Vec::with_capacity(nt_usize * self.model.cfg.n_vocab);
             let mut last_hid = None;
             for t in 0..nt_usize {
@@ -191,6 +198,12 @@ impl<'a> CpuRangeExecutor<'a> {
                     emb_slice,
                     Some(&mut self.ple_hist),
                 )?;
+                if can_commit_mtp {
+                    let tok = batch_tokens[t];
+                    if let Some(mtp) = self.mtp.as_mut() {
+                        let _ = self.model.mtp_step(mtp, &x, tok);
+                    }
+                }
                 if t + 1 == nt_usize { last_hid = Some(x.clone()); }
                 let logits = self.model.output_logits(&x)?;
                 logits_out.extend_from_slice(&logits);

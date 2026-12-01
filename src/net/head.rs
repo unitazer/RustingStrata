@@ -2780,6 +2780,7 @@ fn activation_to_boundary(
         n_embd: meta.n_embd,
         flags: BoundaryFlags::default(),
         draft_tokens: meta.draft_tokens.clone(),
+        tokens: meta.tokens.clone(),
     };
     batch.validate().context("invalid activation boundary")?;
     Ok(batch)
@@ -2805,6 +2806,7 @@ fn boundary_to_activation_frame(
         n_embd: batch.n_embd,
         dtype,
         draft_tokens: batch.draft_tokens.clone(),
+        tokens: batch.tokens.clone(),
     };
     Frame::activation(request_id, seq, meta, data).context("encode activation frame")
 }

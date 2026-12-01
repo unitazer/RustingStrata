@@ -398,7 +398,8 @@ impl<'a> DistributedRunner<'a> {
             anyhow::bail!("remote scheduler assignment apply failed");
         }
 
-        if let Some(exec) = new_local {
+        if let Some(mut exec) = new_local {
+            exec.set_mtp_draft_n(self.mtp_draft_n);
             self.local = exec;
             self.scheduler_local_range = local_a.layers.clone();
         }
@@ -487,11 +488,12 @@ impl<'a> DistributedRunner<'a> {
             start: self.scheduler_local_range.start,
             end: self.scheduler_local_range.end,
         };
-        let local = if let Some(reload) = self.local_reload.as_mut() {
+        let mut local = if let Some(reload) = self.local_reload.as_mut() {
             reload(range.clone())?
         } else {
             anyhow::bail!("distributed runner cannot fork: no local reload factory");
         };
+        local.set_mtp_draft_n(self.mtp_draft_n);
         Ok(Self {
             model: self.model,
             local,
@@ -611,6 +613,7 @@ impl<'a> DistributedRunner<'a> {
             batch.emb = Some(emb);
             batch.flags.has_emb = true;
         }
+        batch.tokens = tokens.to_vec();
         batch
     }
 

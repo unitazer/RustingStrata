@@ -53,6 +53,9 @@ pub struct BoundaryBatch {
     /// Greedy draft tokens proposed by terminal stage (MTP/spec). Empty when none.
     #[serde(default)]
     pub draft_tokens: Vec<u32>,
+    /// Input token IDs for this batch (used for MTP committed-state advance). Empty when unavailable.
+    #[serde(default)]
+    pub tokens: Vec<u32>,
 }
 
 impl Default for BoundaryBatch {
@@ -72,6 +75,7 @@ impl Default for BoundaryBatch {
             n_embd: 0,
             flags: BoundaryFlags::default(),
             draft_tokens: Vec::new(),
+            tokens: Vec::new(),
         }
     }
 }

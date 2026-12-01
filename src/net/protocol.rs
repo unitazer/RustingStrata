@@ -127,12 +127,16 @@ pub struct ActivationMeta {
     pub n_embd: u32,
     pub dtype: DType,
     /// Greedy draft tokens proposed by terminal stage (MTP/spec). Empty when none.
+    #[serde(default)]
     pub draft_tokens: Vec<u32>,
+    /// Input token IDs for this batch (used for MTP committed-state advance).
+    #[serde(default)]
+    pub tokens: Vec<u32>,
 }
 
 impl Default for ActivationMeta {
     fn default() -> Self {
-        Self { model_id: String::new(), session_id: 0, layer_start: 0, layer_end: 0, nt: 0, pos: 0, rope_offset: 0, n_embd: 0, dtype: DType::F32, draft_tokens: Vec::new() }
+        Self { model_id: String::new(), session_id: 0, layer_start: 0, layer_end: 0, nt: 0, pos: 0, rope_offset: 0, n_embd: 0, dtype: DType::F32, draft_tokens: Vec::new(), tokens: Vec::new() }
     }
 }
 
@@ -509,6 +513,7 @@ mod tests {
             n_embd: 4096,
             dtype: DType::F32,
             draft_tokens: Vec::new(),
+            tokens: Vec::new(),
         }
     }
 
