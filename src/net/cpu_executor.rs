@@ -327,6 +327,7 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
         out.rope_offset = last.rope_offset;
         out.mrope_pos = last.mrope_pos.clone();
         out.flags.has_mrope = last.flags.has_mrope;
+        out.tokens = last.tokens.clone();
         Ok(out)
     }
 

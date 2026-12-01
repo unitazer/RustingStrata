@@ -139,6 +139,7 @@ impl<'a> StageExecutor for GpuRangeExecutor<'a> {
         out.rope_offset = last.rope_offset;
         out.mrope_pos = last.mrope_pos.clone();
         out.flags.has_mrope = last.flags.has_mrope;
+        out.tokens = last.tokens.clone();
         if let Some(emb) = emb {
             out.emb = Some(emb);
             out.flags.has_emb = true;

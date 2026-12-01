@@ -2249,8 +2249,12 @@ fn handle_rollback(
     }
     match kind {
         RollbackKind::Restore => {
-            if let Some(snap) = st.rollback_snapshots.get(&request_id).copied() {
-                active.insert(request_id, snap);
+            if active.contains_key(&request_id) {
+                if let Some(snap) = st.rollback_snapshots.get(&request_id).copied() {
+                    active.insert(request_id, snap);
+                }
+            } else {
+                st.rollback_snapshots.remove(&request_id);
             }
         }
         RollbackKind::Clear => {
