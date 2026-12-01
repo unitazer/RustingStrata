@@ -2211,7 +2211,7 @@ pub(crate) fn handle(
             let fresh = hr.stats();
             let mut fresh_prefix = hr.head_local_end();
             loop {
-                let next = fresh.peers.iter().find(|p| p.node_id != node_id && p.connected && p.range.as_ref().is_some_and(|r| r.start == fresh_prefix));
+                let next = fresh.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == fresh_prefix));
                 let Some(p) = next else { break; };
                 fresh_prefix = p.range.as_ref().unwrap().end;
             }

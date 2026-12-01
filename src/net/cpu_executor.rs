@@ -370,6 +370,8 @@ impl<'a> StageExecutor for CpuRangeExecutor<'a> {
 
     fn set_mtp_draft_n(&mut self, n: usize) { self.mtp_draft_n = n; }
 
+    fn supports_rollback(&self) -> bool { true }
+
     fn save_rollback(&mut self) -> anyhow::Result<()> {
         self.rollback = Some(CpuRollback {
             layers: self.layers.clone(),

@@ -839,6 +839,17 @@ impl<'a> DistributedRunner<'a> {
             let logits = self.step_token(first_token)?;
             return Ok((vec![first_token], logits));
         }
+        if !self.local.supports_rollback() {
+            let logits = self.step_token(first_token)?;
+            return Ok((vec![first_token], logits));
+        }
+        if let Some(remote) = &self.remote {
+            let st = remote.stats();
+            if st.peers.iter().any(|p| p.connected && !p.caps.supports_rollback) {
+                let logits = self.step_token(first_token)?;
+                return Ok((vec![first_token], logits));
+            }
+        }
         let draft = std::mem::take(&mut self.last_draft_tokens);
         let rid = self.request_id;
         anyhow::ensure!(rid != 0, "distributed spec step before prefill");

@@ -264,6 +264,9 @@ pub trait StageExecutor: Send {
     /// Set number of draft tokens to propose on terminal decode. Default: ignore.
     fn set_mtp_draft_n(&mut self, _n: usize) {}
 
+    /// Whether this executor supports speculative rollback. Default: false.
+    fn supports_rollback(&self) -> bool { false }
+
     /// Save rollback point for speculative verification. Default: unsupported.
     fn save_rollback(&mut self) -> anyhow::Result<()> { bail!("rollback not supported for this executor") }
 

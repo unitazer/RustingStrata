@@ -1038,6 +1038,7 @@ fn connect_peer(
         storage_tier: head_node.map(|n| n.capabilities.storage_tier.as_str().to_string()).unwrap_or_default(),
         mmap_weights: head_node.map(|n| n.capabilities.mmap_weights).unwrap_or(false),
         storage_bytes: head_node.and_then(|n| n.memory.storage_bytes),
+        supports_rollback: false,
     };
     let hello = HelloParams {
         node_id: head_node

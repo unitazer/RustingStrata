@@ -517,6 +517,7 @@ pub(crate) fn run_worker(
         storage_tier: node.capabilities.storage_tier.as_str().to_string(),
         mmap_weights: node.capabilities.mmap_weights,
         storage_bytes: node.memory.storage_bytes,
+        supports_rollback: !(want_gpu || node.capabilities.gpu_executor || detected_gpu),
     };
     let local_hello = HelloParams {
         node_id: node_id.clone(),

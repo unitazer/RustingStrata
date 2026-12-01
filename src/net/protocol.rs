@@ -171,6 +171,8 @@ pub struct NodeWireCaps {
     pub storage_tier: String,
     pub mmap_weights: bool,
     pub storage_bytes: Option<u64>,
+    #[serde(default)]
+    pub supports_rollback: bool,
 }
 
 /// Control-plane messages. Encoded with bincode v2 serde mode.
