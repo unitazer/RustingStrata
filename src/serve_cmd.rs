@@ -2079,33 +2079,42 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
             let snap = hr.stats();
+            let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
+            for p in &snap.peers {
+                if p.node_id == node_id { continue; }
+                if let Some(r) = p.range.as_ref() {
+                    if p.connected || snap.pending_adds.iter().any(|(nid, _)| nid == &p.node_id) {
+                        occupied.push((p.node_id.clone(), r.start..r.end));
+                    }
+                }
+            }
+            for (nid, r) in &snap.pending_adds {
+                if nid == &node_id { continue; }
+                if !occupied.iter().any(|(n, _)| n == nid) {
+                    occupied.push((nid.clone(), r.start..r.end));
+                }
+            }
             let mut connected_prefix_end = head_local_end;
             loop {
-                let next = snap.peers.iter().find(|p| {
-                    p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
-                });
-                let Some(p) = next else { break; };
-                let Some(r) = p.range.as_ref() else { break; };
+                let next = occupied.iter().find(|(_, r)| r.start == connected_prefix_end).cloned();
+                let Some((_, r)) = next else { break; };
                 connected_prefix_end = r.end;
             }
-            let noncontig = snap.peers.iter().any(|p| {
-                p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end))
-            });
+            let noncontig = occupied.iter().any(|(_, r)| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end));
             if noncontig {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected/pending remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
             }
             let rejoin = snap.peers.iter().find(|p| {
-                p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
+                p.node_id == node_id && !p.connected
+                    && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
+                    && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
             }).and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
-            let connected_other: std::collections::BTreeSet<String> = snap.peers.iter()
-                .filter(|p| p.connected && p.node_id != node_id)
-                .map(|p| p.node_id.clone())
-                .collect();
+            let occupied_ids: std::collections::BTreeSet<String> = occupied.iter().map(|(n, _)| n.clone()).collect();
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected_other.contains(&n.node_id))
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !occupied_ids.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
@@ -2138,7 +2147,9 @@ pub(crate) fn handle(
             }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
-            if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
+            let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
+                || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
+            if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
             // Return assignment only; worker must call /api/worker/ready after executor is ready.
@@ -2183,33 +2194,42 @@ pub(crate) fn handle(
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
             let snap = hr.stats();
+            let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
+            for p in &snap.peers {
+                if p.node_id == node_id { continue; }
+                if let Some(r) = p.range.as_ref() {
+                    if p.connected || snap.pending_adds.iter().any(|(nid, _)| nid == &p.node_id) {
+                        occupied.push((p.node_id.clone(), r.start..r.end));
+                    }
+                }
+            }
+            for (nid, r) in &snap.pending_adds {
+                if nid == &node_id { continue; }
+                if !occupied.iter().any(|(n, _)| n == nid) {
+                    occupied.push((nid.clone(), r.start..r.end));
+                }
+            }
             let mut connected_prefix_end = head_local_end;
             loop {
-                let next = snap.peers.iter().find(|p| {
-                    p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
-                });
-                let Some(p) = next else { break; };
-                let Some(r) = p.range.as_ref() else { break; };
+                let next = occupied.iter().find(|(_, r)| r.start == connected_prefix_end).cloned();
+                let Some((_, r)) = next else { break; };
                 connected_prefix_end = r.end;
             }
-            let noncontig = snap.peers.iter().any(|p| {
-                p.connected && p.node_id != node_id && p.range.as_ref().is_some_and(|r| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end))
-            });
+            let noncontig = occupied.iter().any(|(_, r)| r.start < connected_prefix_end && !(r.start >= head_local_end && r.end <= connected_prefix_end));
             if noncontig {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"already-connected/pending remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
             }
             let rejoin = snap.peers.iter().find(|p| {
-                p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
+                p.node_id == node_id && !p.connected
+                    && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
+                    && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
             }).and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
-            let connected_other: std::collections::BTreeSet<String> = snap.peers.iter()
-                .filter(|p| p.connected && p.node_id != node_id)
-                .map(|p| p.node_id.clone())
-                .collect();
+            let occupied_ids: std::collections::BTreeSet<String> = occupied.iter().map(|(n, _)| n.clone()).collect();
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected_other.contains(&n.node_id))
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !occupied_ids.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
@@ -2242,7 +2262,9 @@ pub(crate) fn handle(
             }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
-            if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
+            let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
+                || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
+            if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {

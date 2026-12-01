@@ -180,6 +180,7 @@ pub struct HeadStatsSnapshot {
     pub node_id: String,
     pub active_requests: usize,
     pub peers: Vec<PeerSnapshot>,
+    pub pending_adds: Vec<(String, LayerRange)>,
 }
 
 impl HeadStatsSnapshot {
@@ -866,11 +867,12 @@ struct HeadStatsInner {
     node_id: String,
     active_requests: usize,
     peers: HashMap<String, PeerStatsInner>,
+    pending_adds: Vec<(String, LayerRange)>,
 }
 
 impl HeadStatsInner {
     fn new(node_id: String) -> Self {
-        Self { node_id, active_requests: 0, peers: HashMap::new() }
+        Self { node_id, active_requests: 0, peers: HashMap::new(), pending_adds: Vec::new() }
     }
 
     fn snapshot(&self) -> HeadStatsSnapshot {
@@ -899,6 +901,7 @@ impl HeadStatsInner {
             node_id: self.node_id.clone(),
             active_requests: self.active_requests,
             peers,
+            pending_adds: self.pending_adds.clone(),
         }
     }
 }
@@ -1435,6 +1438,10 @@ fn handle_submit_cmd(
                 .min()
                 .unwrap_or(st.n_layer);
             st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+                s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+            }
             let _ = resp.send(Err(anyhow!(error.clone())));
             net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
@@ -1841,6 +1848,10 @@ fn handle_add_peer(
         st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
     }
     st.pending_adds.insert(node.node_id.clone(), assignment.layers.start..assignment.layers.end);
+    {
+        let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+    }
     let min_start = st.peer_senders.values().map(|s| s.range.start)
         .chain(st.pending_adds.values().map(|r| r.start))
         .min()
@@ -1874,10 +1885,15 @@ fn handle_add_peer(
         });
     if let Err(e) = spawn_res {
         st.pending_adds.remove(&node_id);
-    let min_start = st.peer_senders.values().map(|s| s.range.start)
-        .chain(st.pending_adds.values().map(|r| r.start))
-        .min().unwrap_or(st.n_layer);
-    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+        let min_start = st.peer_senders.values().map(|s| s.range.start)
+            .chain(st.pending_adds.values().map(|r| r.start))
+            .min()
+            .unwrap_or(st.n_layer);
+        st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+        }
         let _ = resp.send(Err(anyhow!(e).context("spawn head add_peer connect thread")));
     }
 }
@@ -1891,6 +1907,10 @@ fn handle_add_peer_ready(
     resp: SyncSender<anyhow::Result<()>>,
 ) {
     st.pending_adds.remove(&node.node_id);
+    {
+        let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+    }
     let effective_has_ple = node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table;
     let reject = (|| -> anyhow::Result<()> {
         ensure!(!peer.runtime.stop.load(Ordering::Relaxed), "peer connection stopped");
