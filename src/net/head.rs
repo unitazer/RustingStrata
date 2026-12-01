@@ -1784,7 +1784,18 @@ fn handle_add_peer(
         ensure!(assignment.layers.end > assignment.layers.start, "empty assignment range");
         ensure!(assignment.layers.end <= st.n_layer, "assignment end exceeds n_layer");
         let head_local_end = st.head_local_end.load(Ordering::Relaxed);
-        ensure!(assignment.layers.start == head_local_end, "assignment must be contiguous with head_local_end {head_local_end}");
+        let mut contiguous_prefix_end = head_local_end;
+        loop {
+            let next = st.peer_senders.iter().find(|(nid, ps)| {
+                *nid != &node.node_id && ps.range.start == contiguous_prefix_end
+            });
+            let Some((_, ps)) = next else { break; };
+            contiguous_prefix_end = ps.range.end;
+        }
+        ensure!(
+            assignment.layers.start == head_local_end || assignment.layers.start == contiguous_prefix_end,
+            "assignment must be contiguous with head_local_end {head_local_end} or connected prefix end {contiguous_prefix_end}"
+        );
         if st.pending_adds.contains_key(&node.node_id) {
             anyhow::bail!("peer {} already has a pending add", node.node_id);
         }
