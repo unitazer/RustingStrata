@@ -815,6 +815,7 @@ enum SubmitCmd {
     AddPeerFailed {
         node_id: String,
         error: String,
+        resp: SyncSender<anyhow::Result<()>>,
     },
     Shutdown,
 }
@@ -1400,12 +1401,14 @@ fn handle_submit_cmd(
             handle_add_peer_ready(st, rank_by_node, node, assignment, peer, resp);
             Ok(false)
         }
-        SubmitCmd::AddPeerFailed { node_id, error } => {
+        SubmitCmd::AddPeerFailed { node_id, error, resp } => {
             st.pending_adds.remove(&node_id);
-    let min_start = st.peer_senders.values().map(|s| s.range.start)
-        .chain(st.pending_adds.values().map(|r| r.start))
-        .min().unwrap_or(st.n_layer);
-    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+            let min_start = st.peer_senders.values().map(|s| s.range.start)
+                .chain(st.pending_adds.values().map(|r| r.start))
+                .min()
+                .unwrap_or(st.n_layer);
+            st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+            let _ = resp.send(Err(anyhow!(error.clone())));
             net_dbg!("head add_peer failed node={} err={}", node_id, error);
             Ok(false)
         }
@@ -1774,10 +1777,18 @@ fn handle_add_peer(
         let _ = resp.send(Err(e));
         return;
     }
-    if st.peer_senders.contains_key(&node.node_id) {
-        let is_connected = st.stats.lock().unwrap_or_else(|e| e.into_inner()).peers.get(&node.node_id).map(|p| p.connected).unwrap_or(false);
+    if let Some(existing) = st.peer_senders.get(&node.node_id) {
+        let is_connected = st.stats.lock().unwrap_or_else(|e| e.into_inner())
+            .peers.get(&node.node_id).map(|p| p.connected).unwrap_or(false);
         if is_connected {
-            let _ = resp.send(Ok(()));
+            if existing.range.start == assignment.layers.start && existing.range.end == assignment.layers.end {
+                let _ = resp.send(Ok(()));
+            } else {
+                let _ = resp.send(Err(anyhow!(
+                    "peer {} already connected with range {}..{}, requested {}..{}",
+                    node.node_id, existing.range.start, existing.range.end, assignment.layers.start, assignment.layers.end
+                )));
+            }
             return;
         }
         // stale sender - allow replacement
@@ -1803,8 +1814,11 @@ fn handle_add_peer(
                 }
                 Err(e) => {
                     let err = format!("{e:#}");
-                    let _ = submit_tx.send(SubmitCmd::AddPeerFailed { node_id: node.node_id.clone(), error: err.clone() });
-                    let _ = resp_thread.send(Err(anyhow!(err)));
+                    let _ = submit_tx.send(SubmitCmd::AddPeerFailed {
+                        node_id: node.node_id.clone(),
+                        error: err.clone(),
+                        resp: resp_thread,
+                    });
                 }
             }
         });
