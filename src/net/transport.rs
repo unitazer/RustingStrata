@@ -728,23 +728,25 @@ fn validate_model_fingerprints(
     expected_fingerprints: &[ModelFingerprint],
 ) -> anyhow::Result<()> {
     for expected in expected_fingerprints {
-        let Some(peer) = peer_fingerprints
-            .iter()
-            .find(|fp| fp.model_id == expected.model_id)
-        else {
-            bail!(
-                "missing model fingerprint for model {} from node {}",
+        if let Some(peer) = peer_fingerprints.iter().find(|fp| fp.model_id == expected.model_id) {
+            ensure!(
+                peer.fingerprint == expected.fingerprint,
+                "model fingerprint mismatch for model {} from node {}: expected {}, got {}",
                 expected.model_id,
-                peer_node_id
+                peer_node_id,
+                expected.fingerprint,
+                peer.fingerprint
             );
-        };
+            continue;
+        }
+        // Auto-discovery tolerance: worker may advertise fingerprint under file-stem model ID
+        // while head expects cluster model ID. Accept if a unique fingerprint value matches.
+        let value_matches: Vec<_> = peer_fingerprints.iter().filter(|fp| fp.fingerprint == expected.fingerprint).collect();
         ensure!(
-            peer.fingerprint == expected.fingerprint,
-            "model fingerprint mismatch for model {} from node {}: expected {}, got {}",
+            value_matches.len() == 1,
+            "missing model fingerprint for model {} from node {}",
             expected.model_id,
-            peer_node_id,
-            expected.fingerprint,
-            peer.fingerprint
+            peer_node_id
         );
     }
     Ok(())

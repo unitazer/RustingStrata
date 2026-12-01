@@ -2042,6 +2042,12 @@ pub(crate) fn handle(
             if snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: other remote workers already connected; restart head with full --network-config for multi-worker topology changes"}}));
             }
+            let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
+            if let Some(fp) = &req_fp {
+                if !hr.model_fingerprints().is_empty() && !hr.model_fingerprints().iter().any(|m| m.fingerprint == *fp) {
+                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
+                }
+            }
             let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
                 let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
                 n.node_id = node_id.clone();
@@ -2051,6 +2057,12 @@ pub(crate) fn handle(
             node_cfg.address = addr.clone();
             node_cfg.node_id = node_id.clone();
             node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
+            if let Some(caps) = v.get("caps") {
+                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_ple_table = b; }
+                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.cpu_executor = b; }
+                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
+                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
+            }
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
@@ -2062,8 +2074,15 @@ pub(crate) fn handle(
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
                 }).collect();
-            let assignment = rusting_strata::net::partition::bootstrap_contiguous(total_layers, &specs)
-                .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id));
+            let ple_layers = hr.ple_layers();
+            let require_rank0_ple = hr.require_rank0_ple();
+            let assignment = if !ple_layers.is_empty() || require_rank0_ple {
+                rusting_strata::net::partition::bootstrap_contiguous_with_ple(total_layers, &specs, ple_layers, require_rank0_ple)
+                    .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+            } else {
+                rusting_strata::net::partition::bootstrap_contiguous(total_layers, &specs)
+                    .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+            };
             let Some(assignment) = assignment else {
                 return send(&mut w, "500 Internal Server Error", json!({"error":{"message":"could not compute assignment"}}));
             };

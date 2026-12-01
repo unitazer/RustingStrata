@@ -222,6 +222,7 @@ pub struct HeadRuntime {
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
     trusted_ple_nodes: BTreeSet<String>,
+    model_fingerprints: Vec<ModelFingerprint>,
 }
 
 struct PeerRuntime {
@@ -455,6 +456,7 @@ impl HeadRuntime {
             ple_layers,
             require_rank0_ple,
             trusted_ple_nodes,
+            model_fingerprints: cfg.model_fingerprints.clone(),
         })
     }
 
@@ -679,6 +681,18 @@ impl HeadRuntime {
 
     pub fn trusted_ple_nodes(&self) -> &BTreeSet<String> {
         &self.trusted_ple_nodes
+    }
+
+    pub fn model_fingerprints(&self) -> &[ModelFingerprint] {
+        &self.model_fingerprints
+    }
+
+    pub fn ple_layers(&self) -> &[u32] {
+        &self.ple_layers
+    }
+
+    pub fn require_rank0_ple(&self) -> bool {
+        self.require_rank0_ple
     }
 
     pub fn shutdown(&self) {

@@ -336,6 +336,7 @@ pub(crate) fn run_worker(
                     match server_handshake(&mut conn, &accept_hello, &accept_expect) {
                         Ok(peer) => {
                             if accepted_tx.send((conn, peer, peer_addr)).is_err() { break; }
+                            break; // one connection is enough for this worker session
                         }
                         Err(e) => { say!("worker: handshake failed from {peer_addr}: {e:#}"); }
                     }
