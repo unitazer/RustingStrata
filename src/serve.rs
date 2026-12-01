@@ -11,6 +11,7 @@ pub struct Request {
     pub path: String,
     pub host: String,
     pub auth: String,
+    pub worker_key: String,
     pub json: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
@@ -28,7 +29,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     h.read_line(&mut line)?;
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
-    let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut len, mut host, mut auth, mut worker_key, mut json, mut proxied, mut chunked) =
+        (0, String::new(), String::new(), String::new(), false, false, false);
     loop {
         line.clear();
         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
@@ -41,6 +43,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "host" => host = v.to_string(),
             "authorization" => auth = v.to_string(),
+            "x-worker-key" => worker_key = v.to_string(),
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => json = v.starts_with("application/json"),
@@ -77,7 +80,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         body.resize(len, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Request { method, path, host, auth, json, proxied, body, queued: None })
+    Ok(Request { method, path, host, auth, worker_key, json, proxied, body, queued: None })
 }
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays

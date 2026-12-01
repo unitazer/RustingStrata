@@ -340,6 +340,9 @@ pub(crate) struct Hosting {
     /// Allow remote shutdown via HTTP POST /api/shutdown (and propagate to workers). Disabled by default.
     #[arg(long, default_value_t = false)]
     pub(crate) allow_remote_shutdown: bool,
+    /// Shared key for worker auto-discovery register/ready endpoints when --api-key is enabled.
+    #[arg(long)]
+    pub(crate) worker_key: Option<String>,
 }
 
 use distributed_runner::{DistributedRunner, LocalReloadFactory};
@@ -1715,6 +1718,9 @@ pub(crate) enum Cmd {
         /// Allow remote shutdown via HTTP POST /shutdown on the worker listen port. Disabled by default.
         #[arg(long, default_value_t = false)]
         allow_remote_shutdown: bool,
+        /// Shared key for auto-discovery register/ready when head has --api-key enabled.
+        #[arg(long)]
+        worker_key: Option<String>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -3952,6 +3958,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 slot_dir: host.slot_save_path,
                 network: net.clone(),
                 allow_remote_shutdown: host.allow_remote_shutdown,
+                worker_key: host.worker_key.clone(),
                 distributed_head: std::sync::Mutex::new(None),
             };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -4073,6 +4080,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             node_id,
             network_config,
             allow_remote_shutdown,
+            worker_key,
             engine,
         } => {
             term::live(true);
@@ -4081,7 +4089,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string())
                 }).unwrap_or_else(|| "worker".to_string())
             });
-            run_worker(model, head, addr, node_id, network_config, allow_remote_shutdown, engine)?;
+            run_worker(model, head, addr, node_id, network_config, allow_remote_shutdown, worker_key, engine)?;
         }
     }
     Ok(())

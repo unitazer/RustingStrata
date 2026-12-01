@@ -1303,14 +1303,36 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
         }
 
         match st.inbound_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(msg) => handle_peer_inbound(
-                msg,
-                &mut st,
-                &mut active,
-                &mut cancelled,
-                &mut finished,
-                &rank_by_node,
-            )?,
+            Ok(msg) => {
+                // Drain pending submit cmds before handling inbound so AddPeerReady/AddPeerFailed
+                // are not starved by a rejected-assignment error frame from the same peer.
+                loop {
+                    match st.submit_rx.try_recv() {
+                        Ok(cmd) => {
+                            if handle_submit_cmd(
+                                cmd,
+                                &mut st,
+                                &mut active,
+                                &mut cancelled,
+                                &mut finished,
+                                &mut rank_by_node,
+                            )? {
+                                return Ok(());
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    }
+                }
+                handle_peer_inbound(
+                    msg,
+                    &mut st,
+                    &mut active,
+                    &mut cancelled,
+                    &mut finished,
+                    &rank_by_node,
+                )?;
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }

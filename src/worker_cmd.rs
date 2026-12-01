@@ -269,6 +269,7 @@ pub(crate) fn run_worker(
     node_id: String,
     network_config: Option<PathBuf>,
     allow_remote_shutdown: bool,
+    worker_key: Option<String>,
     engine: Engine,
 ) -> anyhow::Result<()> {
     use rusting_strata::net::config::{ClusterConfig, NodeRole};
@@ -325,7 +326,9 @@ pub(crate) fn run_worker(
         });
         let resp: serde_json::Value = {
             let s = serde_json::to_string(&reg_body)?;
-            let r = ureq::post(&register_url).header("Content-Type","application/json").send(s.as_bytes())
+            let mut req = ureq::post(&register_url).header("Content-Type","application/json");
+            if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
+            let r = req.send(s.as_bytes())
                 .map_err(|e| anyhow::anyhow!("worker register failed: {e}"))?;
             let mut body = r.into_body();
             let txt = body.read_to_string().map_err(|e| anyhow::anyhow!("worker register response: {e}"))?;
@@ -670,7 +673,9 @@ pub(crate) fn run_worker(
                     "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;
-                let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())
+                let mut req = ureq::post(&ready_url).header("Content-Type","application/json");
+                if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
+                let r = req.send(s.as_bytes())
                     .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
                 let mut rb = r.into_body();
                 let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
@@ -781,7 +786,9 @@ pub(crate) fn run_worker(
                     "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": local_has_ple_table },
                 });
                 let s = serde_json::to_string(&ready_body)?;
-                let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())
+                let mut req = ureq::post(&ready_url).header("Content-Type","application/json");
+                if let Some(k) = &worker_key { req = req.header("X-Worker-Key", k); }
+                let r = req.send(s.as_bytes())
                     .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
                 let mut rb = r.into_body();
                 let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;

@@ -119,6 +119,7 @@ pub(crate) struct Serving {
     pub(crate) slot_dir: Option<PathBuf>,
     pub(crate) network: Option<(rusting_strata::net::config::ClusterConfig, String)>,
     pub(crate) allow_remote_shutdown: bool,
+    pub(crate) worker_key: Option<String>,
     pub(crate) distributed_head: std::sync::Mutex<Option<std::sync::Arc<rusting_strata::net::head::HeadRuntime>>>,
 }
 
@@ -1932,6 +1933,7 @@ pub(crate) fn handle(
         path,
         host,
         auth,
+        worker_key,
         json,
         body,
         ..
@@ -1949,6 +1951,9 @@ pub(crate) fn handle(
     let created = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs();
+    let route = path.split('?').next().unwrap_or_default();
+    let worker_ok = matches!(route, "/api/worker/register" | "/api/worker/ready")
+        && s.worker_key.as_deref().is_some_and(|k| !k.is_empty() && k == worker_key);
     // Browsers can reach a loopback server: the Host check stops DNS rebinding, and requiring a JSON content type
     // makes a cross-site POST need a CORS preflight, which is never answered.
     // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
@@ -1960,7 +1965,11 @@ pub(crate) fn handle(
             json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}}),
         );
     }
-    let Some(who) = keys.who(&auth) else {
+    let who = if let Some(who) = keys.who(&auth) {
+        who
+    } else if worker_ok {
+        serve::Who { name: "worker".to_string(), id: 0, admin: false }
+    } else {
         return send(
             &mut w,
             "401 Unauthorized",
@@ -1975,9 +1984,9 @@ pub(crate) fn handle(
         );
     }
     // Claude Code adds `?beta=true`.
-    let route = path.split('?').next().unwrap_or_default();
     // Customer keys may not load models, download files or read the server's stats.
     if !who.admin
+        && !worker_ok
         && !matches!(
             route,
             "/v1/chat/completions"
@@ -2069,11 +2078,16 @@ pub(crate) fn handle(
             if head_local_end >= total_layers {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
+            let snap = hr.stats();
+            let connected: std::collections::BTreeSet<String> = snap.peers.iter()
+                .filter(|p| p.connected && p.node_id != node_id)
+                .map(|p| p.node_id.clone())
+                .collect();
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
@@ -2148,11 +2162,16 @@ pub(crate) fn handle(
             if head_local_end >= total_layers {
                 return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
             }
+            let snap = hr.stats();
+            let connected: std::collections::BTreeSet<String> = snap.peers.iter()
+                .filter(|p| p.connected && p.node_id != node_id)
+                .map(|p| p.node_id.clone())
+                .collect();
             let mut nodes = cluster.nodes.clone();
             if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
             else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
             let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !connected.contains(&n.node_id))
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),

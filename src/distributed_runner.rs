@@ -840,10 +840,23 @@ impl<'a> DistributedRunner<'a> {
         let rid = self.request_id;
         anyhow::ensure!(rid != 0, "distributed spec step before prefill");
 
-        self.local.save_rollback()?;
+        if let Err(e) = self.local.save_rollback() {
+            let msg = format!("{e:#}");
+            if msg.to_ascii_lowercase().contains("rollback not supported") {
+                let logits = self.step_token(first_token)?;
+                return Ok((vec![first_token], logits));
+            }
+            return Err(e.context("local save_rollback failed"));
+        }
         if let Some(remote) = &self.remote {
             if let Err(e) = remote.save_rollback(rid) {
                 self.local.clear_rollback();
+                let msg = format!("{e:#}");
+                if msg.to_ascii_lowercase().contains("rollback not supported") {
+                    let _ = remote.clear_rollback(rid);
+                    let logits = self.step_token(first_token)?;
+                    return Ok((vec![first_token], logits));
+                }
                 let _ = remote.clear_rollback(rid);
                 return Err(e.context("remote save_rollback failed; cleared local/remote rollback"));
             }
