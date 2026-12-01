@@ -468,8 +468,8 @@ pub(crate) fn run_worker(
     let listen_addr = listener.local_addr().context("worker listener local addr")?.to_string();
 
     // Accept+handshake is started after model/runtime caps are known, just before ready/add-peer.
-    let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
-    let accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut accepted_tx, mut accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
+    let mut accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (mut cluster, node, assigned_range) = if let Some(nc) = &network_config {
         let _ = nc;
@@ -910,6 +910,49 @@ pub(crate) fn run_worker(
     local_hello.caps = local_caps.clone();
     local_hello.has_ple_table = local_caps.has_ple_table;
     *accept_hello.lock().unwrap_or_else(|e| e.into_inner()) = local_hello.clone();
+    // GPU->CPU fallback: a peer may have already handshaked with stale GPU caps.
+    accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok((conn, _, peer_addr)) = accepted_rx.try_recv() {
+        drop(conn);
+        say!("worker: dropped stale accepted connection from {peer_addr} after GPU->CPU fallback cap update");
+    }
+    let (new_accepted_tx, new_accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
+    let new_accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let new_accept_listener = listener.try_clone().context("clone worker listener for CPU fallback")?;
+    let new_accept_transport = cluster.transport.clone();
+    let new_accept_stop_t = new_accept_stop.clone();
+    let new_accept_tx = new_accepted_tx.clone();
+    let new_accept_hello_t = accept_hello.clone();
+    let new_accept_expect = hs_expect.clone();
+    let new_accept_node = node_id.clone();
+    std::thread::Builder::new().name(format!("worker-accept-{new_accept_node}")).spawn(move || {
+        while !new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+            match rusting_strata::net::transport::accept(&new_accept_listener, &new_accept_transport) {
+                Ok((mut stream, peer_addr)) => {
+                    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown).unwrap_or(false) {
+                        new_accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let mut conn = rusting_strata::net::transport::FramedConnection::from_stream(stream, new_accept_transport.max_frame_len);
+                    let hello_now = new_accept_hello_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match rusting_strata::net::transport::server_handshake(&mut conn, &hello_now, &new_accept_expect) {
+                        Ok(peer) => {
+                            if new_accept_tx.send((conn, peer, peer_addr)).is_err() { break; }
+                            break;
+                        }
+                        Err(e) => { say!("worker: handshake failed from {peer_addr}: {e:#}"); }
+                    }
+                }
+                Err(_) => {
+                    if new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }).context("spawn worker accept thread after CPU fallback")?;
+    accepted_tx = new_accepted_tx;
+    accepted_rx = new_accepted_rx;
+    accept_stop = new_accept_stop;
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
     let reload_mem_budget = mem_budget;
