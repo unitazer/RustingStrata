@@ -956,6 +956,21 @@ impl<'a> DistributedRunner<'a> {
     }
 }
 
+impl Drop for DistributedRunner<'_> {
+    fn drop(&mut self) {
+        let rid = self.request_id;
+        if rid == 0 {
+            return;
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            let _ = remote.cancel(rid, Some("runner dropped".into()));
+            while remote.try_recv_event_for(rid).ok().flatten().is_some() {}
+        }
+        self.request_id = 0;
+        self.pending_events.clear();
+    }
+}
+
 fn argmax_f32_local(x: &[f32]) -> usize {
     let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
     for (i,&v) in x.iter().enumerate() { if v > bv || (v==bv && i<bi) { bv=v; bi=i; } }

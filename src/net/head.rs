@@ -713,7 +713,7 @@ impl HeadRuntime {
                     drop(rx);
                     let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
                     stash.push_back(ev);
-                    if stash.len() > 4096 {
+                    while stash.len() >= MAX_EVENT_STASH {
                         stash.pop_front();
                     }
                 }
@@ -765,7 +765,7 @@ impl HeadRuntime {
                     drop(rx);
                     let mut stash = self.event_stash.lock().unwrap_or_else(|e| e.into_inner());
                     stash.push_back(ev);
-                    if stash.len() > 1024 {
+                    while stash.len() >= MAX_EVENT_STASH {
                         stash.pop_front();
                     }
                     return Ok(None);
