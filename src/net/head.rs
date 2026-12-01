@@ -489,6 +489,7 @@ impl HeadRuntime {
                     pending_adds: HashMap::new(),
                     ple_layers: router_cfg.ple_layers.clone(),
                     require_rank0_ple: router_cfg.require_rank0_ple,
+                    rollback_snapshots: HashMap::new(),
                 })
             })
             .context("spawn head router thread")?;
@@ -974,6 +975,7 @@ struct ConnectedPeer {
 }
 
 #[derive(Debug)]
+#[derive(Clone, Copy)]
 struct ActiveRequest {
     next_seq: u64,
     last_stage: usize,
@@ -1323,6 +1325,7 @@ struct RouterState {
     pending_adds: HashMap<String, std::ops::Range<u32>>,
     ple_layers: Vec<u32>,
     require_rank0_ple: bool,
+    rollback_snapshots: HashMap<u64, ActiveRequest>,
 }
 
 fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
@@ -1345,6 +1348,7 @@ fn router_loop(mut st: RouterState) -> anyhow::Result<()> {
             st.stop.store(true, Ordering::Relaxed);
             break;
         }
+        st.rollback_snapshots.retain(|rid, _| active.contains_key(rid));
 
         // Drain submit commands non-blockingly first.
         loop {
@@ -1462,17 +1466,17 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::SaveRollback { request_id, resp } => {
-            let r = handle_rollback(request_id, RollbackKind::Save, st);
+            let r = handle_rollback(request_id, RollbackKind::Save, st, active);
             let _ = resp.send(r);
             Ok(false)
         }
         SubmitCmd::RestoreRollback { request_id, resp } => {
-            let r = handle_rollback(request_id, RollbackKind::Restore, st);
+            let r = handle_rollback(request_id, RollbackKind::Restore, st, active);
             let _ = resp.send(r);
             Ok(false)
         }
         SubmitCmd::ClearRollback { request_id } => {
-            let _ = handle_rollback(request_id, RollbackKind::Clear, st);
+            let _ = handle_rollback(request_id, RollbackKind::Clear, st, active);
             Ok(false)
         }
         SubmitCmd::ApplyAssignments {
@@ -2193,13 +2197,25 @@ fn handle_cancel(
 #[derive(Clone, Copy)]
 enum RollbackKind { Save, Restore, Clear }
 
-fn handle_rollback(request_id: u64, kind: RollbackKind, st: &RouterState) -> anyhow::Result<()> {
+fn handle_rollback(
+    request_id: u64,
+    kind: RollbackKind,
+    st: &mut RouterState,
+    active: &mut HashMap<u64, ActiveRequest>,
+) -> anyhow::Result<()> {
     ensure!(request_id != 0, "request_id must be non-zero");
     let msg = match kind {
         RollbackKind::Save => ControlMsg::SaveRollback { request_id },
         RollbackKind::Restore => ControlMsg::RestoreRollback { request_id },
         RollbackKind::Clear => ControlMsg::ClearRollback { request_id },
     };
+    if matches!(kind, RollbackKind::Save) {
+        if let Some(entry) = active.get(&request_id).copied() {
+            st.rollback_snapshots.insert(request_id, entry);
+        } else {
+            st.rollback_snapshots.remove(&request_id);
+        }
+    }
     let frame = Frame::control(CONTROL_REQUEST_ID, 0, msg).context("encode rollback control")?;
     let mut first_err: Option<anyhow::Error> = None;
     for (node_id, sender) in &st.peer_senders {
@@ -2209,7 +2225,24 @@ fn handle_rollback(request_id: u64, kind: RollbackKind, st: &RouterState) -> any
             }
         }
     }
-    if let Some(e) = first_err { Err(e) } else { Ok(()) }
+    if let Some(e) = first_err {
+        if matches!(kind, RollbackKind::Save) {
+            st.rollback_snapshots.remove(&request_id);
+        }
+        return Err(e);
+    }
+    match kind {
+        RollbackKind::Restore => {
+            if let Some(snap) = st.rollback_snapshots.get(&request_id).copied() {
+                active.insert(request_id, snap);
+            }
+        }
+        RollbackKind::Clear => {
+            st.rollback_snapshots.remove(&request_id);
+        }
+        RollbackKind::Save => {}
+    }
+    Ok(())
 }
 
 fn handle_peer_inbound(
