@@ -1489,7 +1489,7 @@ fn handle_submit_cmd(
             Ok(false)
         }
         SubmitCmd::AddPeerReady { node, assignment, peer, resp } => {
-            handle_add_peer_ready(st, rank_by_node, node, assignment, peer, resp);
+            handle_add_peer_ready(st, active, rank_by_node, node, assignment, peer, resp);
             Ok(false)
         }
         SubmitCmd::AddPeerFailed { node_id, error, resp } => {
@@ -2000,6 +2000,7 @@ fn handle_add_peer(
 
 fn handle_add_peer_ready(
     st: &mut RouterState,
+    active: &HashMap<u64, ActiveRequest>,
     rank_by_node: &mut HashMap<String, usize>,
     node: crate::net::config::NodeConfig,
     assignment: Assignment,
@@ -2010,6 +2011,21 @@ fn handle_add_peer_ready(
     {
         let mut s = st.stats.lock().unwrap_or_else(|e| e.into_inner());
         s.pending_adds = st.pending_adds.iter().map(|(k, v)| (k.clone(), LayerRange { start: v.start, end: v.end })).collect();
+    }
+    if !active.is_empty() {
+        let min_start = st.peer_senders.values().map(|s| s.range.start)
+            .chain(st.pending_adds.values().map(|r| r.start))
+            .min().unwrap_or(st.n_layer);
+        st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
+        peer.runtime.stop.store(true, Ordering::Relaxed);
+        drop(peer.out_tx);
+        let mut runtime = peer.runtime;
+        std::thread::spawn(move || {
+            if let Some(j) = runtime.rx.take() { let _ = j.join(); }
+            if let Some(j) = runtime.tx.take() { let _ = j.join(); }
+        });
+        let _ = resp.send(Err(anyhow!("cannot add peer while requests are active (request boundary required)")));
+        return;
     }
     let effective_has_ple = node.capabilities.has_ple_table && peer.peer_info.caps.has_ple_table;
     let reject = (|| -> anyhow::Result<()> {
