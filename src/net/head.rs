@@ -1980,6 +1980,11 @@ fn handle_add_peer_ready(
                 ensure!(!(a.start < r.end && r.start < a.end), "stale add overlaps known assigned peer {}", p.node_id);
             }
         }
+        for (nid, r) in &st.pending_adds {
+            let a = &assignment.layers;
+            let overlap = a.start < r.end && r.start < a.end;
+            ensure!(!overlap, "stale add overlaps pending add for {nid}");
+        }
         let needs_ple = st.ple_layers.iter().any(|&l| assignment.layers.start <= l && l < assignment.layers.end);
         ensure!(
             !needs_ple || effective_has_ple,
