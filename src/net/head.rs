@@ -1746,8 +1746,14 @@ fn handle_add_peer(
         return;
     }
     if st.peer_senders.contains_key(&node.node_id) {
-        let _ = resp.send(Ok(()));
-        return;
+        let is_connected = st.stats.lock().unwrap_or_else(|e| e.into_inner()).peers.get(&node.node_id).map(|p| p.connected).unwrap_or(false);
+        if is_connected {
+            let _ = resp.send(Ok(()));
+            return;
+        }
+        // stale sender - allow replacement
+        st.peer_senders.remove(&node.node_id);
+        st.ordered_nodes.retain(|n| n != &node.node_id);
     }
     let cluster = st.cluster.clone();
     let model_id = st.model_id.clone();
@@ -2292,11 +2298,17 @@ fn handle_peer_control(
 }
 
 fn mark_peer_disconnected(st: &mut RouterState, peer_id: &str, reason: &str) {
-    let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = stats.peers.get_mut(peer_id) {
-        p.connected = false;
-        p.link.last_error = Some(reason.to_string());
+    {
+        let mut stats = st.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = stats.peers.get_mut(peer_id) {
+            p.connected = false;
+            p.link.last_error = Some(reason.to_string());
+        }
     }
+    st.peer_senders.remove(peer_id);
+    st.ordered_nodes.retain(|n| n != peer_id);
+    let min_start = st.peer_senders.values().map(|s| s.range.start).min().unwrap_or(st.n_layer);
+    st.head_local_end.store(min_start, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn fail_requests_for_peer(

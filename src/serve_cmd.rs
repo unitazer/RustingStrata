@@ -2077,9 +2077,55 @@ pub(crate) fn handle(
             if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
                 return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
             }
+            // Return assignment only; worker must call /api/worker/ready after executor is ready.
+            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
+        }
+        ("POST", "/api/worker/ready") => {
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let node_id = v["node_id"].as_str().unwrap_or("worker").to_string();
+            let addr = v["addr"].as_str().unwrap_or("").to_string();
+            if addr.is_empty() { return send(&mut w, "400 Bad Request", json!({"error":{"message":"addr required"}})); }
+            let Some((cluster, _head_node_id)) = s.network.clone() else {
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"head not running in networked mode"}}));
+            };
+            let hr = s.distributed_head.lock().unwrap().clone();
+            let Some(hr) = hr else { return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"distributed head runtime not ready"}})); };
+            let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
+            let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
+            let snap = hr.stats();
+            if snap.peers.iter().any(|p| p.node_id != node_id && p.connected) {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: other remote workers already connected; restart head with full --network-config for multi-worker topology changes"}}));
+            }
+            let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
+            if let Some(fp) = &req_fp {
+                if !hr.model_fingerprints().is_empty() && !hr.model_fingerprints().iter().any(|m| m.fingerprint == *fp) {
+                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
+                }
+            }
+            let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
+                let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
+                n.node_id = node_id.clone(); n.role = rusting_strata::net::config::NodeRole::Worker; n
+            });
+            node_cfg.address = addr.clone(); node_cfg.node_id = node_id.clone(); node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
+            if let Some(caps) = v.get("caps") {
+                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_ple_table = b; }
+                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.cpu_executor = b; }
+                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
+                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
+            }
+            let head_local_end = hr.head_local_end();
+            if head_local_end >= total_layers {
+                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
+            }
+            let assignment = rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: head_local_end..total_layers };
+            let ple_layers = hr.ple_layers();
+            let require_rank0_ple = hr.require_rank0_ple();
+            if (!ple_layers.is_empty() || require_rank0_ple) && ple_layers.iter().any(|&pl| pl >= head_local_end && pl < total_layers) && !node_cfg.capabilities.has_ple_table {
+                return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
+            }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
-                say!("worker register: add_peer {}: {e:#}", node_id);
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker register/add_peer failed: {e:#}")}}));
+                say!("worker ready: add_peer {}: {e:#}", node_id);
+                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {e:#}")}}));
             }
             send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
         }

@@ -293,6 +293,8 @@ pub(crate) fn run_worker(
     let cfg_model = ModelConfig::from_gguf(&g_raw)?;
     let model_fingerprint = g_raw.weight_fingerprint();
 
+    let mut auto_head_url: Option<String> = None;
+    let mut auto_advertise_addr: Option<String> = None;
     // Bind early so head can connect back during auto-discovery registration.
     let mut cluster = if let Some(nc) = &network_config { ClusterConfig::from_path(nc)? } else { ClusterConfig::default() };
     if cluster.cluster_id.is_empty() { cluster.cluster_id = "auto".to_string(); }
@@ -359,6 +361,8 @@ pub(crate) fn run_worker(
         let head_url = if head_addr.starts_with("http://") || head_addr.starts_with("https://") { head_addr.to_string() } else { format!("http://{head_addr}") };
         let register_url = format!("{}/api/worker/register", head_url.trim_end_matches('/'));
         let advertise_addr = worker_advertise_addr(&addr, &listen_addr, &head_url);
+        auto_head_url = Some(head_url.clone());
+        auto_advertise_addr = Some(advertise_addr.clone());
         let reg_body = serde_json::json!({
             "node_id": node_id,
             "addr": advertise_addr,
@@ -671,6 +675,23 @@ pub(crate) fn run_worker(
             if rusting_strata::net::debug::enabled() {
                 say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
             }
+            if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
+                let ready_url = format!("{}/api/worker/ready", hurl.trim_end_matches('/'));
+                let ready_body = serde_json::json!({
+                    "node_id": node_id,
+                    "addr": aaddr,
+                    "model_fingerprint": model_fingerprint,
+                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": cfg_model.n_embd_ple > 0 },
+                });
+                let s = serde_json::to_string(&ready_body)?;
+                let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
+                let mut rb = r.into_body();
+                let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
+                let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
+                if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
+                say!("worker auto-discovery: ready with {hurl}");
+            }
             let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
             say!("worker: accepted connection from {peer_addr}");
             if rusting_strata::net::debug::enabled() {
@@ -760,6 +781,23 @@ pub(crate) fn run_worker(
     if rusting_strata::net::debug::enabled() {
         say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
     }
+            if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
+                let ready_url = format!("{}/api/worker/ready", hurl.trim_end_matches('/'));
+                let ready_body = serde_json::json!({
+                    "node_id": node_id,
+                    "addr": aaddr,
+                    "model_fingerprint": model_fingerprint,
+                    "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": cfg_model.n_embd_ple > 0 },
+                });
+                let s = serde_json::to_string(&ready_body)?;
+                let r = ureq::post(&ready_url).header("Content-Type","application/json").send(s.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("worker ready failed: {e}"))?;
+                let mut rb = r.into_body();
+                let txt = rb.read_to_string().map_err(|e| anyhow::anyhow!("worker ready response: {e}"))?;
+                let resp: serde_json::Value = serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("worker ready json: {e}"))?;
+                if resp["ok"].as_bool() != Some(true) { anyhow::bail!("worker ready rejected: {}", resp); }
+                say!("worker auto-discovery: ready with {hurl}");
+            }
     let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
     say!("worker: accepted connection from {peer_addr}");
     if rusting_strata::net::debug::enabled() {
