@@ -545,7 +545,8 @@ pub(crate) fn run_worker(
     let accept_transport = cluster.transport.clone();
     let accept_stop_t = accept_stop.clone();
     let accept_tx = accepted_tx.clone();
-    let accept_hello = local_hello.clone();
+    let accept_hello = std::sync::Arc::new(std::sync::Mutex::new(local_hello.clone()));
+    let accept_hello_t = accept_hello.clone();
     let accept_expect = hs_expect.clone();
     let accept_node = node_id.clone();
     std::thread::Builder::new().name(format!("worker-accept-{accept_node}")).spawn(move || {
@@ -557,7 +558,8 @@ pub(crate) fn run_worker(
                         break;
                     }
                     let mut conn = FramedConnection::from_stream(stream, accept_transport.max_frame_len);
-                    match server_handshake(&mut conn, &accept_hello, &accept_expect) {
+                    let hello_now = accept_hello_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match server_handshake(&mut conn, &hello_now, &accept_expect) {
                         Ok(peer) => {
                             if accept_tx.send((conn, peer, peer_addr)).is_err() { break; }
                             break;
@@ -747,6 +749,7 @@ pub(crate) fn run_worker(
     local_caps.supports_rollback = true;
     local_hello.caps = local_caps.clone();
     local_hello.has_ple_table = local_caps.has_ple_table;
+    *accept_hello.lock().unwrap_or_else(|e| e.into_inner()) = local_hello.clone();
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
     let reload_mem_budget = mem_budget;
