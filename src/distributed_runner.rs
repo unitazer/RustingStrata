@@ -477,6 +477,7 @@ impl<'a> DistributedRunner<'a> {
         self.seq = 0;
         self.next_seq = 1;
         self.request_id = 0;
+        self.ple_prev = [-1, -1];
         self.last_draft_tokens.clear();
     }
 
@@ -850,6 +851,7 @@ impl<'a> DistributedRunner<'a> {
 
         let seq = self.seq;
         let pos = self.pos;
+        let ple_prev_saved = self.ple_prev;
         // Feed [first_token, draft...] so logits[i] is after token i and verifies draft[i].
         let mut batch_tokens = Vec::with_capacity(1 + draft.len());
         batch_tokens.push(first_token);
@@ -911,6 +913,7 @@ impl<'a> DistributedRunner<'a> {
         self.local.clear_rollback();
         if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
 
+        self.ple_prev = ple_prev_saved;
         let replay: Vec<u32> = accepted.clone();
         let batch2 = self.boundary_for_tokens(rid, seq, pos, &replay);
         let out2 = self.run_local_and_maybe_remote(batch2)?;

@@ -922,15 +922,17 @@ fn handle_control<E: StageExecutor>(
             if let Some(entry) = st.active_requests.get(&request_id).cloned() {
                 st.rollback_requests.insert(request_id, entry);
             }
-            if let Ok(ex) = st.executor_mut(request_id) { ex.save_rollback()?; }
+            let ex = st.executor_mut(request_id)?;
+            ex.save_rollback()?;
             Ok(())
         }
         ControlMsg::RestoreRollback { request_id } => {
-            if st.retired.contains(&request_id) || !st.executors.contains_key(&request_id) {
+            if st.retired.contains(&request_id) || !st.active_requests.contains_key(&request_id) {
                 st.rollback_requests.remove(&request_id);
                 return Ok(());
             }
-            if let Ok(ex) = st.executor_mut(request_id) { ex.restore_rollback()?; }
+            let ex = st.executor_mut(request_id)?;
+            ex.restore_rollback()?;
             if let Some(entry) = st.rollback_requests.get(&request_id).cloned() {
                 st.active_requests.insert(request_id, entry);
             }
@@ -938,7 +940,11 @@ fn handle_control<E: StageExecutor>(
         }
         ControlMsg::ClearRollback { request_id } => {
             st.rollback_requests.remove(&request_id);
-            if let Ok(ex) = st.executor_mut(request_id) { ex.clear_rollback(); }
+            if st.retired.contains(&request_id) || !st.active_requests.contains_key(&request_id) {
+                return Ok(());
+            }
+            let ex = st.executor_mut(request_id)?;
+            ex.clear_rollback();
             Ok(())
         }
         ControlMsg::Hello { .. }
