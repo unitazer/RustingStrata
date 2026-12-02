@@ -1039,6 +1039,11 @@ impl HeadRuntime {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn set_head_local_end(&self, v: u32) {
+        self.head_local_end
+            .store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.submit_tx.try_send(SubmitCmd::Shutdown);

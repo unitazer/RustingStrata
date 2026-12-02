@@ -2301,15 +2301,27 @@ pub(crate) fn handle(
                     node_cfg.capabilities.has_gpu = b;
                 }
             }
-            let head_local_end = hr.head_local_end();
-            if head_local_end >= total_layers {
-                return send(
-                    &mut w,
-                    "409 Conflict",
-                    json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
-                );
-            }
+            let mut head_local_end = hr.head_local_end();
             let snap = hr.stats();
+            if head_local_end >= total_layers {
+                let has_remote = snap.peers.iter().any(|p| p.node_id != node_id && p.range.is_some())
+                    || snap.pending_adds.iter().any(|(nid, _)| nid != &node_id)
+                    || hr
+                        .assignment_reservations_snapshot()
+                        .iter()
+                        .any(|(nid, _)| nid != &node_id);
+                if !has_remote && total_layers > 1 {
+                    let split = (total_layers / 2).max(1).min(total_layers - 1);
+                    hr.set_head_local_end(split);
+                    head_local_end = split;
+                } else {
+                    return send(
+                        &mut w,
+                        "409 Conflict",
+                        json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
+                    );
+                }
+            }
             let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
             for p in &snap.peers {
                 if p.node_id == node_id {
@@ -2635,15 +2647,27 @@ pub(crate) fn handle(
                     node_cfg.capabilities.has_gpu = b;
                 }
             }
-            let head_local_end = hr.head_local_end();
-            if head_local_end >= total_layers {
-                return send(
-                    &mut w,
-                    "409 Conflict",
-                    json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
-                );
-            }
+            let mut head_local_end = hr.head_local_end();
             let snap = hr.stats();
+            if head_local_end >= total_layers {
+                let has_remote = snap.peers.iter().any(|p| p.node_id != node_id && p.range.is_some())
+                    || snap.pending_adds.iter().any(|(nid, _)| nid != &node_id)
+                    || hr
+                        .assignment_reservations_snapshot()
+                        .iter()
+                        .any(|(nid, _)| nid != &node_id);
+                if !has_remote && total_layers > 1 {
+                    let split = (total_layers / 2).max(1).min(total_layers - 1);
+                    hr.set_head_local_end(split);
+                    head_local_end = split;
+                } else {
+                    return send(
+                        &mut w,
+                        "409 Conflict",
+                        json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
+                    );
+                }
+            }
             let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
             for p in &snap.peers {
                 if p.node_id == node_id {
