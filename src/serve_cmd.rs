@@ -16,16 +16,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::distributed_runner::{DistributedRunner, LocalReloadFactory};
-use crate::worker_cmd::{worker_node_weight, worker_select_model_spec, worker_validate_model_compat};
 use crate::distributed_runner::alloc_monotonic_request_id;
-use crate::{
-    big_expert_stats, bench_deepseek, bench_gemma4, bench_glm, bench_inkling2,
-    build_image_prompt, calib_work_dir, calibration_path, call_deltas, chunk_env_updates, decode, decode_greedy_big, dry_breakers,
-    effective_kv, json_out_path, load_images, load_network_cfg, log_probs, model_has_mtp, physical_cores,
-    prose, resolve_flags, seed, set_kv_env_for, vram_margins, vram_short, write_bench_json,
-    Engine, Hosting, Runner,
+use crate::distributed_runner::{DistributedRunner, LocalReloadFactory};
+use crate::worker_cmd::{
+    worker_node_weight, worker_select_model_spec, worker_validate_model_compat,
 };
+use crate::{
+    Engine, Hosting, Runner, bench_deepseek, bench_gemma4, bench_glm, bench_inkling2,
+    big_expert_stats, build_image_prompt, calib_work_dir, calibration_path, call_deltas,
+    chunk_env_updates, decode, decode_greedy_big, dry_breakers, effective_kv, json_out_path,
+    load_images, load_network_cfg, log_probs, model_has_mtp, physical_cores, prose, resolve_flags,
+    seed, set_kv_env_for, vram_margins, vram_short, write_bench_json,
+};
+
+#[cfg(test)]
+pub(crate) use std::cell::RefCell;
+#[cfg(test)]
+pub(crate) use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
+#[cfg(test)]
+pub(crate) use crate::{
+    arch_default_chunk, baseline_knobs, baseline_samples, bench_record, build_space,
+    calib_backend_name, calibrated_split, calibration_fits, check_workload_ctx, cli_command,
+    drop_split, ensure_spec_defaults, expand_preset, gemma_bench_chunk, interface_args,
+    merge_spec_calibration, parse_drafts, parse_preset, preset_values, restore_calib_env, round1,
+    set_preset_keys, spec_baseline, spec_space, workload_groups, BenchMeta, BenchResult,
+    CalibSettings, CalibrateSub, Cli, Cmd, ExpertStats, Stat, CALIB_ENV,
+};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use crate::cpu_topology_groups;
 
 pub(crate) fn room(e: &Engine, used: usize, n: usize) -> usize {
     n.min(e.ctx.saturating_sub(used))
@@ -120,7 +138,8 @@ pub(crate) struct Serving {
     pub(crate) network: Option<(rusting_strata::net::config::ClusterConfig, String)>,
     pub(crate) allow_remote_shutdown: bool,
     pub(crate) worker_key: Option<String>,
-    pub(crate) distributed_head: std::sync::Mutex<Option<std::sync::Arc<rusting_strata::net::head::HeadRuntime>>>,
+    pub(crate) distributed_head:
+        std::sync::Mutex<Option<std::sync::Arc<rusting_strata::net::head::HeadRuntime>>>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -270,7 +289,11 @@ impl Serving {
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
     /// model has is answered by the loaded model.
-    pub(crate) fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&Path>) -> Option<PathBuf> {
+    pub(crate) fn other(
+        &self,
+        q: &anyhow::Result<serve::Request>,
+        loaded: Option<&Path>,
+    ) -> Option<PathBuf> {
         #[derive(serde::Deserialize)]
         struct Named {
             model: Option<String>,
@@ -396,7 +419,12 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    pub(crate) fn chat(
+        &mut self,
+        ids: &[u32],
+        sys: usize,
+        keep: usize,
+    ) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat {
             ids,
@@ -680,16 +708,26 @@ impl Serving {
         // Keep l.r valid by swapping in one fork; put old primary + rest in pool.
         let (primary_box, mut pool_runners) = if let Some(temp) = forked.pop() {
             let old = std::mem::replace(&mut l.r, Runner::Distributed(temp));
-            let Runner::Distributed(pb) = old else { unreachable!() };
+            let Runner::Distributed(pb) = old else {
+                unreachable!()
+            };
             (pb, forked)
         } else {
             // Only 1 slot requested - shouldn't happen since we check parallel>1, but be safe.
             let mut extra = {
-                let Runner::Distributed(primary) = &mut l.r else { unreachable!() };
-                Box::new(primary.fork_request_runner().expect("fork distributed runner"))
+                let Runner::Distributed(primary) = &mut l.r else {
+                    unreachable!()
+                };
+                Box::new(
+                    primary
+                        .fork_request_runner()
+                        .expect("fork distributed runner"),
+                )
             };
             let old = std::mem::replace(&mut l.r, Runner::Distributed(extra));
-            let Runner::Distributed(pb) = old else { unreachable!() };
+            let Runner::Distributed(pb) = old else {
+                unreachable!()
+            };
             (pb, Vec::new())
         };
         pool_runners.push(primary_box);
@@ -736,7 +774,7 @@ impl Serving {
                     *self.parked.lock().unwrap() = Some((c, q, i, hold));
                     while active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                         std::thread::sleep(Duration::from_millis(20));
-                            }
+                    }
                     break Next::Wake(p);
                 }
                 loop {
@@ -1199,7 +1237,11 @@ pub(crate) fn stem(p: &Path) -> String {
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere.
-pub(crate) fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
+pub(crate) fn offered(
+    dir: &Path,
+    model: Option<&PathBuf>,
+    extra: &[PathBuf],
+) -> Vec<(String, PathBuf, u64)> {
     let mut v = serve::list_models(dir);
     for m in serve::cached_models() {
         if !v.iter().any(|x| x.1 == m.1) {
@@ -1242,7 +1284,11 @@ pub(crate) fn build_distributed_runner<'a>(
     let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     let model_fingerprint = m.w.g.weight_fingerprint();
     worker_validate_model_compat(model_spec_cfg, &m.w.g, &m.cfg, &model_fingerprint)?;
-    if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec_cfg_id) {
+    if let Some(lm) = node
+        .local_models
+        .iter()
+        .find(|lm| lm.model_id == model_spec_cfg_id)
+    {
         if let Some(expected) = &lm.fingerprint {
             anyhow::ensure!(
                 expected == &model_fingerprint,
@@ -1256,7 +1302,11 @@ pub(crate) fn build_distributed_runner<'a>(
     }
     let mut cluster = cluster.clone();
     let model_id = if model_spec_cfg_id == "auto" {
-        model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+        model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string()
     } else {
         model_spec_cfg_id.clone()
     };
@@ -1273,7 +1323,11 @@ pub(crate) fn build_distributed_runner<'a>(
         n_embd_ple: m.cfg.n_embd_ple as u32,
         extra: serde_json::Map::new(),
     };
-    if let Some(slot) = cluster.models.iter_mut().find(|mm| mm.model_id == model_spec_cfg_id) {
+    if let Some(slot) = cluster
+        .models
+        .iter_mut()
+        .find(|mm| mm.model_id == model_spec_cfg_id)
+    {
         *slot = actual_model_spec.clone();
     } else if cluster.models.is_empty() {
         cluster.models.push(actual_model_spec.clone());
@@ -1325,7 +1379,10 @@ pub(crate) fn build_distributed_runner<'a>(
             _ => {}
         }
     }
-    anyhow::ensure!(!specs.is_empty(), "no nodes available for distributed execution");
+    anyhow::ensure!(
+        !specs.is_empty(),
+        "no nodes available for distributed execution"
+    );
     let all_assignments = rusting_strata::net::partition::bootstrap_contiguous_with_ple(
         total_layers,
         &specs,
@@ -1339,7 +1396,11 @@ pub(crate) fn build_distributed_runner<'a>(
         .unwrap_or(1)
         .max(1)
         .min(total_layers.saturating_sub(specs.len().saturating_sub(1) as u32));
-    let local_a = Assignment { node_id: node_id.to_string(), rank: 0, layers: 0..head_count };
+    let local_a = Assignment {
+        node_id: node_id.to_string(),
+        rank: 0,
+        layers: 0..head_count,
+    };
     let worker_specs: Vec<NodePartitionSpec> = specs
         .iter()
         .filter(|s| s.node_id != *node_id)
@@ -1369,10 +1430,19 @@ pub(crate) fn build_distributed_runner<'a>(
         ra
     };
     if !remote_assignments.is_empty() {
-        anyhow::ensure!(remote_assignments[0].layers.start == local_a.layers.end, "remote pipeline must start at local range end");
-        anyhow::ensure!(remote_assignments.last().unwrap().layers.end == total_layers, "remote pipeline must end at total_layers");
+        anyhow::ensure!(
+            remote_assignments[0].layers.start == local_a.layers.end,
+            "remote pipeline must start at local range end"
+        );
+        anyhow::ensure!(
+            remote_assignments.last().unwrap().layers.end == total_layers,
+            "remote pipeline must end at total_layers"
+        );
     } else {
-        anyhow::ensure!(local_a.layers.end == total_layers, "single-node distributed config must cover all layers");
+        anyhow::ensure!(
+            local_a.layers.end == total_layers,
+            "single-node distributed config must cover all layers"
+        );
     }
 
     let mem_budget = node
@@ -1380,7 +1450,10 @@ pub(crate) fn build_distributed_runner<'a>(
         .effective_budget_bytes()
         .map(|b| b.saturating_sub(node.memory.reserve_bytes) as usize)
         .unwrap_or(0);
-    let range = LayerRange { start: local_a.layers.start, end: local_a.layers.end };
+    let range = LayerRange {
+        start: local_a.layers.start,
+        end: local_a.layers.end,
+    };
     let unsupported_reason = if m.cfg.mhc_streams != 0 {
         Some(format!("mHC models (mhc_streams={})", m.cfg.mhc_streams))
     } else {
@@ -1412,30 +1485,53 @@ pub(crate) fn build_distributed_runner<'a>(
                     range.start as usize..range.end as usize,
                     1,
                 )
-                .with_context(|| format!("failed to load distributed GPU range executor for layers {}..{}", range.start, range.end))?;
+                .with_context(|| {
+                    format!(
+                        "failed to load distributed GPU range executor for layers {}..{}",
+                        range.start, range.end
+                    )
+                })?;
                 Box::new(exec)
             }
             Err(e) => {
-                say!("no GPU backend available ({e:#}); falling back to CPU executor for distributed rank 0");
+                say!(
+                    "no GPU backend available ({e:#}); falling back to CPU executor for distributed rank 0"
+                );
                 if let Some(reason) = &unsupported_reason {
-                    anyhow::bail!("CPU range executor unsupported for {reason}; cannot start distributed serve for this model");
+                    anyhow::bail!(
+                        "CPU range executor unsupported for {reason}; cannot start distributed serve for this model"
+                    );
                 }
                 let cpu_threads = engine.threads.or(physical_cores());
                 if let Some(n) = cpu_threads {
-                    let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                    let _ = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build_global();
                 }
-                Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(m, range.clone(), mem_budget)?)
+                Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+                    m,
+                    range.clone(),
+                    mem_budget,
+                )?)
             }
         }
     } else {
         if let Some(reason) = &unsupported_reason {
-            anyhow::bail!("CPU range executor unsupported for {reason}; cannot start distributed serve for this model");
+            anyhow::bail!(
+                "CPU range executor unsupported for {reason}; cannot start distributed serve for this model"
+            );
         }
         let cpu_threads = engine.threads.or(physical_cores());
         if let Some(n) = cpu_threads {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build_global();
         }
-        Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(m, range.clone(), mem_budget)?)
+        Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+            m,
+            range.clone(),
+            mem_budget,
+        )?)
     };
 
     let mut scheduler_assignments = vec![rusting_strata::net::partition::Assignment {
@@ -1450,7 +1546,10 @@ pub(crate) fn build_distributed_runner<'a>(
             layers: a.layers.clone(),
         });
     }
-    rusting_strata::net::partition::validate_contiguous_assignments(&scheduler_assignments, total_layers)?;
+    rusting_strata::net::partition::validate_contiguous_assignments(
+        &scheduler_assignments,
+        total_layers,
+    )?;
     let mut ple_capable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for n in &cluster.nodes {
         let has_ple = if n.node_id == *node_id {
@@ -1485,7 +1584,11 @@ pub(crate) fn build_distributed_runner<'a>(
             .node(node_id)
             .is_some_and(|n| n.capabilities.has_ple_table)
             || local_model_has_ple;
-        hr_cfg.ple_layers = if local_model_has_ple { (0..total_layers).collect() } else { Vec::new() };
+        hr_cfg.ple_layers = if local_model_has_ple {
+            (0..total_layers).collect()
+        } else {
+            Vec::new()
+        };
         hr_cfg.require_rank0_ple = local_model_has_ple;
         Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
             &cluster,
@@ -1517,7 +1620,9 @@ pub(crate) fn build_distributed_runner<'a>(
         );
         if reload_want_gpu {
             if let Some(reason) = &reload_unsupported {
-                say!("warning: distributed GPU executor reload may not support {reason}; attempting load");
+                say!(
+                    "warning: distributed GPU executor reload may not support {reason}; attempting load"
+                );
             }
             match backend::open_all(reload_engine.backend.as_deref(), &reload_engine.device) {
                 Ok(bk) => {
@@ -1539,38 +1644,61 @@ pub(crate) fn build_distributed_runner<'a>(
                         range.start as usize..range.end as usize,
                         1,
                     )
-                    .with_context(|| format!("failed to reload distributed GPU range executor for layers {}..{}", range.start, range.end))?;
-                    Ok(Box::new(exec) as Box<dyn rusting_strata::net::executor::StageExecutor + Send>)
+                    .with_context(|| {
+                        format!(
+                            "failed to reload distributed GPU range executor for layers {}..{}",
+                            range.start, range.end
+                        )
+                    })?;
+                    Ok(Box::new(exec)
+                        as Box<
+                            dyn rusting_strata::net::executor::StageExecutor + Send,
+                        >)
                 }
                 Err(e) => {
-                    say!("no GPU backend available ({e:#}); falling back to CPU executor for distributed local reload");
+                    say!(
+                        "no GPU backend available ({e:#}); falling back to CPU executor for distributed local reload"
+                    );
                     if let Some(reason) = &reload_unsupported {
-                        anyhow::bail!("CPU range executor reload unsupported for {reason}; cannot reload distributed local range");
+                        anyhow::bail!(
+                            "CPU range executor reload unsupported for {reason}; cannot reload distributed local range"
+                        );
                     }
                     let cpu_threads = reload_engine.threads.or(physical_cores());
                     if let Some(n) = cpu_threads {
-                        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                        let _ = rayon::ThreadPoolBuilder::new()
+                            .num_threads(n)
+                            .build_global();
                     }
-                    Ok(Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
-                        m,
-                        range.clone(),
-                        reload_mem_budget,
-                    )?) as Box<dyn rusting_strata::net::executor::StageExecutor + Send>)
+                    Ok(
+                        Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+                            m,
+                            range.clone(),
+                            reload_mem_budget,
+                        )?)
+                            as Box<dyn rusting_strata::net::executor::StageExecutor + Send>,
+                    )
                 }
             }
         } else {
             if let Some(reason) = &reload_unsupported {
-                anyhow::bail!("CPU range executor reload unsupported for {reason}; cannot reload distributed local range");
+                anyhow::bail!(
+                    "CPU range executor reload unsupported for {reason}; cannot reload distributed local range"
+                );
             }
             let cpu_threads = reload_engine.threads.or(physical_cores());
             if let Some(n) = cpu_threads {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                let _ = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global();
             }
-            Ok(Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
-                m,
-                range.clone(),
-                reload_mem_budget,
-            )?) as Box<dyn rusting_strata::net::executor::StageExecutor + Send>)
+            Ok(
+                Box::new(rusting_strata::net::cpu_executor::CpuRangeExecutor::new(
+                    m,
+                    range.clone(),
+                    reload_mem_budget,
+                )?) as Box<dyn rusting_strata::net::executor::StageExecutor + Send>,
+            )
         }
     }));
 
@@ -1615,6 +1743,8 @@ pub(crate) fn build_distributed_runner<'a>(
         ple_prev: [-1, -1],
         last_draft_tokens: Vec::new(),
         mtp_draft_n: engine.mtp().min(4),
+        stage_timing: rusting_strata::net::telemetry::StageTimingTracker::new(0.2),
+        last_stage_sample: None,
     })
 }
 
@@ -1661,11 +1791,7 @@ pub(crate) fn serve_model(
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
         m = engine.load_inference_model(&g, aux_g.as_ref())?;
         Runner::Distributed(Box::new(build_distributed_runner(
-            &m,
-            model,
-            &engine,
-            cluster,
-            node_id,
+            &m, model, &engine, cluster, node_id,
         )?))
     } else if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -1780,7 +1906,19 @@ pub(crate) fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
                             "bytes_received": p.link.bytes_received,
                             "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0),
                             "loss_ppm": p.link.loss_ppm,
-                            "last_error": p.link.last_error
+                            "last_error": p.link.last_error,
+                            "phase": p.phase.map(|v| v.as_str()),
+                            "context_bucket": p.context_bucket.map(|v| v.label()),
+                            "input_wait_ms": p.input_wait_ms,
+                            "compute_ms": p.compute_ms,
+                            "memory_stall_ms": p.memory_stall_ms,
+                            "output_send_ms": p.output_send_ms,
+                            "queue_wait_ms": p.queue_wait_ms,
+                            "effective_stage_ms": p.effective_stage_ms,
+                            "ms_per_layer": p.ms_per_layer,
+                            "owned_layers": p.owned_layers,
+                            "tokens_processed_window": p.tokens_processed_window,
+                            "kv_length": p.kv_length
                         })).collect::<Vec<_>>(),
                     }));
                 }
@@ -1978,7 +2116,9 @@ pub(crate) fn handle(
         .as_secs();
     let route = path.split('?').next().unwrap_or_default();
     let worker_ok = matches!(route, "/api/worker/register" | "/api/worker/ready")
-        && s.worker_key.as_deref().is_some_and(|k| !k.is_empty() && k == worker_key);
+        && s.worker_key
+            .as_deref()
+            .is_some_and(|k| !k.is_empty() && k == worker_key);
     // Browsers can reach a loopback server: the Host check stops DNS rebinding, and requiring a JSON content type
     // makes a cross-site POST need a CORS preflight, which is never answered.
     // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
@@ -1993,7 +2133,11 @@ pub(crate) fn handle(
     let who = if let Some(who) = keys.who(&auth) {
         who
     } else if worker_ok {
-        serve::Who { name: "worker".to_string(), id: 0, admin: false }
+        serve::Who {
+            name: "worker".to_string(),
+            id: 0,
+            admin: false,
+        }
     } else {
         return send(
             &mut w,
@@ -2054,46 +2198,92 @@ pub(crate) fn handle(
             }
             say!("remote shutdown requested via /api/shutdown");
             s.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            send(&mut w, "200 OK", json!({"ok": true, "message": "shutting down"}))
+            send(
+                &mut w,
+                "200 OK",
+                json!({"ok": true, "message": "shutting down"}),
+            )
         }
         ("POST", "/api/worker/register") => {
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let node_id = v["node_id"].as_str().unwrap_or("worker").to_string();
             let addr = v["addr"].as_str().unwrap_or("").to_string();
             if addr.is_empty() {
-                return send(&mut w, "400 Bad Request", json!({"error":{"message":"addr required"}}));
+                return send(
+                    &mut w,
+                    "400 Bad Request",
+                    json!({"error":{"message":"addr required"}}),
+                );
             }
             let Some((cluster, _head_node_id)) = s.network.clone() else {
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"head not running in networked mode"}}));
+                return send(
+                    &mut w,
+                    "503 Service Unavailable",
+                    json!({"error":{"message":"head not running in networked mode"}}),
+                );
             };
             let hr = s.distributed_head.lock().unwrap().clone();
             let Some(hr) = hr else {
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"distributed head runtime not ready"}}));
+                return send(
+                    &mut w,
+                    "503 Service Unavailable",
+                    json!({"error":{"message":"distributed head runtime not ready"}}),
+                );
             };
-            let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
+            let model_id = cluster
+                .models
+                .first()
+                .map(|m| m.model_id.clone())
+                .unwrap_or_default();
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             // MVP guard: dynamic registration is safe only when no other remote workers are connected.
             let snap = hr.stats();
             if snap.pending_adds.iter().any(|(nid, _)| nid == &node_id) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"worker add already in progress; retry"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"worker add already in progress; retry"}}),
+                );
             }
-            let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
+            let known_in_config = cluster.nodes.iter().any(|n| {
+                n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker
+            });
             let other_pending = snap.pending_adds.iter().any(|(nid, _)| nid != &node_id);
-            let other_assigned_peer = snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
+            let other_assigned_peer = snap
+                .peers
+                .iter()
+                .any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
             if !known_in_config && (other_assigned_peer || other_pending) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}),
+                );
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if !hr.model_fingerprints().is_empty() {
                 let Some(fp) = req_fp.as_deref() else {
-                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint required"}}));
+                    return send(
+                        &mut w,
+                        "400 Bad Request",
+                        json!({"error":{"message":"model_fingerprint required"}}),
+                    );
                 };
                 if !hr.model_fingerprints().iter().any(|m| m.fingerprint == fp) {
-                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
+                    return send(
+                        &mut w,
+                        "400 Bad Request",
+                        json!({"error":{"message":"model_fingerprint mismatch"}}),
+                    );
                 }
             }
             let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
-                let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
+                let mut n = cluster
+                    .nodes
+                    .iter()
+                    .find(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                    .cloned()
+                    .unwrap_or_default();
                 n.node_id = node_id.clone();
                 n.role = rusting_strata::net::config::NodeRole::Worker;
                 n
@@ -2102,31 +2292,49 @@ pub(crate) fn handle(
             node_cfg.node_id = node_id.clone();
             node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
             if let Some(caps) = v.get("caps") {
-                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_ple_table = b; }
-                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.cpu_executor = b; }
-                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
-                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
+                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.has_ple_table = b;
+                }
+                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.cpu_executor = b;
+                }
+                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.gpu_executor = b;
+                }
+                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.has_gpu = b;
+                }
             }
             let head_local_end = hr.head_local_end();
             if head_local_end >= total_layers {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
+                );
             }
             let snap = hr.stats();
             let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
             for p in &snap.peers {
-                if p.node_id == node_id { continue; }
+                if p.node_id == node_id {
+                    continue;
+                }
                 if let Some(r) = p.range.as_ref() {
                     occupied.push((p.node_id.clone(), r.start..r.end));
                 }
             }
             for (nid, r) in &snap.pending_adds {
-                if nid == &node_id { continue; }
+                if nid == &node_id {
+                    continue;
+                }
                 if !occupied.iter().any(|(n, _)| n == nid) {
                     occupied.push((nid.clone(), r.start..r.end));
                 }
             }
             for (nid, a) in hr.assignment_reservations_snapshot() {
-                if nid == node_id { continue; }
+                if nid == node_id {
+                    continue;
+                }
                 if !occupied.iter().any(|(n, _)| n == &nid) {
                     occupied.push((nid, a.layers.start..a.layers.end));
                 }
@@ -2134,9 +2342,14 @@ pub(crate) fn handle(
             let mut connected_prefix_end = head_local_end;
             loop {
                 let next = snap.peers.iter().find(|p| {
-                    p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                    p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| r.start == connected_prefix_end)
                 });
-                let Some(p) = next else { break; };
+                let Some(p) = next else {
+                    break;
+                };
                 connected_prefix_end = p.range.as_ref().unwrap().end;
             }
             let connected_noncontig = {
@@ -2144,146 +2357,318 @@ pub(crate) fn handle(
                 let mut ok = true;
                 let mut seen = std::collections::BTreeSet::new();
                 loop {
-                    let next = snap.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
-                    let Some(p) = next else { break; };
-                    if !seen.insert(p.node_id.clone()) { ok = false; break; }
+                    let next = snap
+                        .peers
+                        .iter()
+                        .find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
+                    let Some(p) = next else {
+                        break;
+                    };
+                    if !seen.insert(p.node_id.clone()) {
+                        ok = false;
+                        break;
+                    }
                     end = p.range.as_ref().unwrap().end;
                 }
                 // any connected peer range outside contiguous connected prefix is bad
-                ok && !snap.peers.iter().any(|p| p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
+                ok && !snap.peers.iter().any(|p| {
+                    p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| !(r.start >= head_local_end && r.end <= end))
+                })
             };
             if !connected_noncontig {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}),
+                );
             }
-            let slot_blocked = occupied.iter().any(|(nid, r)| nid != &node_id && r.start == connected_prefix_end);
-            if slot_blocked && !snap.peers.iter().any(|p| p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("next contiguous remote slot at {connected_prefix_end} is occupied by pending/reserved/disconnected assignment; retry later")}}));
+            let slot_blocked = occupied
+                .iter()
+                .any(|(nid, r)| nid != &node_id && r.start == connected_prefix_end);
+            if slot_blocked
+                && !snap.peers.iter().any(|p| {
+                    p.node_id == node_id
+                        && !p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| r.start == connected_prefix_end)
+                })
+            {
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message": format!("next contiguous remote slot at {connected_prefix_end} is occupied by pending/reserved/disconnected assignment; retry later")}}),
+                );
             }
-            let rejoin = snap.peers.iter().find(|p| {
-                p.node_id == node_id && !p.connected
-                    && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
-                    && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
-            }).and_then(|p| p.range.clone());
+            let rejoin = snap
+                .peers
+                .iter()
+                .find(|p| {
+                    p.node_id == node_id
+                        && !p.connected
+                        && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
+                        && p.range.as_ref().is_some_and(|r| {
+                            r.start == connected_prefix_end
+                                && r.end > r.start
+                                && r.end <= total_layers
+                        })
+                })
+                .and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
-            if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
-            else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
-            let occupied_ids: std::collections::BTreeSet<String> = occupied.iter().map(|(n, _)| n.clone()).collect();
-            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !occupied_ids.contains(&n.node_id))
+            if !nodes.iter().any(|n| n.node_id == node_id) {
+                nodes.push(node_cfg.clone());
+            } else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) {
+                *n = node_cfg.clone();
+            }
+            let occupied_ids: std::collections::BTreeSet<String> =
+                occupied.iter().map(|(n, _)| n.clone()).collect();
+            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes
+                .iter()
+                .filter(|n| {
+                    n.role == rusting_strata::net::config::NodeRole::Worker
+                        && !occupied_ids.contains(&n.node_id)
+                })
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
-                }).collect();
+                })
+                .collect();
             let assignment = if let Some(r) = rejoin {
-                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: r.start..r.end }
+                rusting_strata::net::partition::Assignment {
+                    node_id: node_id.clone(),
+                    rank: 0,
+                    layers: r.start..r.end,
+                }
             } else {
-                let rem_ple: Vec<u32> = hr.ple_layers().iter().copied()
+                let rem_ple: Vec<u32> = hr
+                    .ple_layers()
+                    .iter()
+                    .copied()
                     .filter(|&l| l >= connected_prefix_end && l < total_layers)
                     .map(|l| l - connected_prefix_end)
                     .collect();
-                let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
+                let require_rank0_ple_remote =
+                    rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
                 let remote_layers = total_layers.saturating_sub(connected_prefix_end);
                 let chosen = if specs.len() == 1 {
-                    Some(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: 0..remote_layers })
+                    Some(rusting_strata::net::partition::Assignment {
+                        node_id: node_id.clone(),
+                        rank: 0,
+                        layers: 0..remote_layers,
+                    })
                 } else if !rem_ple.is_empty() || require_rank0_ple_remote {
-                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
-                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(
+                        remote_layers,
+                        &specs,
+                        &rem_ple,
+                        require_rank0_ple_remote,
+                    )
+                    .ok()
+                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
                 } else {
                     rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
-                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                        .ok()
+                        .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
                 };
-                chosen.map(|mut a| { a.layers = (a.layers.start + connected_prefix_end)..(a.layers.end + connected_prefix_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: connected_prefix_end..total_layers })
+                chosen
+                    .map(|mut a| {
+                        a.layers = (a.layers.start + connected_prefix_end)
+                            ..(a.layers.end + connected_prefix_end);
+                        a
+                    })
+                    .unwrap_or(rusting_strata::net::partition::Assignment {
+                        node_id: node_id.clone(),
+                        rank: 0,
+                        layers: connected_prefix_end..total_layers,
+                    })
             };
             if assignment.layers.start != connected_prefix_end {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message": format!("worker assignment {}..{} is not contiguous with connected remote prefix end {}; connect workers in contiguous order or use static --network-config", assignment.layers.start, assignment.layers.end, connected_prefix_end)}}),
+                );
             }
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
-            let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
+            let assignment_needs_ple = ple_layers
+                .iter()
+                .any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
                 || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
-                return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
+                return send(
+                    &mut w,
+                    "400 Bad Request",
+                    json!({"error":{"message":"worker lacks required PLE table for assigned range"}}),
+                );
             }
-            if !hr.reserve_assignment(&node_id, assignment.clone(), req_fp.as_deref().unwrap_or(""), &addr) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"auto-discovery assignment conflicts with another active reservation; retry"}}));
+            if !hr.reserve_assignment(
+                &node_id,
+                assignment.clone(),
+                req_fp.as_deref().unwrap_or(""),
+                &addr,
+            ) {
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"auto-discovery assignment conflicts with another active reservation; retry"}}),
+                );
             }
             // Recheck contiguity after reserve to avoid stale-snapshot TOCTOU.
             let fresh = hr.stats();
             let mut fresh_prefix = hr.head_local_end();
             loop {
-                let next = fresh.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == fresh_prefix));
-                let Some(p) = next else { break; };
+                let next = fresh.peers.iter().find(|p| {
+                    p.connected && p.range.as_ref().is_some_and(|r| r.start == fresh_prefix)
+                });
+                let Some(p) = next else {
+                    break;
+                };
                 fresh_prefix = p.range.as_ref().unwrap().end;
             }
             if assignment.layers.start != fresh_prefix {
                 hr.clear_assignment_reservation(&node_id);
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"auto-discovery assignment became stale; re-register worker"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"auto-discovery assignment became stale; re-register worker"}}),
+                );
             }
             // Return assignment only; worker must call /api/worker/ready after executor is ready.
-            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
+            send(
+                &mut w,
+                "200 OK",
+                json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}),
+            )
         }
         ("POST", "/api/worker/ready") => {
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let node_id = v["node_id"].as_str().unwrap_or("worker").to_string();
             let addr = v["addr"].as_str().unwrap_or("").to_string();
-            if addr.is_empty() { return send(&mut w, "400 Bad Request", json!({"error":{"message":"addr required"}})); }
+            if addr.is_empty() {
+                return send(
+                    &mut w,
+                    "400 Bad Request",
+                    json!({"error":{"message":"addr required"}}),
+                );
+            }
             let Some((cluster, _head_node_id)) = s.network.clone() else {
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"head not running in networked mode"}}));
+                return send(
+                    &mut w,
+                    "503 Service Unavailable",
+                    json!({"error":{"message":"head not running in networked mode"}}),
+                );
             };
             let hr = s.distributed_head.lock().unwrap().clone();
-            let Some(hr) = hr else { return send(&mut w, "503 Service Unavailable", json!({"error":{"message":"distributed head runtime not ready"}})); };
-            let model_id = cluster.models.first().map(|m| m.model_id.clone()).unwrap_or_default();
+            let Some(hr) = hr else {
+                return send(
+                    &mut w,
+                    "503 Service Unavailable",
+                    json!({"error":{"message":"distributed head runtime not ready"}}),
+                );
+            };
+            let model_id = cluster
+                .models
+                .first()
+                .map(|m| m.model_id.clone())
+                .unwrap_or_default();
             let total_layers = cluster.models.first().map(|m| m.n_layer).unwrap_or(0);
             let snap = hr.stats();
-            let known_in_config = cluster.nodes.iter().any(|n| n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker);
+            let known_in_config = cluster.nodes.iter().any(|n| {
+                n.node_id == node_id && n.role == rusting_strata::net::config::NodeRole::Worker
+            });
             let other_pending = snap.pending_adds.iter().any(|(nid, _)| nid != &node_id);
-            let other_assigned_peer = snap.peers.iter().any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
+            let other_assigned_peer = snap
+                .peers
+                .iter()
+                .any(|p| p.node_id != node_id && (p.connected || p.range.is_some()));
             if !known_in_config && (other_assigned_peer || other_pending) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"dynamic worker registration refused: unknown worker and other assigned remote workers already present; include worker in --network-config for multi-worker setup"}}),
+                );
             }
             let req_fp = v["model_fingerprint"].as_str().map(|s| s.to_string());
             if !hr.model_fingerprints().is_empty() {
                 let Some(fp) = req_fp.as_deref() else {
-                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint required"}}));
+                    return send(
+                        &mut w,
+                        "400 Bad Request",
+                        json!({"error":{"message":"model_fingerprint required"}}),
+                    );
                 };
                 if !hr.model_fingerprints().iter().any(|m| m.fingerprint == fp) {
-                    return send(&mut w, "400 Bad Request", json!({"error":{"message":"model_fingerprint mismatch"}}));
+                    return send(
+                        &mut w,
+                        "400 Bad Request",
+                        json!({"error":{"message":"model_fingerprint mismatch"}}),
+                    );
                 }
             }
             let mut node_cfg = cluster.node(&node_id).cloned().unwrap_or_else(|| {
-                let mut n = cluster.nodes.iter().find(|n| n.role == rusting_strata::net::config::NodeRole::Worker).cloned().unwrap_or_default();
-                n.node_id = node_id.clone(); n.role = rusting_strata::net::config::NodeRole::Worker; n
+                let mut n = cluster
+                    .nodes
+                    .iter()
+                    .find(|n| n.role == rusting_strata::net::config::NodeRole::Worker)
+                    .cloned()
+                    .unwrap_or_default();
+                n.node_id = node_id.clone();
+                n.role = rusting_strata::net::config::NodeRole::Worker;
+                n
             });
-            node_cfg.address = addr.clone(); node_cfg.node_id = node_id.clone(); node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
+            node_cfg.address = addr.clone();
+            node_cfg.node_id = node_id.clone();
+            node_cfg.role = rusting_strata::net::config::NodeRole::Worker;
             if let Some(caps) = v.get("caps") {
-                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_ple_table = b; }
-                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.cpu_executor = b; }
-                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) { node_cfg.capabilities.gpu_executor = b; }
-                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) { node_cfg.capabilities.has_gpu = b; }
+                if let Some(b) = caps.get("has_ple_table").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.has_ple_table = b;
+                }
+                if let Some(b) = caps.get("cpu_executor").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.cpu_executor = b;
+                }
+                if let Some(b) = caps.get("gpu_executor").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.gpu_executor = b;
+                }
+                if let Some(b) = caps.get("has_gpu").and_then(|x| x.as_bool()) {
+                    node_cfg.capabilities.has_gpu = b;
+                }
             }
             let head_local_end = hr.head_local_end();
             if head_local_end >= total_layers {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"head has no remote layer range available for auto-discovered worker; restart with --network-config including worker ranges"}}),
+                );
             }
             let snap = hr.stats();
             let mut occupied: Vec<(String, std::ops::Range<u32>)> = Vec::new();
             for p in &snap.peers {
-                if p.node_id == node_id { continue; }
+                if p.node_id == node_id {
+                    continue;
+                }
                 if let Some(r) = p.range.as_ref() {
                     occupied.push((p.node_id.clone(), r.start..r.end));
                 }
             }
             for (nid, r) in &snap.pending_adds {
-                if nid == &node_id { continue; }
+                if nid == &node_id {
+                    continue;
+                }
                 if !occupied.iter().any(|(n, _)| n == nid) {
                     occupied.push((nid.clone(), r.start..r.end));
                 }
             }
             for (nid, a) in hr.assignment_reservations_snapshot() {
-                if nid == node_id { continue; }
+                if nid == node_id {
+                    continue;
+                }
                 if !occupied.iter().any(|(n, _)| n == &nid) {
                     occupied.push((nid, a.layers.start..a.layers.end));
                 }
@@ -2291,9 +2676,14 @@ pub(crate) fn handle(
             let mut connected_prefix_end = head_local_end;
             loop {
                 let next = snap.peers.iter().find(|p| {
-                    p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)
+                    p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| r.start == connected_prefix_end)
                 });
-                let Some(p) = next else { break; };
+                let Some(p) = next else {
+                    break;
+                };
                 connected_prefix_end = p.range.as_ref().unwrap().end;
             }
             let connected_noncontig = {
@@ -2301,85 +2691,191 @@ pub(crate) fn handle(
                 let mut ok = true;
                 let mut seen = std::collections::BTreeSet::new();
                 loop {
-                    let next = snap.peers.iter().find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
-                    let Some(p) = next else { break; };
-                    if !seen.insert(p.node_id.clone()) { ok = false; break; }
+                    let next = snap
+                        .peers
+                        .iter()
+                        .find(|p| p.connected && p.range.as_ref().is_some_and(|r| r.start == end));
+                    let Some(p) = next else {
+                        break;
+                    };
+                    if !seen.insert(p.node_id.clone()) {
+                        ok = false;
+                        break;
+                    }
                     end = p.range.as_ref().unwrap().end;
                 }
                 // any connected peer range outside contiguous connected prefix is bad
-                ok && !snap.peers.iter().any(|p| p.connected && p.range.as_ref().is_some_and(|r| !(r.start >= head_local_end && r.end <= end)))
+                ok && !snap.peers.iter().any(|p| {
+                    p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| !(r.start >= head_local_end && r.end <= end))
+                })
             };
             if !connected_noncontig {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"connected remote peers are not a contiguous prefix; cannot auto-assign safely"}}),
+                );
             }
-            let slot_blocked = occupied.iter().any(|(nid, r)| nid != &node_id && r.start == connected_prefix_end);
-            if slot_blocked && !snap.peers.iter().any(|p| p.node_id == node_id && !p.connected && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end)) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message": format!("next contiguous remote slot at {connected_prefix_end} is occupied by pending/reserved/disconnected assignment; retry later")}}));
+            let slot_blocked = occupied
+                .iter()
+                .any(|(nid, r)| nid != &node_id && r.start == connected_prefix_end);
+            if slot_blocked
+                && !snap.peers.iter().any(|p| {
+                    p.node_id == node_id
+                        && !p.connected
+                        && p.range
+                            .as_ref()
+                            .is_some_and(|r| r.start == connected_prefix_end)
+                })
+            {
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message": format!("next contiguous remote slot at {connected_prefix_end} is occupied by pending/reserved/disconnected assignment; retry later")}}),
+                );
             }
-            let rejoin = snap.peers.iter().find(|p| {
-                p.node_id == node_id && !p.connected
-                    && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
-                    && p.range.as_ref().is_some_and(|r| r.start == connected_prefix_end && r.end > r.start && r.end <= total_layers)
-            }).and_then(|p| p.range.clone());
+            let rejoin = snap
+                .peers
+                .iter()
+                .find(|p| {
+                    p.node_id == node_id
+                        && !p.connected
+                        && !snap.pending_adds.iter().any(|(nid, _)| nid == &node_id)
+                        && p.range.as_ref().is_some_and(|r| {
+                            r.start == connected_prefix_end
+                                && r.end > r.start
+                                && r.end <= total_layers
+                        })
+                })
+                .and_then(|p| p.range.clone());
             let mut nodes = cluster.nodes.clone();
-            if !nodes.iter().any(|n| n.node_id == node_id) { nodes.push(node_cfg.clone()); }
-            else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) { *n = node_cfg.clone(); }
-            let occupied_ids: std::collections::BTreeSet<String> = occupied.iter().map(|(n, _)| n.clone()).collect();
-            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes.iter()
-                .filter(|n| n.role == rusting_strata::net::config::NodeRole::Worker && !occupied_ids.contains(&n.node_id))
+            if !nodes.iter().any(|n| n.node_id == node_id) {
+                nodes.push(node_cfg.clone());
+            } else if let Some(n) = nodes.iter_mut().find(|n| n.node_id == node_id) {
+                *n = node_cfg.clone();
+            }
+            let occupied_ids: std::collections::BTreeSet<String> =
+                occupied.iter().map(|(n, _)| n.clone()).collect();
+            let specs: Vec<rusting_strata::net::partition::NodePartitionSpec> = nodes
+                .iter()
+                .filter(|n| {
+                    n.role == rusting_strata::net::config::NodeRole::Worker
+                        && !occupied_ids.contains(&n.node_id)
+                })
                 .map(|n| rusting_strata::net::partition::NodePartitionSpec {
                     node_id: n.node_id.clone(),
                     weight: worker_node_weight(n),
                     max_layers: None,
                     has_ple_table: n.capabilities.has_ple_table,
-                }).collect();
+                })
+                .collect();
             let assignment = if let Some(r) = rejoin {
-                rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: r.start..r.end }
+                rusting_strata::net::partition::Assignment {
+                    node_id: node_id.clone(),
+                    rank: 0,
+                    layers: r.start..r.end,
+                }
             } else {
-                let rem_ple: Vec<u32> = hr.ple_layers().iter().copied()
+                let rem_ple: Vec<u32> = hr
+                    .ple_layers()
+                    .iter()
+                    .copied()
                     .filter(|&l| l >= connected_prefix_end && l < total_layers)
                     .map(|l| l - connected_prefix_end)
                     .collect();
-                let require_rank0_ple_remote = rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
+                let require_rank0_ple_remote =
+                    rem_ple.iter().any(|&l| l == 0) && hr.require_rank0_ple();
                 let remote_layers = total_layers.saturating_sub(connected_prefix_end);
                 let chosen = if specs.len() == 1 {
-                    Some(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: 0..remote_layers })
+                    Some(rusting_strata::net::partition::Assignment {
+                        node_id: node_id.clone(),
+                        rank: 0,
+                        layers: 0..remote_layers,
+                    })
                 } else if !rem_ple.is_empty() || require_rank0_ple_remote {
-                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(remote_layers, &specs, &rem_ple, require_rank0_ple_remote)
-                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                    rusting_strata::net::partition::bootstrap_contiguous_with_ple(
+                        remote_layers,
+                        &specs,
+                        &rem_ple,
+                        require_rank0_ple_remote,
+                    )
+                    .ok()
+                    .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
                 } else {
                     rusting_strata::net::partition::bootstrap_contiguous(remote_layers, &specs)
-                        .ok().and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
+                        .ok()
+                        .and_then(|asg| asg.into_iter().find(|a| a.node_id == node_id))
                 };
-                chosen.map(|mut a| { a.layers = (a.layers.start + connected_prefix_end)..(a.layers.end + connected_prefix_end); a })
-                    .unwrap_or(rusting_strata::net::partition::Assignment { node_id: node_id.clone(), rank: 0, layers: connected_prefix_end..total_layers })
+                chosen
+                    .map(|mut a| {
+                        a.layers = (a.layers.start + connected_prefix_end)
+                            ..(a.layers.end + connected_prefix_end);
+                        a
+                    })
+                    .unwrap_or(rusting_strata::net::partition::Assignment {
+                        node_id: node_id.clone(),
+                        rank: 0,
+                        layers: connected_prefix_end..total_layers,
+                    })
             };
-            let Some(reserved) = hr.peek_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr) else {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"reservation missing or expired; re-register"}}));
+            let Some(reserved) =
+                hr.peek_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr)
+            else {
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"reservation missing or expired; re-register"}}),
+                );
             };
             let assignment = reserved.clone();
             let ple_layers = hr.ple_layers();
             let require_rank0_ple = hr.require_rank0_ple();
-            let assignment_needs_ple = ple_layers.iter().any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
+            let assignment_needs_ple = ple_layers
+                .iter()
+                .any(|&pl| assignment.layers.start <= pl && pl < assignment.layers.end)
                 || (require_rank0_ple && assignment.layers.start == 0 && !ple_layers.is_empty());
             if assignment_needs_ple && !node_cfg.capabilities.has_ple_table {
                 hr.clear_assignment_reservation(&node_id);
-                return send(&mut w, "400 Bad Request", json!({"error":{"message":"worker lacks required PLE table for assigned range"}}));
+                return send(
+                    &mut w,
+                    "400 Bad Request",
+                    json!({"error":{"message":"worker lacks required PLE table for assigned range"}}),
+                );
             }
             if let (Some(ls), Some(le)) = (v["loaded_start"].as_u64(), v["loaded_end"].as_u64()) {
                 let ls = ls as u32;
                 let le = le as u32;
                 if ls != assignment.layers.start || le != assignment.layers.end {
                     hr.clear_assignment_reservation(&node_id);
-                    return send(&mut w, "409 Conflict", json!({"error":{"message": format!("worker loaded range {}..{} does not match assigned range {}..{}; re-register", ls, le, assignment.layers.start, assignment.layers.end)}}));
+                    return send(
+                        &mut w,
+                        "409 Conflict",
+                        json!({"error":{"message": format!("worker loaded range {}..{} does not match assigned range {}..{}; re-register", ls, le, assignment.layers.start, assignment.layers.end)}}),
+                    );
                 }
             }
             if assignment.layers.start != connected_prefix_end {
                 hr.clear_assignment_reservation(&node_id);
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"reserved assignment is stale; re-register worker"}}));
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"reserved assignment is stale; re-register worker"}}),
+                );
             }
-            if hr.stats().pending_adds.iter().any(|(nid, _)| nid == &node_id) {
-                return send(&mut w, "409 Conflict", json!({"error":{"message":"worker add already in progress; retry"}}));
+            if hr
+                .stats()
+                .pending_adds
+                .iter()
+                .any(|(nid, _)| nid == &node_id)
+            {
+                return send(
+                    &mut w,
+                    "409 Conflict",
+                    json!({"error":{"message":"worker add already in progress; retry"}}),
+                );
             }
             if let Err(e) = hr.add_peer(node_cfg, assignment.clone()) {
                 let msg = format!("{e:#}");
@@ -2387,10 +2883,19 @@ pub(crate) fn handle(
                 if !msg.contains("already has a pending add") {
                     hr.clear_assignment_reservation(&node_id);
                 }
-                return send(&mut w, "503 Service Unavailable", json!({"error":{"message": format!("worker ready/add_peer failed: {msg}")}}));
+                return send(
+                    &mut w,
+                    "503 Service Unavailable",
+                    json!({"error":{"message": format!("worker ready/add_peer failed: {msg}")}}),
+                );
             }
-            let _ = hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
-            send(&mut w, "200 OK", json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}))
+            let _ =
+                hr.consume_assignment_reservation(&node_id, req_fp.as_deref().unwrap_or(""), &addr);
+            send(
+                &mut w,
+                "200 OK",
+                json!({"ok": true, "model_id": model_id, "total_layers": total_layers, "node_id": node_id, "assignment": {"start": assignment.layers.start, "end": assignment.layers.end, "rank": assignment.rank}}),
+            )
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {
@@ -2662,20 +3167,23 @@ pub(crate) fn handle(
                 Runner::Gpu(g) => g.owner = who.id,
                 Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()),
                 Runner::Distributed(d) => {
-                    d.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+                    d.cancelled
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     if let Ok(c2) = w.try_clone() {
                         let flag = d.cancelled.clone();
                         let done = dist_watch_done.clone();
-                        std::thread::spawn(move || loop {
-                            std::thread::sleep(Duration::from_millis(200));
-                            if done.load(std::sync::atomic::Ordering::Relaxed)
-                                || flag.load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                break;
-                            }
-                            if serve::gone(&c2) {
-                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                break;
+                        std::thread::spawn(move || {
+                            loop {
+                                std::thread::sleep(Duration::from_millis(200));
+                                if done.load(std::sync::atomic::Ordering::Relaxed)
+                                    || flag.load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                if serve::gone(&c2) {
+                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
                             }
                         });
                     }
@@ -3884,6 +4392,7 @@ mod bench_tests {
 #[cfg(test)]
 mod calibrate_cli_tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     pub(crate) fn a_failing_baseline_does_not_abort_the_search_setup() {
@@ -4096,11 +4605,12 @@ mod calibrate_cli_tests {
                 node_id,
                 network_config,
                 engine,
+                ..
             } => {
                 assert_eq!(model, PathBuf::from("m.gguf"));
                 assert_eq!(addr, "10.0.0.2:9100");
-                assert_eq!(node_id, "worker1");
-                assert_eq!(network_config, PathBuf::from("cluster.json"));
+                assert_eq!(node_id.as_deref(), Some("worker1"));
+                assert_eq!(network_config, Some(PathBuf::from("cluster.json")));
                 assert!(engine.gpu);
                 assert_eq!(engine.ctx, 2048);
             }
@@ -4426,25 +4936,25 @@ mod distributed_runner_tests {
     }
 
     impl rusting_strata::net::executor::StageExecutor for DummyExec {
-        pub(crate) fn range(&self) -> rusting_strata::net::protocol::LayerRange {
+        fn range(&self) -> rusting_strata::net::protocol::LayerRange {
             self.range.clone()
         }
-        pub(crate) fn begin_request(&mut self, _request_id: u64) -> anyhow::Result<()> {
+        fn begin_request(&mut self, _request_id: u64) -> anyhow::Result<()> {
             Ok(())
         }
-        pub(crate) fn import_boundary(
+        fn import_boundary(
             &mut self,
             _batch: &rusting_strata::net::executor::BoundaryBatch,
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        pub(crate) fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
+        fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
             Ok(())
         }
-        pub(crate) fn decode_step(&mut self) -> anyhow::Result<()> {
+        fn decode_step(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
-        pub(crate) fn export_boundary(
+        fn export_boundary(
             &mut self,
             request_id: u64,
             seq: u64,
@@ -4459,38 +4969,40 @@ mod distributed_runner_tests {
                 vec![0.0; 4],
             ))
         }
-        pub(crate) fn cancel(&mut self, _request_id: u64) -> anyhow::Result<()> {
+        fn cancel(&mut self, _request_id: u64) -> anyhow::Result<()> {
             Ok(())
         }
-        pub(crate) fn reset(&mut self) -> anyhow::Result<()> {
+        fn reset(&mut self) -> anyhow::Result<()> {
             self.reset_calls += 1;
             Ok(())
         }
-        pub(crate) fn stats(&self) -> rusting_strata::net::executor::ExecutorStats {
+        fn stats(&self) -> rusting_strata::net::executor::ExecutorStats {
             rusting_strata::net::executor::ExecutorStats::default()
         }
     }
 
     #[test]
     pub(crate) fn distributed_request_ids_monotonic_across_recovery_and_reset() {
-        let mut counter = 10u64;
+        let counter = std::sync::atomic::AtomicU64::new(10);
         let mut active = 0u64;
-        let r1 = alloc_monotonic_request_id(&mut counter, &mut active);
-        let r2 = alloc_monotonic_request_id(&mut counter, &mut active);
+        let r1 = alloc_monotonic_request_id(&counter, &mut active);
+        let r2 = alloc_monotonic_request_id(&counter, &mut active);
         assert!(r2 > r1);
         active = 0; // recovery/reset clears active request only
-        let r3 = alloc_monotonic_request_id(&mut counter, &mut active);
+        let r3 = alloc_monotonic_request_id(&counter, &mut active);
         assert!(r3 > r2, "request id reused after recovery: {r3} <= {r2}");
         active = 0;
-        let r4 = alloc_monotonic_request_id(&mut counter, &mut active);
+        let r4 = alloc_monotonic_request_id(&counter, &mut active);
         assert!(r4 > r3, "request id reused after reset: {r4} <= {r3}");
     }
 
     #[test]
     pub(crate) fn distributed_runner_poisoned_state_is_unusable() {
         DistributedRunner::ensure_usable_state(&None).expect("clean runner should be usable");
-        let err = DistributedRunner::ensure_usable_state(&Some("local executor reset failed: boom".into()))
-            .expect_err("poisoned runner should be unusable");
+        let err = DistributedRunner::ensure_usable_state(&Some(
+            "local executor reset failed: boom".into(),
+        ))
+        .expect_err("poisoned runner should be unusable");
         let msg = format!("{err:#}");
         assert!(msg.contains("unusable"), "{msg}");
         assert!(msg.contains("local executor reset failed: boom"), "{msg}");

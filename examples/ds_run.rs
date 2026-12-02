@@ -18,14 +18,32 @@ fn main() -> anyhow::Result<()> {
     // tokens and count how often our argmax equals the reference token.
     if let Some(path) = a.get(4) {
         let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let refs: Vec<u32> = j["completion_probabilities"].as_array().unwrap().iter().map(|c| c["id"].as_u64().unwrap() as u32).collect();
+        let refs: Vec<u32> = j["completion_probabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_u64().unwrap() as u32)
+            .collect();
         let (mut hit, mut first_miss) = (0, None);
         for (i, &r) in refs.iter().take(n_new).enumerate() {
-            let top = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-            if top == r { hit += 1 } else { first_miss.get_or_insert(i); eprintln!("step {i}: ours {top} ref {r}") }
+            let top = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0 as u32;
+            if top == r {
+                hit += 1
+            } else {
+                first_miss.get_or_insert(i);
+                eprintln!("step {i}: ours {top} ref {r}")
+            }
             logits = m.step(r);
         }
-        println!("teacher-forced top-1: {hit}/{} first_miss={first_miss:?}", n_new.min(refs.len()));
+        println!(
+            "teacher-forced top-1: {hit}/{} first_miss={first_miss:?}",
+            n_new.min(refs.len())
+        );
         return Ok(());
     }
     let mut out = vec![];
@@ -35,7 +53,9 @@ fn main() -> anyhow::Result<()> {
         println!("top5 {:?}", &top[..5]);
         let next = top[0].0 as u32;
         out.push(next);
-        if out.len() < n_new { logits = m.step(next); }
+        if out.len() < n_new {
+            logits = m.step(next);
+        }
     }
     println!("ids {out:?}");
     println!("text {:?}", tok.decode(&out)?);

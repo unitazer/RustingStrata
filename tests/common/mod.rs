@@ -4,15 +4,25 @@
 pub const DEFAULT_MODEL: &str = "/mnt/ollama/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf";
 
 pub fn model_path() -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(std::env::var("STRATA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()));
-    if p.exists() { Some(p) } else { eprintln!("SKIP: model file missing"); None }
+    let p = std::path::PathBuf::from(
+        std::env::var("STRATA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+    );
+    if p.exists() {
+        Some(p)
+    } else {
+        eprintln!("SKIP: model file missing");
+        None
+    }
 }
 
 /// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
 /// counts); tests of its exact shapes and type mix skip those checks on any other.
 pub fn is_default_model(p: &std::path::Path) -> bool {
-    let d = p.file_name().is_some() && p.file_name() == std::path::Path::new(DEFAULT_MODEL).file_name();
-    if !d { eprintln!("SKIP: default-model checks on {}", p.display()); }
+    let d =
+        p.file_name().is_some() && p.file_name() == std::path::Path::new(DEFAULT_MODEL).file_name();
+    if !d {
+        eprintln!("SKIP: default-model checks on {}", p.display());
+    }
     d
 }
 
@@ -20,7 +30,9 @@ pub fn is_default_model(p: &std::path::Path) -> bool {
 pub fn mmproj_path() -> Option<std::path::PathBuf> {
     let p = model_path()?;
     let s = rusting_strata::vision::find_sibling(&p);
-    if s.is_none() { eprintln!("SKIP: no sibling mmproj next to {}", p.display()); }
+    if s.is_none() {
+        eprintln!("SKIP: no sibling mmproj next to {}", p.display());
+    }
     s
 }
 
@@ -36,7 +48,12 @@ use rusting_strata::backend::{Backend, Buf, Plain};
 /// empty. A selection lets GPU tests run on one backend while another cannot open (the CUDA sm_70 NVRTC panic).
 fn selected_backends() -> Option<Vec<String>> {
     let v = std::env::var("STRATA_TEST_BACKENDS").ok()?;
-    let names: Vec<String> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
+    let names: Vec<String> = v
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
     (!names.is_empty()).then_some(names)
 }
 
@@ -66,7 +83,10 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: vulkan (filtered)");
     }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan")) {
+        for name in sel
+            .iter()
+            .filter(|n| !matches!(n.as_str(), "cuda" | "vulkan"))
+        {
             eprintln!("SKIP: {name} (filtered)");
         }
     }
@@ -75,7 +95,10 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.
 pub fn backends_except(skip: &[&str]) -> Vec<(&'static str, Box<dyn Backend>)> {
-    backends().into_iter().filter(|b| !skip.contains(&b.0)).collect()
+    backends()
+        .into_iter()
+        .filter(|b| !skip.contains(&b.0))
+        .collect()
 }
 
 /// A device copy of `v`.
@@ -86,4 +109,6 @@ pub fn up<T: Plain>(g: &dyn Backend, v: &[T]) -> Buf {
 }
 
 /// All of `b` as values of `T`.
-pub fn down<T: Plain>(g: &dyn Backend, b: &Buf) -> Vec<T> { g.get(b, 0, b.len() / size_of::<T>()).unwrap() }
+pub fn down<T: Plain>(g: &dyn Backend, b: &Buf) -> Vec<T> {
+    g.get(b, 0, b.len() / size_of::<T>()).unwrap()
+}

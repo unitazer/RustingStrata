@@ -18,8 +18,18 @@ pub struct PreprocessedImage {
 }
 
 impl PreprocessedImage {
-    pub fn from_u8(width: usize, height: usize, bytes: &[u8], mean: [f32; 3], std: [f32; 3]) -> anyhow::Result<Self> {
-        anyhow::ensure!(bytes.len() == width * height * 3, "image buffer has {} bytes for {width}x{height}", bytes.len());
+    pub fn from_u8(
+        width: usize,
+        height: usize,
+        bytes: &[u8],
+        mean: [f32; 3],
+        std: [f32; 3],
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() == width * height * 3,
+            "image buffer has {} bytes for {width}x{height}",
+            bytes.len()
+        );
         let mut rgb = vec![0.0; bytes.len()];
         for (o, &v) in rgb.iter_mut().zip(bytes) {
             // The channel is implied by the position in each RGB triple.
@@ -41,7 +51,9 @@ pub fn decode_bytes(bytes: &[u8]) -> anyhow::Result<Rgb> {
 
 /// Decode an image file to RGB. EXIF orientation is not applied, matching stb_image in llama.cpp.
 pub fn decode_path(path: &Path) -> anyhow::Result<Rgb> {
-    let img = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?.decode()
+    let img = image::ImageReader::open(path)
+        .with_context(|| format!("open image {}", path.display()))?
+        .decode()
         .with_context(|| format!("decode image {}", path.display()))?;
     Ok(to_rgb(img))
 }
@@ -64,8 +76,13 @@ pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
 
 fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
     let (meta, payload) = rest.split_once(',').context("data URL without a comma")?;
-    anyhow::ensure!(meta.contains(";base64"), "only base64 data URLs are supported");
-    base64::engine::general_purpose::STANDARD.decode(payload).context("decode data URL base64")
+    anyhow::ensure!(
+        meta.contains(";base64"),
+        "only base64 data URLs are supported"
+    );
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .context("decode data URL base64")
 }
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
@@ -75,7 +92,10 @@ fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let mut r = agent.get(url).call().with_context(|| format!("fetch {url}"))?;
+    let mut r = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("fetch {url}"))?;
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
 }
@@ -83,13 +103,20 @@ fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
 /// `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` disables the check for tests and trusted local setups.
 pub fn check_public_url(url: &str) -> anyhow::Result<()> {
-    if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") { return Ok(()); }
+    if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
     let host = url_host(url).context("image URL has no host")?;
     use std::net::ToSocketAddrs;
-    let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();
+    let addrs: Vec<_> = (host.as_str(), 0)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {host}"))?
+        .collect();
     anyhow::ensure!(!addrs.is_empty(), "{host} did not resolve");
     for a in addrs {
-        if !is_public_ip(a.ip()) { bail!("image URL {url} resolves to a private or loopback address"); }
+        if !is_public_ip(a.ip()) {
+            bail!("image URL {url} resolves to a private or loopback address");
+        }
     }
     Ok(())
 }
@@ -98,20 +125,49 @@ fn url_host(url: &str) -> Option<String> {
     let after = url.split_once("://")?.1;
     let authority = after.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit_once('@').map_or(authority, |x| x.1);
-    if let Some(stripped) = authority.strip_prefix('[') { return stripped.split(']').next().map(Into::into); }
-    Some(authority.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(authority, |x| x.0).to_string())
+    if let Some(stripped) = authority.strip_prefix('[') {
+        return stripped.split(']').next().map(Into::into);
+    }
+    Some(
+        authority
+            .rsplit_once(':')
+            .filter(|(_, p)| p.parse::<u16>().is_ok())
+            .map_or(authority, |x| x.0)
+            .to_string(),
+    )
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast()),
-        std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        std::net::IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast())
+        }
+        std::net::IpAddr::V6(v6) => {
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local())
+        }
     }
 }
 
 /// llama.cpp `calc_size_preserved_ratio`: round to `align`, keep `min_pixels <= w*h <= max_pixels`.
-pub fn smart_resize(width: usize, height: usize, align: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
-    if width == 0 || height == 0 { return (align.max(1), align.max(1)); }
+pub fn smart_resize(
+    width: usize,
+    height: usize,
+    align: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> (usize, usize) {
+    if width == 0 || height == 0 {
+        return (align.max(1), align.max(1));
+    }
     let align = align.max(1);
     let round_by = |x: f64| ((x / align as f64).round() as usize).max(1) * align;
     let ceil_by = |x: f64| ((x / align as f64).ceil() as usize).max(1) * align;
@@ -133,11 +189,23 @@ pub fn smart_resize(width: usize, height: usize, align: usize, min_pixels: usize
 /// Bilinear resize with align-corners (`(src-1)/(dst-1)`), matching `mtmd_image.cpp::resize_bilinear`.
 pub fn resize_bilinear(src: &Rgb, width: usize, height: usize) -> Rgb {
     let (sw, sh) = (src.width() as usize, src.height() as usize);
-    if (sw, sh) == (width, height) { return src.clone(); }
+    if (sw, sh) == (width, height) {
+        return src.clone();
+    }
     let mut dst = RgbImage::new(width as u32, height as u32);
-    if width == 0 || height == 0 { return dst; }
-    let x_ratio = if width > 1 { (sw - 1) as f32 / (width - 1) as f32 } else { 0.0 };
-    let y_ratio = if height > 1 { (sh - 1) as f32 / (height - 1) as f32 } else { 0.0 };
+    if width == 0 || height == 0 {
+        return dst;
+    }
+    let x_ratio = if width > 1 {
+        (sw - 1) as f32 / (width - 1) as f32
+    } else {
+        0.0
+    };
+    let y_ratio = if height > 1 {
+        (sh - 1) as f32 / (height - 1) as f32
+    } else {
+        0.0
+    };
     let s = src.as_raw();
     let d = dst.as_mut();
     for y in 0..height {
@@ -167,9 +235,19 @@ pub fn resize_bilinear(src: &Rgb, width: usize, height: usize) -> Rgb {
 
 /// Bilinear + antialias resize of a `[n_embd][w][h]` (feature-fastest) f32 plane, matching `ggml_interpolate`
 /// with `GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS`.
-pub fn resize_bilinear_antialias_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+pub fn resize_bilinear_antialias_f32(
+    src: &[f32],
+    n_embd: usize,
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<f32> {
     let mut dst = vec![0.0f32; n_embd * dw * dh];
-    if sw == dw && sh == dh { dst.copy_from_slice(src); return dst; }
+    if sw == dw && sh == dh {
+        dst.copy_from_slice(src);
+        return dst;
+    }
     let sf0 = dw as f32 / sw as f32;
     let sf1 = dh as f32 / sh as f32;
     let pixel_offset = 0.5f32;
@@ -193,14 +271,21 @@ pub fn resize_bilinear_antialias_f32(src: &[f32], n_embd: usize, sw: usize, sh: 
                 for sx in x_min..x_max {
                     let wx = tri((sx as f32 - xf + pixel_offset) * invscale0);
                     let w = wx * wy;
-                    if w > 0.0 { pixels.push((sx + sw * sy, w)); wsum += w; }
+                    if w > 0.0 {
+                        pixels.push((sx + sw * sy, w));
+                        wsum += w;
+                    }
                 }
             }
             let dst_off = x + dw * y;
-            if wsum <= 0.0 { continue; }
+            if wsum <= 0.0 {
+                continue;
+            }
             for c in 0..n_embd {
                 let mut val = 0.0f32;
-                for &(idx, w) in &pixels { val += src[c + n_embd * idx] * w; }
+                for &(idx, w) in &pixels {
+                    val += src[c + n_embd * idx] * w;
+                }
                 dst[c + n_embd * dst_off] = val / wsum;
             }
         }
@@ -210,9 +295,19 @@ pub fn resize_bilinear_antialias_f32(src: &[f32], n_embd: usize, sw: usize, sh: 
 
 /// Bilinear resize (no antialias, no align-corners) of a `[n_embd][w][h]` (feature-fastest) f32 plane,
 /// matching `ggml_interpolate` with `GGML_SCALE_MODE_BILINEAR`.
-pub fn resize_bilinear_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+pub fn resize_bilinear_f32(
+    src: &[f32],
+    n_embd: usize,
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<f32> {
     let mut dst = vec![0.0f32; n_embd * dw * dh];
-    if sw == dw && sh == dh { dst.copy_from_slice(src); return dst; }
+    if sw == dw && sh == dh {
+        dst.copy_from_slice(src);
+        return dst;
+    }
     let sf0 = dw as f32 / sw as f32;
     let sf1 = dh as f32 / sh as f32;
     let pixel_offset = 0.5f32;
@@ -240,7 +335,10 @@ pub fn resize_bilinear_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw:
             let w11 = dx * dy;
             let dst_off = (x + dw * y) * n_embd;
             for c in 0..n_embd {
-                dst[dst_off + c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11;
+                dst[dst_off + c] = src[i00 + c] * w00
+                    + src[i10 + c] * w10
+                    + src[i01 + c] * w01
+                    + src[i11 + c] * w11;
             }
         }
     }

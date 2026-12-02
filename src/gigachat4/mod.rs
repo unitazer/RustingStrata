@@ -59,23 +59,63 @@ pub struct GigaChat4Config {
 impl GigaChat4Config {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Self> {
         let k = |s: &str| format!("{ARCH}.{s}");
-        let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
+        let u = |s: &str| -> anyhow::Result<usize> {
+            Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize)
+        };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
         let arr = |s: &str| -> anyhow::Result<Vec<f32>> {
-            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_f32().or(v.as_u64().map(|x| x as f32)).with_context(|| k(s))).collect()
+            g.get(&k(s))?
+                .as_arr()
+                .with_context(|| k(s))?
+                .iter()
+                .map(|v| {
+                    v.as_f32()
+                        .or(v.as_u64().map(|x| x as f32))
+                        .with_context(|| k(s))
+                })
+                .collect()
         };
-        let n_layer = u("block_count")? - g.get(&k("nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let recurrent: Vec<bool> = arr("attention.recurrent_layers")?.into_iter().map(|v| v != 0.0).collect();
-        ensure!(recurrent.len() >= n_layer, "attention.recurrent_layers does not cover {n_layer} layers");
-        ensure!(u("expert_gating_func")? == 2 && u("expert_shared_count")? == 1 && u("attention.head_count_kv")? == 1, "unsupported GigaChat 4 variant");
-        let (k_mla, v_mla, kv_lora, n_rot) = (u("attention.key_length_mla")?, u("attention.value_length_mla")?, u("attention.kv_lora_rank")?, u("rope.dimension_count")?);
-        ensure!(u("attention.key_length")? == kv_lora + n_rot && u("attention.value_length")? == kv_lora && n_rot < k_mla, "unsupported GigaChat 4 attention shape");
+        let n_layer = u("block_count")?
+            - g.get(&k("nextn_predict_layers"))
+                .ok()
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+        let recurrent: Vec<bool> = arr("attention.recurrent_layers")?
+            .into_iter()
+            .map(|v| v != 0.0)
+            .collect();
+        ensure!(
+            recurrent.len() >= n_layer,
+            "attention.recurrent_layers does not cover {n_layer} layers"
+        );
+        ensure!(
+            u("expert_gating_func")? == 2
+                && u("expert_shared_count")? == 1
+                && u("attention.head_count_kv")? == 1,
+            "unsupported GigaChat 4 variant"
+        );
+        let (k_mla, v_mla, kv_lora, n_rot) = (
+            u("attention.key_length_mla")?,
+            u("attention.value_length_mla")?,
+            u("attention.kv_lora_rank")?,
+            u("rope.dimension_count")?,
+        );
+        ensure!(
+            u("attention.key_length")? == kv_lora + n_rot
+                && u("attention.value_length")? == kv_lora
+                && n_rot < k_mla,
+            "unsupported GigaChat 4 attention shape"
+        );
         let yarn = g.get(&k("rope.scaling.type")).ok().and_then(|v| v.as_str()) == Some("yarn");
         Ok(GigaChat4Config {
             n_ctx: crate::ctx_limit(u("context_length")?),
             n_layer,
             n_embd: u("embedding_length")?,
-            n_vocab: g.tensors.get("token_embd.weight").context("missing token_embd.weight")?.dims[1] as usize,
+            n_vocab: g
+                .tensors
+                .get("token_embd.weight")
+                .context("missing token_embd.weight")?
+                .dims[1] as usize,
             eps: f("attention.layer_norm_rms_epsilon")?,
             recurrent,
             n_head: u("attention.head_count")?,
@@ -86,7 +126,11 @@ impl GigaChat4Config {
             n_rot,
             rope_base: f("rope.freq_base")?,
             rope_scale: if yarn { f("rope.scaling.factor")? } else { 1.0 },
-            rope_ctx_orig: if yarn { u("rope.scaling.original_context_length")? as u32 } else { u("context_length")? as u32 },
+            rope_ctx_orig: if yarn {
+                u("rope.scaling.original_context_length")? as u32
+            } else {
+                u("context_length")? as u32
+            },
             beta_fast: f("rope.scaling.yarn_beta_fast").unwrap_or(32.0),
             beta_slow: f("rope.scaling.yarn_beta_slow").unwrap_or(1.0),
             // llama.cpp reads the GGUF value as 0.1 times the multiplier
@@ -112,6 +156,10 @@ impl GigaChat4Config {
 
     /// YaRN magnitude scale of the attention scores (llama.cpp `yarn_kq_scale` with attn_factor 1).
     pub fn mscale(&self) -> f32 {
-        if self.rope_scale > 1.0 { 1.0 + 0.1 * self.yarn_log_mul * (self.rope_scale).ln() } else { 1.0 }
+        if self.rope_scale > 1.0 {
+            1.0 + 0.1 * self.yarn_log_mul * (self.rope_scale).ln()
+        } else {
+            1.0
+        }
     }
 }

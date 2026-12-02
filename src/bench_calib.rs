@@ -1,5 +1,7 @@
 use anyhow::Context;
-use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
+use rusting_strata::calibrate::{
+    self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload,
+};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::gguf::Gguf;
 use rusting_strata::model::{Model, State};
@@ -13,7 +15,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::{Engine, Runner, ExpertStats, BenchMeta, BenchResult, Stat, bench_record, round1, PRESET, set_preset_keys, calibration_path, chunk_env_updates, effective_kv, json_out_path, load_network_cfg, open_mtp_gguf, physical_cores, resolve_flags, seed, set_kv_env_for, vram_margins, vram_short};
+use crate::{
+    BenchMeta, BenchResult, Engine, ExpertStats, PRESET, Runner, Stat, bench_record,
+    calibration_path, chunk_env_updates, effective_kv, json_out_path, load_network_cfg,
+    open_mtp_gguf, physical_cores, resolve_flags, round1, seed, set_kv_env_for, set_preset_keys,
+    vram_margins, vram_short,
+};
 
 /// `n` tokens of varied prose, repeated: the prefill prompt for `bench` and `calibrate`.
 /// `bench --prompt-file`: the text `prose` repeats instead of its paragraph.
@@ -594,7 +601,12 @@ pub(crate) struct CappedOutput {
 
 /// Run a child with a time limit. Output goes to files rather than pipes: polling a piped child without draining
 /// it can deadlock once the pipe fills, and a bench failure prints a stack trace and a usage block.
-pub(crate) fn run_capped(mut c: Command, secs: u64, dir: &Path, id: usize) -> anyhow::Result<CappedOutput> {
+pub(crate) fn run_capped(
+    mut c: Command,
+    secs: u64,
+    dir: &Path,
+    id: usize,
+) -> anyhow::Result<CappedOutput> {
     let out = dir.join(format!("calib-{id}-out.txt"));
     let err = dir.join(format!("calib-{id}-err.txt"));
     c.stdout(Stdio::from(std::fs::File::create(&out)?))
@@ -985,7 +997,10 @@ pub(crate) fn calib_gpu_name(s: &CalibSettings, backend_name: &str) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn write_report(s: &CalibSettings, result: &calibrate::SearchResult) -> anyhow::Result<()> {
+pub(crate) fn write_report(
+    s: &CalibSettings,
+    result: &calibrate::SearchResult,
+) -> anyhow::Result<()> {
     if let Some(out) = &s.out {
         std::fs::create_dir_all(out)?;
         let stem = s
@@ -1612,7 +1627,10 @@ pub(crate) fn decode(
                     Runner::Gpu(g) => {
                         logits = g.force_tokens(&close_ids, &mut row)?;
                     }
-                    Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) | Runner::Distributed(..) => {
+                    Runner::Cpu(..)
+                    | Runner::Slot(..)
+                    | Runner::Own(..)
+                    | Runner::Distributed(..) => {
                         for &ct in &close_ids {
                             logits = r.step(ct)?;
                         }
@@ -1787,4 +1805,3 @@ pub(crate) fn interface_args(
     }
     Ok(args)
 }
-

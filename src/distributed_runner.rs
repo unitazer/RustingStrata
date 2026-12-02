@@ -3,8 +3,14 @@ use rusting_strata::model::Model;
 use rusting_strata::{say, term};
 use std::time::{Duration, Instant};
 
-pub(crate) type LocalReloadFactory<'a> =
-    Box<dyn FnMut(rusting_strata::net::protocol::LayerRange) -> anyhow::Result<Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>> + Send + 'a>;
+pub(crate) type LocalReloadFactory<'a> = Box<
+    dyn FnMut(
+            rusting_strata::net::protocol::LayerRange,
+        )
+            -> anyhow::Result<Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>>
+        + Send
+        + 'a,
+>;
 
 pub(crate) struct DistributedRunner<'a> {
     pub(crate) model: &'a Model<'a>,
@@ -36,13 +42,26 @@ pub(crate) struct DistributedRunner<'a> {
     pub(crate) ple_prev: [i64; 2],
     pub(crate) last_draft_tokens: Vec<u32>,
     pub(crate) mtp_draft_n: usize,
+    pub(crate) stage_timing: rusting_strata::net::telemetry::StageTimingTracker,
+    pub(crate) last_stage_sample: Option<rusting_strata::net::telemetry::StageTimingSample>,
 }
 
-pub(crate) fn alloc_monotonic_request_id(counter: &std::sync::atomic::AtomicU64, active: &mut u64) -> u64 {
+pub(crate) fn alloc_monotonic_request_id(
+    counter: &std::sync::atomic::AtomicU64,
+    active: &mut u64,
+) -> u64 {
     loop {
         let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
         let next = if cur == u64::MAX { 1 } else { cur + 1 };
-        if counter.compare_exchange(cur, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+        if counter
+            .compare_exchange(
+                cur,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
             *active = next;
             return next;
         }
@@ -60,7 +79,9 @@ impl<'a> DistributedRunner<'a> {
 
     pub(crate) fn ensure_usable_state(fatal_error: &Option<String>) -> anyhow::Result<()> {
         if let Some(reason) = fatal_error {
-            anyhow::bail!("distributed runner is unusable after fatal local executor failure: {reason}");
+            anyhow::bail!(
+                "distributed runner is unusable after fatal local executor failure: {reason}"
+            );
         }
         Ok(())
     }
@@ -78,14 +99,45 @@ impl<'a> DistributedRunner<'a> {
     }
 
     pub(crate) fn evaluate_scheduler_boundary(&mut self, request_id: u64) -> anyhow::Result<()> {
-        let Some(scheduler) = self.scheduler.as_mut() else { return Ok(()); };
-        if self.remote.is_none() { return Ok(()); }
+        if self.scheduler.is_none() {
+            return Ok(());
+        }
+        if self.remote.is_none() {
+            return Ok(());
+        }
         let head_stats = self.remote.as_ref().unwrap().stats();
         let mut nodes = head_stats.scheduler_samples();
         let local_memory = rusting_strata::net::telemetry::MemoryPressureSampler.sample();
+        let (stage_phase, stage_bucket, stage_ewma, last_stage) = {
+            let last = self.last_stage_sample.clone();
+            let (phase, bucket) = last
+                .as_ref()
+                .and_then(|s| s.phase_bucket())
+                .map(|(p, b)| (Some(p), Some(b)))
+                .unwrap_or((None, None));
+            let ewma = match (phase, bucket) {
+                (Some(p), Some(b)) => self.stage_timing.get(p, b),
+                _ => None,
+            };
+            (phase, bucket, ewma, last)
+        };
+        let stage_ms_per_layer = stage_ewma
+            .as_ref()
+            .and_then(|e| e.ewma_ms_per_layer)
+            .or_else(|| last_stage.as_ref().and_then(|s| s.ms_per_layer()))
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let effective_stage_ms = stage_ewma
+            .as_ref()
+            .and_then(|e| e.ewma_effective_stage_ms)
+            .or_else(|| last_stage.as_ref().map(|s| s.effective_stage_ms()))
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let tokens_processed_window = last_stage.as_ref().map(|s| s.tokens_processed);
+        let tokens_per_sec = last_stage.as_ref().and_then(per_sample_tokens_per_sec);
         nodes.push(rusting_strata::net::scheduler::SchedulerNodeSample {
             node_id: self.scheduler_node_id.clone(),
             current_range: Some(self.scheduler_local_range.clone()),
+            tokens_per_sec,
+            avg_ms_per_layer: stage_ms_per_layer,
             queue_depth: 0,
             inflight_requests: 0,
             executor_stall_ms: 0.0,
@@ -95,6 +147,17 @@ impl<'a> DistributedRunner<'a> {
             storage_tier: self.local_storage_tier,
             memory: local_memory,
             has_ple_table: self.local_has_ple_table,
+            phase: stage_phase,
+            context_bucket: stage_bucket,
+            input_wait_ms: last_stage.as_ref().map(|s| s.input_wait_ms.max(0.0)),
+            compute_ms: last_stage.as_ref().map(|s| s.compute_ms.max(0.0)),
+            memory_stall_ms: last_stage.as_ref().map(|s| s.memory_stall_ms.max(0.0)),
+            output_send_ms: last_stage.as_ref().map(|s| s.output_send_ms.max(0.0)),
+            queue_wait_ms: last_stage.as_ref().map(|s| s.queue_wait_ms.max(0.0)),
+            effective_stage_ms,
+            stage_ms_per_layer,
+            kv_length: last_stage.as_ref().map(|s| s.kv_length),
+            tokens_processed_window,
             ..Default::default()
         });
         let input = rusting_strata::net::scheduler::SchedulerInput {
@@ -105,9 +168,18 @@ impl<'a> DistributedRunner<'a> {
             ple_layers: self.ple_layers.clone(),
             require_rank0_ple: self.require_rank0_ple,
         };
-        match scheduler.evaluate(&input, std::time::Instant::now()) {
+        let eval_now = std::time::Instant::now();
+        let decision_result = {
+            let scheduler = self.scheduler.as_mut().expect("checked is_none above");
+            scheduler.evaluate(&input, eval_now)
+        };
+        match decision_result {
             Ok(decision) => {
-                let mut repartition = if decision.has_changes() { "pending" } else { "none" };
+                let mut repartition = if decision.has_changes() {
+                    "pending"
+                } else {
+                    "none"
+                };
                 say!(
                     "distributed scheduler: request_id={} model={} node={} range={}..{} triggers={} capacity_updates={} provisional={}",
                     request_id,
@@ -141,9 +213,57 @@ impl<'a> DistributedRunner<'a> {
                         u.reason
                     );
                 }
+                if let Some(obs) = &decision.observation {
+                    say!(
+                        "distributed scheduler would_move: request_id={} model={} node={} would_move={} blocked={} applied={} reverted={} reason={} bottleneck={:?} target={:?} phase={:?} bucket={:?} improvement_pct={:?}",
+                        request_id,
+                        self.scheduler_model_id,
+                        self.scheduler_node_id,
+                        obs.would_move,
+                        obs.blocked,
+                        obs.applied,
+                        obs.reverted,
+                        obs.reason,
+                        obs.bottleneck_node,
+                        obs.target_node,
+                        obs.phase,
+                        obs.context_bucket,
+                        obs.predicted_improvement_pct
+                    );
+                }
                 if decision.has_changes() {
                     repartition = self.apply_scheduler_decision(request_id, &decision)?;
+                    if let Some(scheduler) = self.scheduler.as_mut() {
+                        scheduler.commit_decision(&decision, eval_now);
+                    }
+                } else {
+                    // No plan changes to apply; still commit so transactional regression
+                    // tracking samples/give-up state from evaluate() can persist.
+                    if let Some(scheduler) = self.scheduler.as_mut() {
+                        scheduler.commit_decision(&decision, eval_now);
+                    }
                 }
+                let observation = decision.observation.as_ref().map(|obs| serde_json::json!({
+                    "would_move": obs.would_move,
+                    "blocked": obs.blocked,
+                    "applied": obs.applied,
+                    "reverted": obs.reverted,
+                    "reason": obs.reason,
+                    "bottleneck_node": obs.bottleneck_node,
+                    "target_node": obs.target_node,
+                    "phase": obs.phase.map(|p| p.as_str()),
+                    "context_bucket": obs.context_bucket.map(|b| b.label()),
+                    "bottleneck_ms_per_layer": obs.bottleneck_ms_per_layer,
+                    "target_ms_per_layer": obs.target_ms_per_layer,
+                    "bottleneck_effective_stage_ms": obs.bottleneck_effective_stage_ms,
+                    "target_effective_stage_ms": obs.target_effective_stage_ms,
+                    "predicted_improvement_pct": obs.predicted_improvement_pct,
+                    "current_objective_effective_stage_ms": obs.current_objective_effective_stage_ms,
+                    "predicted_objective_effective_stage_ms": obs.predicted_objective_effective_stage_ms,
+                    "candidate_layers": obs.candidate_layers,
+                    "candidate_from_range": obs.candidate_from_range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})),
+                    "candidate_to_range": obs.candidate_to_range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})),
+                }));
                 let snap = serde_json::json!({
                     "model_id": self.scheduler_model_id,
                     "node_id": self.scheduler_node_id,
@@ -154,9 +274,33 @@ impl<'a> DistributedRunner<'a> {
                     "provisional_bootstrap": decision.provisional_bootstrap,
                     "triggers": decision.triggers.len(),
                     "capacity_updates": decision.capacity_updates.len(),
+                    "scheduler_observation": observation,
                     "assignments": self.scheduler_assignments.iter().map(|a| serde_json::json!({"node_id": a.node_id, "rank": a.rank, "start": a.layers.start, "end": a.layers.end})).collect::<Vec<_>>(),
                     "target_assignments": decision.target_assignments.iter().map(|a| serde_json::json!({"node_id": a.node_id, "rank": a.rank, "start": a.layers.start, "end": a.layers.end})).collect::<Vec<_>>(),
-                    "peers": self.remote.as_ref().map(|r| r.stats()).unwrap_or_default().peers.iter().map(|p| serde_json::json!({"node_id": p.node_id, "address": p.address, "connected": p.connected, "range": p.range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})), "queue_depth": p.outbound_queue_depth, "bytes_sent": p.link.bytes_sent, "bytes_received": p.link.bytes_received, "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0), "loss_ppm": p.link.loss_ppm, "last_error": p.link.last_error})).collect::<Vec<_>>(),
+                    "peers": self.remote.as_ref().map(|r| r.stats()).unwrap_or_default().peers.iter().map(|p| serde_json::json!({
+                        "node_id": p.node_id,
+                        "address": p.address,
+                        "connected": p.connected,
+                        "range": p.range.as_ref().map(|r| serde_json::json!({"start": r.start, "end": r.end})),
+                        "queue_depth": p.outbound_queue_depth,
+                        "bytes_sent": p.link.bytes_sent,
+                        "bytes_received": p.link.bytes_received,
+                        "rtt_ewma_ms": p.link.rtt.ewma.map(|v| v * 1000.0),
+                        "loss_ppm": p.link.loss_ppm,
+                        "last_error": p.link.last_error,
+                        "phase": p.phase.map(|v| v.as_str()),
+                        "context_bucket": p.context_bucket.map(|v| v.label()),
+                        "input_wait_ms": p.input_wait_ms,
+                        "compute_ms": p.compute_ms,
+                        "memory_stall_ms": p.memory_stall_ms,
+                        "output_send_ms": p.output_send_ms,
+                        "queue_wait_ms": p.queue_wait_ms,
+                        "effective_stage_ms": p.effective_stage_ms,
+                        "ms_per_layer": p.ms_per_layer,
+                        "owned_layers": p.owned_layers,
+                        "tokens_processed_window": p.tokens_processed_window,
+                        "kv_length": p.kv_length
+                    })).collect::<Vec<_>>(),
                 });
                 *self.network_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
             }
@@ -178,7 +322,10 @@ impl<'a> DistributedRunner<'a> {
         decision: &rusting_strata::net::scheduler::SchedulerDecision,
     ) -> anyhow::Result<&'static str> {
         let target = &decision.target_assignments;
-        if let Err(e) = rusting_strata::net::partition::validate_contiguous_assignments(target, self.total_layers) {
+        if let Err(e) = rusting_strata::net::partition::validate_contiguous_assignments(
+            target,
+            self.total_layers,
+        ) {
             say!(
                 "distributed scheduler: request_id={} model={} invalid target assignments: {e:#}",
                 request_id,
@@ -209,9 +356,13 @@ impl<'a> DistributedRunner<'a> {
             anyhow::bail!("invalid PLE scheduler target assignment: {e:#}");
         }
 
-        let expected_nodes: std::collections::BTreeSet<String> =
-            self.scheduler_assignments.iter().map(|a| a.node_id.clone()).collect();
-        let mut target_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let expected_nodes: std::collections::BTreeSet<String> = self
+            .scheduler_assignments
+            .iter()
+            .map(|a| a.node_id.clone())
+            .collect();
+        let mut target_nodes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for a in target {
             target_nodes.insert(a.node_id.clone());
         }
@@ -226,14 +377,21 @@ impl<'a> DistributedRunner<'a> {
             anyhow::bail!("scheduler target membership mismatch");
         }
 
-        let Some(local_a) = target.iter().find(|a| a.node_id == self.scheduler_node_id).cloned() else {
+        let Some(local_a) = target
+            .iter()
+            .find(|a| a.node_id == self.scheduler_node_id)
+            .cloned()
+        else {
             say!(
                 "distributed scheduler: request_id={} model={} target missing local node {}",
                 request_id,
                 self.scheduler_model_id,
                 self.scheduler_node_id
             );
-            anyhow::bail!("scheduler target missing local node {}", self.scheduler_node_id);
+            anyhow::bail!(
+                "scheduler target missing local node {}",
+                self.scheduler_node_id
+            );
         };
         if local_a.rank != 0 || local_a.layers.start != 0 {
             say!(
@@ -303,7 +461,9 @@ impl<'a> DistributedRunner<'a> {
                     request_id,
                     self.scheduler_model_id
                 );
-                anyhow::bail!("scheduler target invalid: remote range does not end at total_layers");
+                anyhow::bail!(
+                    "scheduler target invalid: remote range does not end at total_layers"
+                );
             }
         }
 
@@ -324,7 +484,9 @@ impl<'a> DistributedRunner<'a> {
             return Ok("none");
         }
 
-        let mut new_local: Option<Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>> = None;
+        let mut new_local: Option<
+            Box<dyn rusting_strata::net::executor::StageExecutor + Send + 'a>,
+        > = None;
         if local_changed {
             let mut reload = self.local_reload.take();
             let built = if let Some(factory) = reload.as_mut() {
@@ -466,7 +628,12 @@ impl<'a> DistributedRunner<'a> {
         }
         if let Some(remote) = self.remote.as_ref() {
             let _ = remote.cancel(request_id, Some(reason.to_string()));
-            while remote.try_recv_event_for(request_id).ok().flatten().is_some() {}
+            while remote
+                .try_recv_event_for(request_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {}
         }
         if let Err(e) = self.local.reset() {
             self.pending_events = kept;
@@ -524,6 +691,8 @@ impl<'a> DistributedRunner<'a> {
             ple_prev: [-1, -1],
             last_draft_tokens: Vec::new(),
             mtp_draft_n: self.mtp_draft_n,
+            stage_timing: rusting_strata::net::telemetry::StageTimingTracker::new(0.2),
+            last_stage_sample: None,
         })
     }
 
@@ -577,7 +746,13 @@ impl<'a> DistributedRunner<'a> {
         Ok(rid)
     }
 
-    pub(crate) fn boundary_for_tokens(&mut self, request_id: u64, seq: u64, pos: u32, tokens: &[u32]) -> rusting_strata::net::executor::BoundaryBatch {
+    pub(crate) fn boundary_for_tokens(
+        &mut self,
+        request_id: u64,
+        seq: u64,
+        pos: u32,
+        tokens: &[u32],
+    ) -> rusting_strata::net::executor::BoundaryBatch {
         let hc = self.model.cfg.hc_n.max(1);
         let width = self.n_embd as usize * hc;
         let mut x = Vec::with_capacity(tokens.len() * width);
@@ -626,16 +801,59 @@ impl<'a> DistributedRunner<'a> {
             self.recover_after_local_advance(batch.request_id, "local import_boundary failed");
             return Err(e.context("local import_boundary"));
         }
+        let compute_start = Instant::now();
         let step_result = if batch.nt > 1 {
             self.local.prefill_step(batch.nt)
         } else {
             self.local.decode_step()
         };
+        let compute_end = Instant::now();
         if let Err(e) = step_result {
-            let op = if batch.nt > 1 { "local prefill_step failed" } else { "local decode_step failed" };
+            let op = if batch.nt > 1 {
+                "local prefill_step failed"
+            } else {
+                "local decode_step failed"
+            };
             self.recover_after_local_advance(batch.request_id, op);
-            let ctx = if batch.nt > 1 { "local prefill_step" } else { "local decode_step" };
+            let ctx = if batch.nt > 1 {
+                "local prefill_step"
+            } else {
+                "local decode_step"
+            };
             return Err(e.context(ctx));
+        }
+        {
+            let owned_layers = self
+                .scheduler_local_range
+                .end
+                .saturating_sub(self.scheduler_local_range.start);
+            let kv_length = batch.pos.saturating_add(batch.nt);
+            let phase = if batch.nt > 1 {
+                rusting_strata::net::telemetry::StagePhase::Prefill
+            } else {
+                rusting_strata::net::telemetry::StagePhase::Decode
+            };
+            let sample = rusting_strata::net::telemetry::StageTimingSample {
+                phase: Some(phase),
+                context_bucket: Some(rusting_strata::net::telemetry::ContextBucketId::from_kv(
+                    kv_length,
+                )),
+                input_wait_ms: 0.0,
+                compute_ms: compute_end
+                    .saturating_duration_since(compute_start)
+                    .as_secs_f64()
+                    * 1000.0,
+                memory_stall_ms: 0.0,
+                output_send_ms: 0.0,
+                queue_wait_ms: 0.0,
+                tokens_processed: batch.nt.max(1),
+                owned_layers,
+                kv_length,
+                activation_bytes_in: (batch.x.len() * std::mem::size_of::<f32>()) as u64,
+                activation_bytes_out: 0,
+            };
+            self.stage_timing.record(&sample);
+            self.last_stage_sample = Some(sample);
         }
         let out = match self.local.export_boundary(batch.request_id, batch.seq) {
             Ok(out) => out,
@@ -685,7 +903,9 @@ impl<'a> DistributedRunner<'a> {
         pending.retain(|ev| match ev {
             rusting_strata::net::head::HeadEvent::Terminal { request_id, .. }
             | rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
-            | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => *request_id == out.request_id,
+            | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => {
+                *request_id == out.request_id
+            }
         });
         if pending.len() > 128 {
             let keep = pending.len() - 128;
@@ -707,9 +927,9 @@ impl<'a> DistributedRunner<'a> {
             let mut i = 0;
             while i < pending.len() {
                 let is_match = match &pending[i] {
-                    rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, .. } => {
-                        *request_id == out.request_id && *seq == out.seq
-                    }
+                    rusting_strata::net::head::HeadEvent::Terminal {
+                        request_id, seq, ..
+                    } => *request_id == out.request_id && *seq == out.seq,
                     rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
                     | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => {
                         *request_id == out.request_id
@@ -735,7 +955,10 @@ impl<'a> DistributedRunner<'a> {
                     Ok(ev) => ev,
                     Err(e) => {
                         self.pending_events = pending;
-                        self.recover_after_local_advance(out.request_id, "remote event recv failed");
+                        self.recover_after_local_advance(
+                            out.request_id,
+                            "remote event recv failed",
+                        );
                         return Err(e);
                     }
                 };
@@ -753,9 +976,9 @@ impl<'a> DistributedRunner<'a> {
                     continue;
                 };
                 let is_match = match &ev {
-                    rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, .. } => {
-                        *request_id == out.request_id && *seq == out.seq
-                    }
+                    rusting_strata::net::head::HeadEvent::Terminal {
+                        request_id, seq, ..
+                    } => *request_id == out.request_id && *seq == out.seq,
                     rusting_strata::net::head::HeadEvent::Cancelled { request_id, .. }
                     | rusting_strata::net::head::HeadEvent::Error { request_id, .. } => {
                         *request_id == out.request_id
@@ -771,16 +994,28 @@ impl<'a> DistributedRunner<'a> {
             };
 
             match ev {
-                rusting_strata::net::head::HeadEvent::Terminal { request_id, seq, batch: out_batch } => {
+                rusting_strata::net::head::HeadEvent::Terminal {
+                    request_id,
+                    seq,
+                    batch: out_batch,
+                } => {
                     if rusting_strata::net::debug::enabled() {
-                        say!("net: head request terminal request_id={} seq={}", request_id, seq);
+                        say!(
+                            "net: head request terminal request_id={} seq={}",
+                            request_id,
+                            seq
+                        );
                     }
                     self.pending_events = pending;
                     return Ok(out_batch);
                 }
                 rusting_strata::net::head::HeadEvent::Cancelled { request_id, reason } => {
                     if rusting_strata::net::debug::enabled() {
-                        say!("net: head request cancel request_id={} reason={:?}", request_id, reason);
+                        say!(
+                            "net: head request cancel request_id={} reason={:?}",
+                            request_id,
+                            reason
+                        );
                     }
                     self.pending_events = pending;
                     self.recover_after_local_advance(request_id, "remote request cancelled");
@@ -789,9 +1024,18 @@ impl<'a> DistributedRunner<'a> {
                         reason.unwrap_or_else(|| "cancelled".into())
                     );
                 }
-                rusting_strata::net::head::HeadEvent::Error { request_id, code, message } => {
+                rusting_strata::net::head::HeadEvent::Error {
+                    request_id,
+                    code,
+                    message,
+                } => {
                     if rusting_strata::net::debug::enabled() {
-                        say!("net: head request error request_id={} code={} message={}", request_id, code, message);
+                        say!(
+                            "net: head request error request_id={} code={} message={}",
+                            request_id,
+                            code,
+                            message
+                        );
                     }
                     self.pending_events = pending;
                     self.recover_after_local_advance(request_id, "remote request error");
@@ -807,7 +1051,10 @@ impl<'a> DistributedRunner<'a> {
         let rid = self.begin()?;
         let batch = self.boundary_for_tokens(rid, 0, 0, tokens);
         let out = self.run_local_and_maybe_remote(batch)?;
-        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed prefill did not produce logits");
+        anyhow::ensure!(
+            out.flags.has_logits || out.layer_end >= self.total_layers,
+            "distributed prefill did not produce logits"
+        );
         self.pos = tokens.len() as u32;
         self.seq = 1;
         self.last_draft_tokens = out.draft_tokens.clone();
@@ -822,7 +1069,10 @@ impl<'a> DistributedRunner<'a> {
         let pos = self.pos;
         let batch = self.boundary_for_tokens(rid, seq, pos, &[token]);
         let out = self.run_local_and_maybe_remote(batch)?;
-        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed step did not produce logits");
+        anyhow::ensure!(
+            out.flags.has_logits || out.layer_end >= self.total_layers,
+            "distributed step did not produce logits"
+        );
         self.pos = self.pos.saturating_add(1);
         self.seq = self.seq.saturating_add(1);
         self.last_draft_tokens = out.draft_tokens.clone();
@@ -832,7 +1082,11 @@ impl<'a> DistributedRunner<'a> {
     /// Greedy speculative step using terminal MTP drafts. Returns (accepted_tokens_including_first, logits_after_last_accepted).
     /// `first_token` is the token already selected from `first_logits`. Drafts were generated after the step that produced
     /// `first_logits` and predict tokens after `first_token`.
-    pub(crate) fn spec_step_greedy(&mut self, first_token: u32, _first_logits: &[f32]) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+    pub(crate) fn spec_step_greedy(
+        &mut self,
+        first_token: u32,
+        _first_logits: &[f32],
+    ) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
         self.ensure_usable()?;
         let n_vocab = self.model.cfg.n_vocab;
         if self.last_draft_tokens.is_empty() || self.mtp_draft_n == 0 {
@@ -845,7 +1099,11 @@ impl<'a> DistributedRunner<'a> {
         }
         if let Some(remote) = &self.remote {
             let st = remote.stats();
-            if st.peers.iter().any(|p| p.connected && !p.caps.supports_rollback) {
+            if st
+                .peers
+                .iter()
+                .any(|p| p.connected && !p.caps.supports_rollback)
+            {
                 let logits = self.step_token(first_token)?;
                 return Ok((vec![first_token], logits));
             }
@@ -890,13 +1148,21 @@ impl<'a> DistributedRunner<'a> {
                 // run_local_and_maybe_remote already performs recovery on its error paths;
                 // restoring rollback would undo that recovery and diverge local/remote state.
                 self.local.clear_rollback();
-                if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+                if let Some(remote) = &self.remote {
+                    let _ = remote.clear_rollback(rid);
+                }
                 return Err(e);
             }
         };
-        anyhow::ensure!(out.flags.has_logits || out.layer_end >= self.total_layers, "distributed spec verify did not produce logits");
+        anyhow::ensure!(
+            out.flags.has_logits || out.layer_end >= self.total_layers,
+            "distributed spec verify did not produce logits"
+        );
         let logits_all = &out.x;
-        anyhow::ensure!(logits_all.len() >= batch_tokens.len() * n_vocab, "spec logits too small");
+        anyhow::ensure!(
+            logits_all.len() >= batch_tokens.len() * n_vocab,
+            "spec logits too small"
+        );
 
         let mut accepted = vec![first_token];
         let mut accept_n = 0usize;
@@ -916,8 +1182,12 @@ impl<'a> DistributedRunner<'a> {
             self.seq = self.seq.saturating_add(1);
             self.last_draft_tokens = out.draft_tokens.clone();
             self.local.clear_rollback();
-            if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
-            let final_logits = logits_all[(batch_tokens.len() - 1) * n_vocab..batch_tokens.len() * n_vocab].to_vec();
+            if let Some(remote) = &self.remote {
+                let _ = remote.clear_rollback(rid);
+            }
+            let final_logits = logits_all
+                [(batch_tokens.len() - 1) * n_vocab..batch_tokens.len() * n_vocab]
+                .to_vec();
             return Ok((accepted, final_logits));
         }
 
@@ -944,18 +1214,28 @@ impl<'a> DistributedRunner<'a> {
             }
         }
         self.local.clear_rollback();
-        if let Some(remote) = &self.remote { let _ = remote.clear_rollback(rid); }
+        if let Some(remote) = &self.remote {
+            let _ = remote.clear_rollback(rid);
+        }
 
         self.ple_prev = ple_prev_saved;
         let replay: Vec<u32> = accepted.clone();
         let batch2 = self.boundary_for_tokens(rid, seq, pos, &replay);
         let out2 = self.run_local_and_maybe_remote(batch2)?;
-        anyhow::ensure!(out2.flags.has_logits || out2.layer_end >= self.total_layers, "distributed replay did not produce logits");
+        anyhow::ensure!(
+            out2.flags.has_logits || out2.layer_end >= self.total_layers,
+            "distributed replay did not produce logits"
+        );
         self.pos = self.pos.saturating_add(replay.len() as u32);
         self.seq = self.seq.saturating_add(1);
         self.last_draft_tokens = out2.draft_tokens.clone();
         let n = replay.len();
-        anyhow::ensure!(out2.x.len() >= n * n_vocab, "spec replay logits too small: got {}, need {}", out2.x.len(), n * n_vocab);
+        anyhow::ensure!(
+            out2.x.len() >= n * n_vocab,
+            "spec replay logits too small: got {}, need {}",
+            out2.x.len(),
+            n * n_vocab
+        );
         let lg = &out2.x[(n - 1) * n_vocab..n * n_vocab];
         Ok((accepted, lg.to_vec()))
     }
@@ -976,8 +1256,68 @@ impl Drop for DistributedRunner<'_> {
     }
 }
 
+fn per_sample_tokens_per_sec(
+    sample: &rusting_strata::net::telemetry::StageTimingSample,
+) -> Option<f64> {
+    let eff_ms = sample.effective_stage_ms();
+    if sample.tokens_processed > 0 && eff_ms.is_finite() && eff_ms > 0.0 {
+        Some(sample.tokens_processed as f64 / (eff_ms / 1000.0))
+    } else {
+        None
+    }
+}
+
 fn argmax_f32_local(x: &[f32]) -> usize {
-    let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
-    for (i,&v) in x.iter().enumerate() { if v > bv || (v==bv && i<bi) { bv=v; bi=i; } }
+    let mut bi = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &v) in x.iter().enumerate() {
+        if v > bv || (v == bv && i < bi) {
+            bv = v;
+            bi = i;
+        }
+    }
     bi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::per_sample_tokens_per_sec;
+    use rusting_strata::net::telemetry::{ContextBucketId, StagePhase, StageTimingSample};
+
+    fn sample(tokens_processed: u32, effective_stage_ms: f64) -> StageTimingSample {
+        // effective_stage_ms() sums input_wait+compute+memory_stall+output_send.
+        StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            context_bucket: Some(ContextBucketId::from_kv(128)),
+            input_wait_ms: 0.0,
+            compute_ms: effective_stage_ms,
+            memory_stall_ms: 0.0,
+            output_send_ms: 0.0,
+            queue_wait_ms: 99.0, // excluded from effective_stage_ms; must not affect tok/s
+            tokens_processed,
+            owned_layers: 4,
+            kv_length: 128,
+            activation_bytes_in: 0,
+            activation_bytes_out: 0,
+        }
+    }
+
+    #[test]
+    fn local_tokens_per_sec_uses_per_sample_window() {
+        // Regression: do not mix per-sample tokens_processed with EWMA-preferred
+        // effective_stage_ms. The helper takes only the sample, so tok/s is derived
+        // from that sample's own window.
+        let s = sample(10, 20.0);
+        let tps = per_sample_tokens_per_sec(&s).expect("positive sample should produce tok/s");
+        assert!((tps - 500.0).abs() < 1e-9, "expected 500 tok/s, got {tps}");
+    }
+
+    #[test]
+    fn local_tokens_per_sec_rejects_non_positive_or_non_finite() {
+        assert_eq!(per_sample_tokens_per_sec(&sample(0, 20.0)), None);
+        assert_eq!(per_sample_tokens_per_sec(&sample(10, 0.0)), None);
+        assert_eq!(per_sample_tokens_per_sec(&sample(10, -1.0)), None);
+        assert_eq!(per_sample_tokens_per_sec(&sample(10, f64::NAN)), None);
+        assert_eq!(per_sample_tokens_per_sec(&sample(10, f64::INFINITY)), None);
+    }
 }

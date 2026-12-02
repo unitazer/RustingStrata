@@ -28,15 +28,31 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     let mut line = String::new();
     h.read_line(&mut line)?;
     let mut it = line.split_whitespace();
-    let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
-    let (mut len, mut host, mut auth, mut worker_key, mut json, mut proxied, mut chunked) =
-        (0, String::new(), String::new(), String::new(), false, false, false);
+    let (method, path) = (
+        it.next().context("empty request")?.to_string(),
+        it.next().context("no path")?.to_string(),
+    );
+    let (mut len, mut host, mut auth, mut worker_key, mut json, mut proxied, mut chunked) = (
+        0,
+        String::new(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+        false,
+    );
     loop {
         line.clear();
-        if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
+        if h.read_line(&mut line)? == 0 {
+            bail!("headers cut off or too long");
+        }
         let l = line.trim_end();
-        if l.is_empty() { break; }
-        let Some((k, v)) = l.split_once(':') else { continue };
+        if l.is_empty() {
+            break;
+        }
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
         let (k, v) = (k.to_ascii_lowercase(), v.trim());
         match k.as_str() {
             "content-length" => len = v.parse().context("bad Content-Length")?,
@@ -59,34 +75,61 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         // trailer lines after it are read and dropped.
         loop {
             line.clear();
-            if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
-            let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
-            if n == 0 { break; }
-            if n > MAX - body.len() { bail!("body too large"); }
+            if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 {
+                bail!("chunked body cut off");
+            }
+            let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
+                .context("bad chunk size")?;
+            if n == 0 {
+                break;
+            }
+            if n > MAX - body.len() {
+                bail!("body too large");
+            }
             let at = body.len();
             body.resize(at + n, 0);
             r.read_exact(&mut body[at..])?;
             line.clear();
             r.by_ref().take(1 << 10).read_line(&mut line)?;
-            if !line.trim_end().is_empty() { bail!("bad chunk end"); }
+            if !line.trim_end().is_empty() {
+                bail!("bad chunk end");
+            }
         }
         let mut t = r.by_ref().take(64 << 10);
         loop {
             line.clear();
-            if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
+            if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+                break;
+            }
         }
     } else {
-        if len > MAX { bail!("body too large"); }
+        if len > MAX {
+            bail!("body too large");
+        }
         body.resize(len, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Request { method, path, host, auth, worker_key, json, proxied, body, queued: None })
+    Ok(Request {
+        method,
+        path,
+        host,
+        auth,
+        worker_key,
+        json,
+        proxied,
+        body,
+        queued: None,
+    })
 }
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
 /// inside `--slot-save-path`.
 pub fn plain_file_name(f: &str) -> bool {
-    !f.is_empty() && f.len() <= 255 && !f.starts_with('.') && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    !f.is_empty()
+        && f.len() <= 255
+        && !f.starts_with('.')
+        && f.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 /// Host header check against DNS rebinding: a loopback name, the host the server was bound to, or a name the user
@@ -94,18 +137,30 @@ pub fn plain_file_name(f: &str) -> bool {
 pub fn host_ok(host: &str, bound: &str, allowed: &[String]) -> bool {
     let name = |s: &str| {
         let s = s.trim();
-        s.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(s, |x| x.0).trim_end_matches('.').to_ascii_lowercase()
+        s.rsplit_once(':')
+            .filter(|(_, p)| p.parse::<u16>().is_ok())
+            .map_or(s, |x| x.0)
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
     };
     let n = name(host);
-    !n.is_empty() && (matches!(n.as_str(), "localhost" | "127.0.0.1" | "[::1]") || n == name(bound) || allowed.iter().any(|a| name(a) == n))
+    !n.is_empty()
+        && (matches!(n.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+            || n == name(bound)
+            || allowed.iter().any(|a| name(a) == n))
 }
 
 /// Whether the client closed the connection (it sends nothing more after its request).
 pub fn gone(c: &std::net::TcpStream) -> bool {
-    if c.set_nonblocking(true).is_err() { return false; }
+    if c.set_nonblocking(true).is_err() {
+        return false;
+    }
     let r = c.peek(&mut [0]);
     let _ = c.set_nonblocking(false);
-    match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
+    match r {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
 }
 
 /// The longest time a stream sends nothing.
@@ -115,36 +170,58 @@ const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 /// others with the same patterns) look for these words: "prompt is too long" (Anthropic) and "exceeds the available
 /// context size" (llama.cpp server) (issue #130).
 pub fn too_long(prompt: usize, limit: usize) -> String {
-    format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
+    format!(
+        "prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)"
+    )
 }
 
 /// Runs `f`, the prefill of a request. For a stream, whose response head is written before the call, an SSE comment
 /// goes out every 15 s until `f` returns, so a client that waits a limited time for the next byte keeps waiting
 /// through a long prompt (`f` must not write to `c`).
-pub fn alive<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce() -> T) -> T { alive_every(c, stream.then_some(KEEP), f) }
+pub fn alive<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce() -> T) -> T {
+    alive_every(c, stream.then_some(KEEP), f)
+}
 
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
 /// such as Inkling 2). After `QUEUE_HEAD` in the queue its response head goes out, then `: keep-alive` every 15 s,
 /// so a client with a time limit for the head (OpenCode) waits for its turn instead of giving up. `take` ends that
 /// when the model picks the request; the thread also ends when the request is dropped.
-pub struct Queued { picked: std::sync::Mutex<bool>, cv: std::sync::Condvar, head: std::sync::atomic::AtomicBool }
+pub struct Queued {
+    picked: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    head: std::sync::atomic::AtomicBool,
+}
 
 pub const QUEUE_HEAD: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Queued {
     pub fn start(c: &std::net::TcpStream) -> std::io::Result<std::sync::Arc<Queued>> {
         use std::io::Write;
-        let q = std::sync::Arc::new(Queued { picked: Default::default(), cv: Default::default(), head: Default::default() });
+        let q = std::sync::Arc::new(Queued {
+            picked: Default::default(),
+            cv: Default::default(),
+            head: Default::default(),
+        });
         let (w, mut c) = (std::sync::Arc::downgrade(&q), c.try_clone()?);
         std::thread::spawn(move || {
             let mut wait = QUEUE_HEAD;
             while let Some(q) = w.upgrade() {
-                let (g, _) = q.cv.wait_timeout_while(q.picked.lock().unwrap(), wait, |p| !*p).unwrap();
+                let (g, _) =
+                    q.cv.wait_timeout_while(q.picked.lock().unwrap(), wait, |p| !*p)
+                        .unwrap();
                 // A dropped request leaves only this thread's reference: write nothing for it.
-                if *g || std::sync::Arc::strong_count(&q) == 1 { return; }
+                if *g || std::sync::Arc::strong_count(&q) == 1 {
+                    return;
+                }
                 // Written under the lock, so `take` returns after a write in progress.
-                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(SSE_HEAD.as_bytes()) };
-                if out.is_err() { return; }
+                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    c.write_all(b": keep-alive\n\n")
+                } else {
+                    c.write_all(SSE_HEAD.as_bytes())
+                };
+                if out.is_err() {
+                    return;
+                }
                 wait = KEEP;
             }
         });
@@ -162,13 +239,22 @@ impl Queued {
 pub const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
 
 /// `alive` with the time between two comments (`None`: no stream, nothing is written).
-pub fn alive_every<T>(c: &std::net::TcpStream, every: Option<std::time::Duration>, f: impl FnOnce() -> T) -> T {
+pub fn alive_every<T>(
+    c: &std::net::TcpStream,
+    every: Option<std::time::Duration>,
+    f: impl FnOnce() -> T,
+) -> T {
     use std::io::Write;
     let Some(every) = every else { return f() };
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|s| {
         // The end of `f` drops `tx`, which ends the wait at once.
-        s.spawn(move || { let mut c = c; while rx.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && c.write_all(b": keep-alive\n\n").is_ok() {} });
+        s.spawn(move || {
+            let mut c = c;
+            while rx.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                && c.write_all(b": keep-alive\n\n").is_ok()
+            {}
+        });
         let r = f();
         drop(tx);
         r
@@ -179,7 +265,9 @@ pub fn alive_every<T>(c: &std::net::TcpStream, every: Option<std::time::Duration
 /// old, so a client that gives up after some minutes without a byte (undici: 300 s) keeps reading. False when the
 /// client is gone.
 pub fn held(c: &mut impl std::io::Write, last: &mut std::time::Instant) -> bool {
-    if last.elapsed() < KEEP { return true; }
+    if last.elapsed() < KEEP {
+        return true;
+    }
     *last = std::time::Instant::now();
     c.write_all(b": keep-alive\n\n").is_ok()
 }
@@ -189,20 +277,38 @@ pub fn held(c: &mut impl std::io::Write, last: &mut std::time::Instant) -> bool 
 pub const PAGE: &str = include_str!("web/index.html");
 
 /// What a chat of a model outside the main engine did, for the server's log and statistics.
-pub struct Done { pub prompt: usize, pub cached: usize, pub completion: usize, pub prefill_s: f64, pub finish: &'static str }
+pub struct Done {
+    pub prompt: usize,
+    pub cached: usize,
+    pub completion: usize,
+    pub prefill_s: f64,
+    pub finish: &'static str,
+}
 
 impl Done {
     /// The llama-server `timings` block of this reply; `t` is when its prefill started.
     pub fn timings(&self, t: std::time::Instant) -> Value {
         let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
-        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms)
+        timings(
+            self.prompt,
+            self.cached,
+            self.completion,
+            self.prefill_s * 1e3,
+            decode_ms,
+        )
     }
 }
 
 /// The `timings` block llama-server puts in its responses. llama-swap and other OpenAI-compatible clients read it for
 /// prefill/decode rates. `prompt_n` is the uncached part of the prompt and `cache_n` the part served from cache, as in
 /// llama-server.
-pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64) -> Value {
+pub fn timings(
+    prompt: usize,
+    cached: usize,
+    completion: usize,
+    prefill_ms: f64,
+    decode_ms: f64,
+) -> Value {
     let prompt_n = prompt.saturating_sub(cached);
     let per_token_ms = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
     let per_second = |ms: f64, n: usize| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
@@ -221,18 +327,29 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
 
 /// Writes one response with a body.
 pub fn send(c: &mut impl std::io::Write, status: &str, ty: &str, b: &str) {
-    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+    let _ = write!(
+        c,
+        "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    );
 }
 
 /// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
 /// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
 /// anything is written.
-pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
+pub type Own<'a> =
+    Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
 
 pub fn key_ok(auth: &str, key: &str) -> bool {
-    if key.is_empty() { return false; }
+    if key.is_empty() {
+        return false;
+    }
     let a = auth.strip_prefix("Bearer ").unwrap_or("").as_bytes();
-    a.len() == key.len() && a.iter().zip(key.as_bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
+    a.len() == key.len()
+        && a.iter()
+            .zip(key.as_bytes())
+            .fold(0, |x, (p, q)| x | (p ^ q))
+            == 0
 }
 
 /// The requests each customer key has open (`--max-per-key`), by key id.
@@ -246,7 +363,9 @@ impl Hold {
     pub fn take(open: &Open, id: u64, cap: usize) -> Option<Hold> {
         let mut m = open.lock().unwrap();
         let n = m.entry(id).or_default();
-        if *n >= cap { return None; }
+        if *n >= cap {
+            return None;
+        }
         *n += 1;
         Some(Hold(open.clone(), id))
     }
@@ -255,7 +374,12 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         let mut m = self.0.lock().unwrap();
-        if let Some(n) = m.get_mut(&self.1) { *n -= 1; if *n == 0 { m.remove(&self.1); } }
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -271,7 +395,11 @@ pub struct Keys {
 /// Who sent a request: the key's name for the usage log, a number that keeps each key's cached conversations
 /// apart (0 for the admin key or an open server), and whether it may use the admin routes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Who { pub name: String, pub id: u64, pub admin: bool }
+pub struct Who {
+    pub name: String,
+    pub id: u64,
+    pub admin: bool,
+}
 
 impl Keys {
     /// Reads a key file: one `name key` pair a line, `#` starts a comment.
@@ -279,29 +407,61 @@ impl Keys {
         let mut v: Vec<(String, String)> = vec![];
         for (n, line) in text.lines().enumerate() {
             let l = line.split('#').next().unwrap_or("").trim();
-            if l.is_empty() { continue; }
+            if l.is_empty() {
+                continue;
+            }
             let mut it = l.split_whitespace();
-            let (Some(name), Some(key), None) = (it.next(), it.next(), it.next()) else { bail!("line {}: want `name key`", n + 1) };
-            if key.len() < 16 { bail!("line {}: key of {name} is shorter than 16 characters", n + 1); }
-            if v.iter().any(|(a, k)| a == name || k == key) { bail!("line {}: name or key of {name} repeats", n + 1); }
+            let (Some(name), Some(key), None) = (it.next(), it.next(), it.next()) else {
+                bail!("line {}: want `name key`", n + 1)
+            };
+            if key.len() < 16 {
+                bail!(
+                    "line {}: key of {name} is shorter than 16 characters",
+                    n + 1
+                );
+            }
+            if v.iter().any(|(a, k)| a == name || k == key) {
+                bail!("line {}: name or key of {name} repeats", n + 1);
+            }
             v.push((name.into(), key.into()));
         }
         Ok(v)
     }
 
-    pub fn any(&self) -> bool { self.admin.is_some() || !self.users.is_empty() }
+    pub fn any(&self) -> bool {
+        self.admin.is_some() || !self.users.is_empty()
+    }
 
     /// The sender of `auth` (an `Authorization` header), or None for a missing or wrong key.
     pub fn who(&self, auth: &str) -> Option<Who> {
-        if !self.any() { return Some(Who { name: String::new(), id: 0, admin: true }); }
-        if self.admin.as_deref().is_some_and(|k| key_ok(auth, k)) { return Some(Who { name: "admin".into(), id: 0, admin: true }); }
+        if !self.any() {
+            return Some(Who {
+                name: String::new(),
+                id: 0,
+                admin: true,
+            });
+        }
+        if self.admin.as_deref().is_some_and(|k| key_ok(auth, k)) {
+            return Some(Who {
+                name: "admin".into(),
+                id: 0,
+                admin: true,
+            });
+        }
         // The id comes from the key, not its line, so a reloaded file with other lines gives no key another's id.
-        self.users.iter().find(|(_, k)| key_ok(auth, k)).map(|(n, k)| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            k.hash(&mut h);
-            Who { name: n.clone(), id: h.finish().max(1), admin: false }
-        })
+        self.users
+            .iter()
+            .find(|(_, k)| key_ok(auth, k))
+            .map(|(n, k)| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                k.hash(&mut h);
+                Who {
+                    name: n.clone(),
+                    id: h.finish().max(1),
+                    admin: false,
+                }
+            })
     }
 }
 
@@ -310,14 +470,28 @@ impl Keys {
 pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
     let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
     while let Some((d, depth)) = dirs.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for p in rd.flatten().map(|e| e.path()) {
-            if p.is_dir() { if depth < 2 { dirs.push((p, depth + 1)); } continue; }
-            let id = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                if depth < 2 {
+                    dirs.push((p, depth + 1));
+                }
+                continue;
+            }
+            let id = p
+                .strip_prefix(dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
-    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).collect();
+    let mut out: Vec<_> = models(&files)
+        .into_iter()
+        .map(|(id, n)| (id.clone(), dir.join(id), n))
+        .collect();
     out.sort();
     out
 }
@@ -327,27 +501,62 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
 /// `hf/<org>/<repo>/<file>` from the snapshot that `refs/main` names (else the newest one); llama.cpp's cache as
 /// `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .unwrap_or_default();
     let cache = env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
-    let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub"))).unwrap_or_else(|| cache.join("huggingface/hub"));
+    let hub = env("HF_HUB_CACHE")
+        .or_else(|| env("HF_HOME").map(|h| h.join("hub")))
+        .unwrap_or_else(|| cache.join("huggingface/hub"));
     let mut out = hub_models(&hub);
     let llama = env("LLAMA_CACHE").unwrap_or_else(|| cache.join("llama.cpp"));
-    out.extend(list_models(&llama).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
+    out.extend(
+        list_models(&llama)
+            .into_iter()
+            .map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)),
+    );
     out
 }
 
 /// The models of a Hugging Face hub cache folder (`cached_models`).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
-    for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
-        let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
+    for repo in std::fs::read_dir(hub)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+    {
+        let Some(name) = repo
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("models--"))
+        else {
+            continue;
+        };
         let snaps = repo.join("snapshots");
-        let snap = std::fs::read_to_string(repo.join("refs/main")).ok().map(|h| snaps.join(h.trim())).filter(|p| p.is_dir())
-            .or_else(|| std::fs::read_dir(&snaps).ok()?.flatten().map(|e| e.path())
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+        let snap = std::fs::read_to_string(repo.join("refs/main"))
+            .ok()
+            .map(|h| snaps.join(h.trim()))
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                std::fs::read_dir(&snaps)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            });
         let Some(snap) = snap else { continue };
-        out.extend(list_models(&snap).into_iter().map(|(id, p, n)| (format!("hf/{}/{id}", name.replacen("--", "/", 1)), p, n)));
+        out.extend(
+            list_models(&snap)
+                .into_iter()
+                .map(|(id, p, n)| (format!("hf/{}/{id}", name.replacen("--", "/", 1)), p, n)),
+        );
     }
     out
 }
@@ -357,52 +566,85 @@ pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
 /// only at the backend's typed error in the chain, never at message text: an error message can quote request data.
 pub fn gpu_dead(err: &anyhow::Error) -> bool {
     use cudarc::driver::sys::CUresult as C;
-    err.chain().any(|e| e.is::<GpuLost>() || e.downcast_ref::<ash::vk::Result>() == Some(&ash::vk::Result::ERROR_DEVICE_LOST)
-        || e.downcast_ref::<cudarc::driver::DriverError>().is_some_and(|d| matches!(d.0, C::CUDA_ERROR_ILLEGAL_ADDRESS
-            | C::CUDA_ERROR_LAUNCH_FAILED | C::CUDA_ERROR_ECC_UNCORRECTABLE | C::CUDA_ERROR_HARDWARE_STACK_ERROR
-            | C::CUDA_ERROR_ILLEGAL_INSTRUCTION | C::CUDA_ERROR_MISALIGNED_ADDRESS | C::CUDA_ERROR_INVALID_ADDRESS_SPACE
-            | C::CUDA_ERROR_INVALID_PC | C::CUDA_ERROR_CONTEXT_IS_DESTROYED)))
+    err.chain().any(|e| {
+        e.is::<GpuLost>()
+            || e.downcast_ref::<ash::vk::Result>() == Some(&ash::vk::Result::ERROR_DEVICE_LOST)
+            || e.downcast_ref::<cudarc::driver::DriverError>()
+                .is_some_and(|d| {
+                    matches!(
+                        d.0,
+                        C::CUDA_ERROR_ILLEGAL_ADDRESS
+                            | C::CUDA_ERROR_LAUNCH_FAILED
+                            | C::CUDA_ERROR_ECC_UNCORRECTABLE
+                            | C::CUDA_ERROR_HARDWARE_STACK_ERROR
+                            | C::CUDA_ERROR_ILLEGAL_INSTRUCTION
+                            | C::CUDA_ERROR_MISALIGNED_ADDRESS
+                            | C::CUDA_ERROR_INVALID_ADDRESS_SPACE
+                            | C::CUDA_ERROR_INVALID_PC
+                            | C::CUDA_ERROR_CONTEXT_IS_DESTROYED
+                    )
+                })
+    })
 }
 
 /// Marks a copy of an error that was `gpu_dead` (`copy_err`).
 #[derive(Debug)]
 pub struct GpuLost;
-impl std::fmt::Display for GpuLost { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("GPU device lost") } }
+impl std::fmt::Display for GpuLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("GPU device lost")
+    }
+}
 impl std::error::Error for GpuLost {}
 
 /// A copy of `err` for each of several waiting requests (`anyhow::Error` is not `Clone`): its text, and still `gpu_dead`.
 pub fn copy_err(err: &anyhow::Error) -> anyhow::Error {
     let text = format!("{err:#}");
-    if gpu_dead(err) { anyhow::Error::new(GpuLost).context(text) } else { anyhow::anyhow!(text) }
+    if gpu_dead(err) {
+        anyhow::Error::new(GpuLost).context(text)
+    } else {
+        anyhow::anyhow!(text)
+    }
 }
 
 /// After `gpu_dead` the server exits with status 1, so a service manager restarts it (`Restart=on-failure`) instead of
 /// every later request failing on a server that looks healthy.
 pub fn exit_if_gpu_dead(err: &anyhow::Error) {
     if gpu_dead(err) {
-        crate::say!("the GPU device is lost and this process cannot use it again: exiting with status 1 (restart the server)");
+        crate::say!(
+            "the GPU device is lost and this process cannot use it again: exiting with status 1 (restart the server)"
+        );
         std::process::exit(1);
     }
 }
 
 /// A projector filename (`mmproj*`, `*-mmproj.gguf`), matching `vision::is_mmproj` without reading the header.
-fn is_mmproj_name(name: &str) -> bool { name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-") }
+fn is_mmproj_name(name: &str) -> bool {
+    name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-")
+}
 
 /// The models among files given as (name, bytes): .gguf files, complete split models once by their first shard
 /// with the bytes of their shards, vision projectors (`mmproj*`, `*-mmproj.gguf`) left out.
 pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
-    let sizes: std::collections::HashMap<&str, u64> = files.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
-    files.iter().filter(|(n, _)| n.ends_with(".gguf") && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
+    let sizes: std::collections::HashMap<&str, u64> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), *bytes))
+        .collect();
+    files
+        .iter()
+        .filter(|(n, _)| n.ends_with(".gguf") && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
         .filter_map(|(n, b)| match shard_parts(n) {
-            Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => {
-                (1..=total).try_fold(0u64, |bytes, i| {
-                    sizes.get(format!("{stem}-{i:05}-of-{total:05}.gguf").as_str())
+            Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => (1..=total)
+                .try_fold(0u64, |bytes, i| {
+                    sizes
+                        .get(format!("{stem}-{i:05}-of-{total:05}.gguf").as_str())
                         .and_then(|part| bytes.checked_add(*part))
-                }).map(|bytes| (n.clone(), bytes))
-            }
+                })
+                .map(|bytes| (n.clone(), bytes)),
             Some(_) => None,
             None => Some((n.clone(), *b)),
-        }).collect()
+        })
+        .collect()
 }
 
 /// "dir/name-00002-of-00003.gguf" gives ("dir/name", 2).
@@ -414,7 +656,9 @@ fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
     let (head, total) = n.strip_suffix(".gguf")?.rsplit_once("-of-")?;
     let (stem, i) = head.rsplit_once('-')?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(total) || !digits(i) { return None; }
+    if !digits(total) || !digits(i) {
+        return None;
+    }
     Some((stem, i.parse().ok()?, total.parse().ok()?))
 }
 
@@ -464,9 +708,16 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     let v: Value = serde_json::from_slice(body)?;
     // Messages and tools are read again in key order: the template prints tools and call arguments as given.
     let j: Json = serde_json::from_slice(body)?;
-    let Json::Arr(msgs) = j.get("messages") else { bail!("missing messages") };
-    let messages = msgs.iter().map(Msg::from_json).collect::<anyhow::Result<Vec<_>>>()?;
-    if messages.is_empty() { bail!("no messages"); }
+    let Json::Arr(msgs) = j.get("messages") else {
+        bail!("missing messages")
+    };
+    let messages = msgs
+        .iter()
+        .map(Msg::from_json)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if messages.is_empty() {
+        bail!("no messages");
+    }
     let tools = match j.get("tools") {
         Json::Null => vec![],
         Json::Arr(a) => a.iter().map(tool_def).collect::<anyhow::Result<_>>()?,
@@ -481,22 +732,40 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     // Optional fields: absent or null means the default, anything else must be valid.
     let int = |k: &str, min: u64| match &v[k] {
         Value::Null => Ok(None),
-        x => x.as_u64().filter(|&n| n >= min).map(Some).with_context(|| format!("{k} must be an integer >= {min}")),
+        x => x
+            .as_u64()
+            .filter(|&n| n >= min)
+            .map(Some)
+            .with_context(|| format!("{k} must be an integer >= {min}")),
     };
     let num = |k: &str, ok: fn(f64) -> bool, want: &str| match &v[k] {
         Value::Null => Ok(None),
-        x => x.as_f64().filter(|&f| ok(f)).map(|f| Some(f as f32)).with_context(|| format!("{k} must be {want}")),
+        x => x
+            .as_f64()
+            .filter(|&f| ok(f))
+            .map(|f| Some(f as f32))
+            .with_context(|| format!("{k} must be {want}")),
     };
-    let max_tokens = int("max_completion_tokens", 1)?.or(int("max_tokens", 1)?).map(|n| n as usize);
-    if int("n", 1)?.is_some_and(|n| n != 1) { bail!("only n = 1 is supported"); }
+    let max_tokens = int("max_completion_tokens", 1)?
+        .or(int("max_tokens", 1)?)
+        .map(|n| n as usize);
+    if int("n", 1)?.is_some_and(|n| n != 1) {
+        bail!("only n = 1 is supported");
+    }
     let stop = match &v["stop"] {
         Value::Null => Some(vec![]),
         Value::String(s) => Some(vec![s.clone()]),
         Value::Array(a) => a.iter().map(|s| s.as_str().map(str::to_owned)).collect(),
         _ => None,
-    }.context("stop must be a string or an array of strings")?.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    }
+    .context("stop must be a string or an array of strings")?
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>();
     // Hold checks every prefix of every stop string at each token, so both are bounded.
-    if stop.len() > 16 || stop.iter().any(|s| s.len() > 256) { bail!("stop takes at most 16 strings of at most 256 bytes"); }
+    if stop.len() > 16 || stop.iter().any(|s| s.len() > 256) {
+        bail!("stop takes at most 16 strings of at most 256 bytes");
+    }
     let grammar = match &v["grammar"] {
         Value::Null => None,
         Value::String(s) if s.trim().is_empty() => None,
@@ -505,16 +774,25 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let grammar = match crate::grammar::response_format(&{
         #[derive(serde::Deserialize)]
-        struct R { #[serde(default)] response_format: Option<crate::grammar::Json> }
-        serde_json::from_slice::<R>(body)?.response_format.unwrap_or(crate::grammar::Json::Leaf(Value::Null))
+        struct R {
+            #[serde(default)]
+            response_format: Option<crate::grammar::Json>,
+        }
+        serde_json::from_slice::<R>(body)?
+            .response_format
+            .unwrap_or(crate::grammar::Json::Leaf(Value::Null))
     })? {
         Some(g) if grammar.is_none() => Some(std::sync::Arc::new(g)),
         Some(_) => bail!("grammar and response_format do not go together"),
         None => grammar,
     };
     // A grammar holds for the whole reply, thinking included, so thinking is off unless the request turns it on.
-    let think = v["chat_template_kwargs"]["enable_thinking"].as_bool().or(grammar.as_ref().map(|_| false));
-    let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
+    let think = v["chat_template_kwargs"]["enable_thinking"]
+        .as_bool()
+        .or(grammar.as_ref().map(|_| false));
+    let include_usage = v["stream_options"]["include_usage"]
+        .as_bool()
+        .unwrap_or(false);
     let raw_effort = if !v["reasoning_effort"].is_null() {
         &v["reasoning_effort"]
     } else {
@@ -524,7 +802,9 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::Null => None,
         Value::String(s) => Some(s.trim().to_string()),
         Value::Number(n) => {
-            let f = n.as_f64().context("reasoning_effort must be a finite number")?;
+            let f = n
+                .as_f64()
+                .context("reasoning_effort must be a finite number")?;
             Some(if f == 0.0 { "0".into() } else { format!("{f}") })
         }
         _ => bail!("reasoning_effort must be a string or a number"),
@@ -533,25 +813,64 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Some(n) => Some(n as usize),
         None => match &v["chat_template_kwargs"]["thinking_budget"] {
             Value::Null => None,
-            x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
+            x => Some(
+                x.as_u64()
+                    .context("chat_template_kwargs.thinking_budget must be an integer >= 0")?
+                    as usize,
+            ),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    Ok(ChatRequest {
+        messages,
+        tools,
+        tool_calls,
+        max_tokens,
+        stream: v["stream"].as_bool().unwrap_or(false),
+        include_usage,
+        think,
+        reasoning_effort,
+        thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
-        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
+        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?,
+        top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
         min_p: num("min_p", |f| (0.0..=1.0).contains(&f), "a number in [0, 1]")?,
-        presence_penalty: num("presence_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
-        frequency_penalty: num("frequency_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
-        repeat_penalty: num("repeat_penalty", |f| f > 0.0 && f <= 5.0, "a number in (0, 5]")?,
+        presence_penalty: num(
+            "presence_penalty",
+            |f| (-2.0..=2.0).contains(&f),
+            "a number in [-2, 2]",
+        )?,
+        frequency_penalty: num(
+            "frequency_penalty",
+            |f| (-2.0..=2.0).contains(&f),
+            "a number in [-2, 2]",
+        )?,
+        repeat_penalty: num(
+            "repeat_penalty",
+            |f| f > 0.0 && f <= 5.0,
+            "a number in (0, 5]",
+        )?,
         penalty_last_n: match &v["penalty_last_n"] {
             Value::Null => None,
-            x => Some(x.as_i64().and_then(|n| i32::try_from(n).ok()).context("penalty_last_n must be an integer")?),
+            x => Some(
+                x.as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .context("penalty_last_n must be an integer")?,
+            ),
         },
-        dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
+        dry_multiplier: num(
+            "dry_multiplier",
+            |f| (0.0..=5.0).contains(&f),
+            "a number in [0, 5]",
+        )?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
-        dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize),
+        seed: int("seed", 0)?,
+        stop,
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?,
+        grammar,
+        head_sent: false,
+    })
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
@@ -640,7 +959,9 @@ pub struct Usage {
 
 impl Totals {
     fn add(&mut self, l: &Last) {
-        if self.requests == 0 { self.first = l.at; }
+        if self.requests == 0 {
+            self.first = l.at;
+        }
         self.requests += 1;
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
@@ -668,7 +989,9 @@ impl Usage {
         let mut u = Usage::load(path)?;
         u.models.entry(l.model.clone()).or_default().add(l);
         u.keys.entry(key.to_string()).or_default().add(l);
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
         Ok(std::fs::rename(&tmp, path)?)
@@ -682,26 +1005,65 @@ impl Usage {
             v if v >= 10_000 => format!("{:.1}k", v as f64 / 1e3),
             v => v.to_string(),
         };
-        let rate = |t: u64, ms: f64| if ms > 0.0 { format!("{:.1}", t as f64 * 1e3 / ms) } else { "-".into() };
+        let rate = |t: u64, ms: f64| {
+            if ms > 0.0 {
+                format!("{:.1}", t as f64 * 1e3 / ms)
+            } else {
+                "-".into()
+            }
+        };
         let mut s = String::new();
         for (title, m) in [("model", &self.models), ("key", &self.keys)] {
-            let w = m.keys().map(|k| k.chars().count()).max().unwrap_or(0).max(title.len());
-            s += &format!("{title:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
-                "requests", "prompt", "cached", "output", "total", "prefill tok/s", "decode tok/s", "first", "last");
+            let w = m
+                .keys()
+                .map(|k| k.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(title.len());
+            s += &format!(
+                "{title:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
+                "requests",
+                "prompt",
+                "cached",
+                "output",
+                "total",
+                "prefill tok/s",
+                "decode tok/s",
+                "first",
+                "last"
+            );
             let mut all = Totals::default();
             for (k, t) in m {
-                s += &format!("{k:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
-                    t.requests, n(t.prompt_tokens), n(t.cached_tokens), n(t.completion_tokens), n(t.prompt_tokens + t.completion_tokens),
-                    rate(t.prompt_tokens - t.cached_tokens.min(t.prompt_tokens), t.prefill_ms), rate(t.completion_tokens, t.decode_ms),
-                    date(t.first), date(t.last));
+                s += &format!(
+                    "{k:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
+                    t.requests,
+                    n(t.prompt_tokens),
+                    n(t.cached_tokens),
+                    n(t.completion_tokens),
+                    n(t.prompt_tokens + t.completion_tokens),
+                    rate(
+                        t.prompt_tokens - t.cached_tokens.min(t.prompt_tokens),
+                        t.prefill_ms
+                    ),
+                    rate(t.completion_tokens, t.decode_ms),
+                    date(t.first),
+                    date(t.last)
+                );
                 all.requests += t.requests;
                 all.prompt_tokens += t.prompt_tokens;
                 all.cached_tokens += t.cached_tokens;
                 all.completion_tokens += t.completion_tokens;
             }
             if m.len() > 1 {
-                s += &format!("{:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}\n", "all", all.requests, n(all.prompt_tokens),
-                    n(all.cached_tokens), n(all.completion_tokens), n(all.prompt_tokens + all.completion_tokens));
+                s += &format!(
+                    "{:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}\n",
+                    "all",
+                    all.requests,
+                    n(all.prompt_tokens),
+                    n(all.cached_tokens),
+                    n(all.completion_tokens),
+                    n(all.prompt_tokens + all.completion_tokens)
+                );
             }
             s += "\n";
         }
@@ -727,8 +1089,14 @@ fn date(secs: u64) -> String {
 mod usage_tests {
     #[test]
     fn slot_file_names_stay_in_the_folder() {
-        for f in ["a.bin", "slot_0-save.bin", "x"] { assert!(super::plain_file_name(f), "{f}"); }
-        for f in ["", ".", "..", "../x", "a/b", "a\\b", ".hidden", "c:x", "a b", "\u{e9}"] { assert!(!super::plain_file_name(f), "{f}"); }
+        for f in ["a.bin", "slot_0-save.bin", "x"] {
+            assert!(super::plain_file_name(f), "{f}");
+        }
+        for f in [
+            "", ".", "..", "../x", "a/b", "a\\b", ".hidden", "c:x", "a b", "\u{e9}",
+        ] {
+            assert!(!super::plain_file_name(f), "{f}");
+        }
     }
 
     use super::{Last, Usage, date};
@@ -740,19 +1108,48 @@ mod usage_tests {
         assert_eq!(date(951782400), "2000-02-29");
         let p = std::env::temp_dir().join(format!("strata-usage-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let l = |at, model: &str| Last { at, model: model.into(), prompt_tokens: 100, cached_tokens: 40, completion_tokens: 20,
-            prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+        let l = |at, model: &str| Last {
+            at,
+            model: model.into(),
+            prompt_tokens: 100,
+            cached_tokens: 40,
+            completion_tokens: 20,
+            prefill_ms: 60.0,
+            decode_ms: 400.0,
+            ..Default::default()
+        };
         Usage::add(&p, "open", &l(10, "a")).unwrap();
         Usage::add(&p, "open", &l(20, "a")).unwrap();
         Usage::add(&p, "bob", &l(30, "b")).unwrap();
         let u = Usage::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let a = &u.models["a"];
-        assert_eq!((a.requests, a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.first, a.last), (2, 200, 80, 40, 10, 20));
-        assert_eq!((u.keys["open"].requests, u.keys["bob"].requests, u.models["b"].first), (2, 1, 30));
+        assert_eq!(
+            (
+                a.requests,
+                a.prompt_tokens,
+                a.cached_tokens,
+                a.completion_tokens,
+                a.first,
+                a.last
+            ),
+            (2, 200, 80, 40, 10, 20)
+        );
+        assert_eq!(
+            (
+                u.keys["open"].requests,
+                u.keys["bob"].requests,
+                u.models["b"].first
+            ),
+            (2, 1, 30)
+        );
         let t = u.table();
         // 120 new prompt tokens in 120 ms, 40 reply tokens in 800 ms.
-        assert!(t.lines().any(|r| r.starts_with("a ") && r.contains(" 1000.0 ") && r.contains(" 50.0 ")), "{t}");
+        assert!(
+            t.lines()
+                .any(|r| r.starts_with("a ") && r.contains(" 1000.0 ") && r.contains(" 50.0 ")),
+            "{t}"
+        );
         assert!(t.lines().any(|r| r.starts_with("all ")), "{t}");
     }
 }
@@ -763,7 +1160,9 @@ impl Stats {
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
-        if self.recent.len() == 40 { self.recent.pop_front(); }
+        if self.recent.len() == 40 {
+            self.recent.pop_front();
+        }
         self.recent.push_back(l);
     }
 
@@ -771,27 +1170,89 @@ impl Stats {
     pub fn prometheus(&self, waiting: usize, uptime_s: u64) -> String {
         let mut s = String::new();
         let mut m = |name: &str, kind: &str, help: &str, v: u64| {
-            s += &format!("# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n");
+            s += &format!(
+                "# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n"
+            );
         };
-        m("up", "gauge", "1 when a model is loaded and not loading.", (self.model.is_some() && !self.loading) as u64);
-        m("slots", "gauge", "Requests generated at once (--parallel).", self.slots as u64);
-        m("busy", "gauge", "Replies being generated.", self.busy as u64);
-        m("waiting", "gauge", "Requests being read, generated or queued.", waiting as u64);
-        m("uptime_seconds", "counter", "Seconds since the server started.", uptime_s);
-        m("requests_total", "counter", "Chat requests answered since start.", self.requests);
-        m("prompt_tokens_total", "counter", "Prompt tokens of answered requests.", self.prompt_tokens);
-        m("cached_prompt_tokens_total", "counter", "Prompt tokens reused from earlier requests.", self.cached_tokens);
-        m("completion_tokens_total", "counter", "Reply tokens of answered requests.", self.completion_tokens);
+        m(
+            "up",
+            "gauge",
+            "1 when a model is loaded and not loading.",
+            (self.model.is_some() && !self.loading) as u64,
+        );
+        m(
+            "slots",
+            "gauge",
+            "Requests generated at once (--parallel).",
+            self.slots as u64,
+        );
+        m(
+            "busy",
+            "gauge",
+            "Replies being generated.",
+            self.busy as u64,
+        );
+        m(
+            "waiting",
+            "gauge",
+            "Requests being read, generated or queued.",
+            waiting as u64,
+        );
+        m(
+            "uptime_seconds",
+            "counter",
+            "Seconds since the server started.",
+            uptime_s,
+        );
+        m(
+            "requests_total",
+            "counter",
+            "Chat requests answered since start.",
+            self.requests,
+        );
+        m(
+            "prompt_tokens_total",
+            "counter",
+            "Prompt tokens of answered requests.",
+            self.prompt_tokens,
+        );
+        m(
+            "cached_prompt_tokens_total",
+            "counter",
+            "Prompt tokens reused from earlier requests.",
+            self.cached_tokens,
+        );
+        m(
+            "completion_tokens_total",
+            "counter",
+            "Reply tokens of answered requests.",
+            self.completion_tokens,
+        );
         if let Some((u, t)) = self.vram {
             m("vram_used_bytes", "gauge", "Device memory in use.", u);
             m("vram_total_bytes", "gauge", "Device memory in total.", t);
         }
         if let Some(c) = self.ram_cap {
-            m("ram_cap_bytes", "gauge", "Host RAM cap (total minus margin, or --max-ram).", c);
+            m(
+                "ram_cap_bytes",
+                "gauge",
+                "Host RAM cap (total minus margin, or --max-ram).",
+                c,
+            );
         }
         if let Some((h, x)) = self.experts {
-            m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
-            m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+            m(
+                "expert_hits_total",
+                "counter",
+                "Routed experts found on the GPU since the model loaded.",
+                h,
+            );
+            m(
+                "expert_misses_total",
+                "counter",
+                "Routed experts computed on the CPU since the model loaded.",
+                x,
+            );
         }
         s
     }
@@ -799,8 +1260,16 @@ impl Stats {
     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
     pub fn unload(&mut self, model: Option<String>) {
         let recent = std::mem::take(&mut self.recent);
-        *self = Stats { loading: model.is_some(), model, requests: self.requests, prompt_tokens: self.prompt_tokens,
-            cached_tokens: self.cached_tokens, completion_tokens: self.completion_tokens, recent, ..Default::default() };
+        *self = Stats {
+            loading: model.is_some(),
+            model,
+            requests: self.requests,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.completion_tokens,
+            recent,
+            ..Default::default()
+        };
     }
 }
 
@@ -808,33 +1277,78 @@ impl Stats {
 /// over the time since the previous call. Linux and Windows; elsewhere only the thread count.
 pub fn system() -> Value {
     static PREV: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-    let mut v = serde_json::json!({"threads": std::thread::available_parallelism().map_or(0, |n| n.get())});
+    let mut v =
+        serde_json::json!({"threads": std::thread::available_parallelism().map_or(0, |n| n.get())});
     // (busy, total) CPU time since boot, in any unit.
     let cpu_pct = |busy: u64, total: u64| -> Value {
         let mut p = PREV.lock().unwrap();
         let (db, dt) = (busy.saturating_sub(p.0), total.saturating_sub(p.1));
         *p = (busy, total);
-        if dt > 0 { (100.0 * db as f64 / dt as f64).into() } else { Value::Null }
+        if dt > 0 {
+            (100.0 * db as f64 / dt as f64).into()
+        } else {
+            Value::Null
+        }
     };
     #[cfg(target_os = "linux")]
     {
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-        let kb = |s: &str, k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|n| n << 10);
+        let kb = |s: &str, k: &str| {
+            s.lines()
+                .find_map(|l| {
+                    l.strip_prefix(k)?
+                        .trim()
+                        .strip_suffix("kB")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .map(|n| n << 10)
+        };
         if let Some(l) = read("/proc/stat").lines().next() {
-            let n: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
-            if n.len() >= 5 { let total = n.iter().take(8).sum::<u64>(); v["cpu_pct"] = cpu_pct(total - n[3] - n[4], total); }
+            let n: Vec<u64> = l
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if n.len() >= 5 {
+                let total = n.iter().take(8).sum::<u64>();
+                v["cpu_pct"] = cpu_pct(total - n[3] - n[4], total);
+            }
         }
         let m = read("/proc/meminfo");
-        if let (Some(t), Some(a)) = (kb(&m, "MemTotal:"), kb(&m, "MemAvailable:")) { (v["ram_total"], v["ram_used"]) = (t.into(), (t - a).into()); }
-        if let Some(r) = kb(&read("/proc/self/status"), "VmRSS:") { v["rss"] = r.into(); }
-        if let Some(n) = read("/proc/cpuinfo").lines().find_map(|l| l.strip_prefix("model name")?.split_once(':').map(|x| x.1.trim().to_string())) { v["cpu"] = n.into(); }
+        if let (Some(t), Some(a)) = (kb(&m, "MemTotal:"), kb(&m, "MemAvailable:")) {
+            (v["ram_total"], v["ram_used"]) = (t.into(), (t - a).into());
+        }
+        if let Some(r) = kb(&read("/proc/self/status"), "VmRSS:") {
+            v["rss"] = r.into();
+        }
+        if let Some(n) = read("/proc/cpuinfo").lines().find_map(|l| {
+            l.strip_prefix("model name")?
+                .split_once(':')
+                .map(|x| x.1.trim().to_string())
+        }) {
+            v["cpu"] = n.into();
+        }
     }
     #[cfg(windows)]
     {
         #[repr(C)]
-        struct MemStatus { len: u32, load: u32, total: u64, avail: u64, rest: [u64; 5] }
+        struct MemStatus {
+            len: u32,
+            load: u32,
+            total: u64,
+            avail: u64,
+            rest: [u64; 5],
+        }
         #[repr(C)]
-        struct ProcMem { cb: u32, faults: u32, peak: usize, ws: usize, rest: [usize; 6] }
+        struct ProcMem {
+            cb: u32,
+            faults: u32,
+            peak: usize,
+            ws: usize,
+            rest: [usize; 6],
+        }
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
@@ -842,14 +1356,37 @@ pub fn system() -> Value {
             fn GetCurrentProcess() -> isize;
             fn K32GetProcessMemoryInfo(p: isize, m: *mut ProcMem, cb: u32) -> i32;
         }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { (v["ram_total"], v["ram_used"]) = (m.total.into(), (m.total - m.avail).into()); }
+        let mut m = MemStatus {
+            len: size_of::<MemStatus>() as u32,
+            load: 0,
+            total: 0,
+            avail: 0,
+            rest: [0; 5],
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            (v["ram_total"], v["ram_used"]) = (m.total.into(), (m.total - m.avail).into());
+        }
         let (mut i, mut k, mut u) = (0, 0, 0);
         // Kernel time includes idle time.
-        if unsafe { GetSystemTimes(&mut i, &mut k, &mut u) } != 0 { v["cpu_pct"] = cpu_pct(k + u - i, k + u); }
-        let mut p = ProcMem { cb: size_of::<ProcMem>() as u32, faults: 0, peak: 0, ws: 0, rest: [0; 6] };
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, size_of::<ProcMem>() as u32) } != 0 { v["rss"] = (p.ws as u64).into(); }
-        if let Ok(n) = std::env::var("PROCESSOR_IDENTIFIER") { v["cpu"] = n.into(); }
+        if unsafe { GetSystemTimes(&mut i, &mut k, &mut u) } != 0 {
+            v["cpu_pct"] = cpu_pct(k + u - i, k + u);
+        }
+        let mut p = ProcMem {
+            cb: size_of::<ProcMem>() as u32,
+            faults: 0,
+            peak: 0,
+            ws: 0,
+            rest: [0; 6],
+        };
+        if unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, size_of::<ProcMem>() as u32)
+        } != 0
+        {
+            v["rss"] = (p.ws as u64).into();
+        }
+        if let Ok(n) = std::env::var("PROCESSOR_IDENTIFIER") {
+            v["cpu"] = n.into();
+        }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpu_pct;
@@ -860,15 +1397,30 @@ pub fn system() -> Value {
 /// pieces `{"tokens": [{"id", "piece"}, ...]}`, a piece being a string, or its bytes when it is not whole UTF-8.
 pub fn tokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Result<Value> {
     let v: Value = serde_json::from_slice(body)?;
-    let content = v["content"].as_str().context("content: a string is required")?;
-    let flag = |k: &str| -> anyhow::Result<bool> { Ok(match &v[k] { Value::Null => false, x => x.as_bool().with_context(|| format!("{k}: not a boolean"))? }) };
+    let content = v["content"]
+        .as_str()
+        .context("content: a string is required")?;
+    let flag = |k: &str| -> anyhow::Result<bool> {
+        Ok(match &v[k] {
+            Value::Null => false,
+            x => x.as_bool().with_context(|| format!("{k}: not a boolean"))?,
+        })
+    };
     let ids = tok.encode_special(content, flag("add_special")?)?;
-    if !flag("with_pieces")? { return Ok(serde_json::json!({"tokens": ids})); }
-    let tokens: Vec<Value> = ids.iter().map(|&id| {
-        let b = tok.token_bytes(id);
-        let piece = match std::str::from_utf8(b) { Ok(s) => Value::from(s), Err(_) => Value::from(b.to_vec()) };
-        serde_json::json!({"id": id, "piece": piece})
-    }).collect();
+    if !flag("with_pieces")? {
+        return Ok(serde_json::json!({"tokens": ids}));
+    }
+    let tokens: Vec<Value> = ids
+        .iter()
+        .map(|&id| {
+            let b = tok.token_bytes(id);
+            let piece = match std::str::from_utf8(b) {
+                Ok(s) => Value::from(s),
+                Err(_) => Value::from(b.to_vec()),
+            };
+            serde_json::json!({"id": id, "piece": piece})
+        })
+        .collect();
     Ok(serde_json::json!({"tokens": tokens}))
 }
 
@@ -877,8 +1429,15 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
     let v: Value = serde_json::from_slice(body)?;
     let ids = match &v["tokens"] {
         Value::Null => vec![],
-        Value::Array(a) => a.iter().map(|t| t.as_u64().filter(|&t| (t as usize) < tok.vocab_size()).map(|t| t as u32)
-            .with_context(|| format!("tokens: {t} is not a token id"))).collect::<anyhow::Result<Vec<_>>>()?,
+        Value::Array(a) => a
+            .iter()
+            .map(|t| {
+                t.as_u64()
+                    .filter(|&t| (t as usize) < tok.vocab_size())
+                    .map(|t| t as u32)
+                    .with_context(|| format!("tokens: {t} is not a token id"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
         _ => bail!("tokens: an array of ids is required"),
     };
     Ok(serde_json::json!({"content": tok.decode(&ids)?}))
@@ -890,21 +1449,39 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
-    let obj = |v: Vec<(&str, Json)>| Json::Obj(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let obj =
+        |v: Vec<(&str, Json)>| Json::Obj(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     // A string, or the text of an array of blocks.
     let text = |c: &Json| match c {
         Json::Str(t) => t.clone(),
-        Json::Arr(a) => a.iter().filter(|b| b.get("type").as_str() == Some("text")).filter_map(|b| b.get("text").as_str()).collect::<Vec<_>>().join("\n"),
+        Json::Arr(a) => a
+            .iter()
+            .filter(|b| b.get("type").as_str() == Some("text"))
+            .filter_map(|b| b.get("text").as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => String::new(),
     };
     let mut msgs = vec![];
     let sys = text(j.get("system"));
-    if !sys.is_empty() { msgs.push(obj(vec![("role", s("system")), ("content", Json::Str(sys))])); }
-    let Json::Arr(ms) = j.get("messages") else { bail!("missing messages") };
+    if !sys.is_empty() {
+        msgs.push(obj(vec![
+            ("role", s("system")),
+            ("content", Json::Str(sys)),
+        ]));
+    }
+    let Json::Arr(ms) = j.get("messages") else {
+        bail!("missing messages")
+    };
     for m in ms {
         let role = m.get("role").as_str().context("message without role")?;
-        let blocks = match m.get("content") { Json::Str(t) => vec![obj(vec![("type", s("text")), ("text", s(t))])], Json::Arr(a) => a.clone(), _ => bail!("bad content") };
-        let (mut texts, mut calls, mut reasoning, mut images) = (vec![], vec![], String::new(), vec![]);
+        let blocks = match m.get("content") {
+            Json::Str(t) => vec![obj(vec![("type", s("text")), ("text", s(t))])],
+            Json::Arr(a) => a.clone(),
+            _ => bail!("bad content"),
+        };
+        let (mut texts, mut calls, mut reasoning, mut images) =
+            (vec![], vec![], String::new(), vec![]);
         for b in &blocks {
             match (role, b.get("type").as_str().unwrap_or("")) {
                 (_, "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
@@ -912,55 +1489,129 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
                     let src = b.get("source");
                     let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
                         (src.get("type").as_str() == Some("base64")).then(|| {
-                            format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
+                            format!(
+                                "data:{};base64,{}",
+                                src.get("media_type").as_str().unwrap_or("image/png"),
+                                src.get("data").as_str().unwrap_or("")
+                            )
                         })
                     });
                     if let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) {
-                        images.push(obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))]));
+                        images.push(obj(vec![
+                            ("type", s("image_url")),
+                            ("image_url", obj(vec![("url", Json::Str(url))])),
+                        ]));
                     }
                 }
                 ("assistant", "thinking") => reasoning += b.get("thinking").as_str().unwrap_or(""),
-                ("assistant", "tool_use") => calls.push(obj(vec![("id", b.get("id").clone()), ("type", s("function")),
-                    ("function", obj(vec![("name", b.get("name").clone()), ("arguments", b.get("input").clone())]))])),
+                ("assistant", "tool_use") => calls.push(obj(vec![
+                    ("id", b.get("id").clone()),
+                    ("type", s("function")),
+                    (
+                        "function",
+                        obj(vec![
+                            ("name", b.get("name").clone()),
+                            ("arguments", b.get("input").clone()),
+                        ]),
+                    ),
+                ])),
                 ("user", "tool_result") => {
                     let mut c = text(b.get("content"));
-                    if matches!(b.get("is_error"), Json::Bool(true)) { c = format!("Error: {c}"); }
-                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", Json::Str(c))]));
+                    if matches!(b.get("is_error"), Json::Bool(true)) {
+                        c = format!("Error: {c}");
+                    }
+                    msgs.push(obj(vec![
+                        ("role", s("tool")),
+                        ("tool_call_id", b.get("tool_use_id").clone()),
+                        ("content", Json::Str(c)),
+                    ]));
                 }
                 _ => {}
             }
         }
         if role == "assistant" {
-            let mut a = vec![("role", s("assistant")), ("content", Json::Str(texts.join("\n")))];
-            if !reasoning.is_empty() { a.push(("reasoning_content", Json::Str(reasoning))); }
-            if !calls.is_empty() { a.push(("tool_calls", Json::Arr(calls))); }
+            let mut a = vec![
+                ("role", s("assistant")),
+                ("content", Json::Str(texts.join("\n"))),
+            ];
+            if !reasoning.is_empty() {
+                a.push(("reasoning_content", Json::Str(reasoning)));
+            }
+            if !calls.is_empty() {
+                a.push(("tool_calls", Json::Arr(calls)));
+            }
             msgs.push(obj(a));
         } else if !texts.is_empty() || !images.is_empty() {
-            let mut content: Vec<Json> = texts.into_iter().map(|t| obj(vec![("type", s("text")), ("text", Json::Str(t))])).collect();
+            let mut content: Vec<Json> = texts
+                .into_iter()
+                .map(|t| obj(vec![("type", s("text")), ("text", Json::Str(t))]))
+                .collect();
             content.extend(images);
-            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(content))]));
+            msgs.push(obj(vec![
+                ("role", s(role)),
+                ("content", Json::Arr(content)),
+            ]));
         }
     }
     let mut out = vec![("messages", Json::Arr(msgs))];
     if let Json::Arr(ts) = j.get("tools") {
         // Server tools (web search and the like) have a type other than "custom" and no input_schema.
-        let ts = ts.iter().filter(|t| !matches!(t.get("input_schema"), Json::Null)).map(|t| obj(vec![("type", s("function")),
-            ("function", obj(vec![("name", t.get("name").clone()), ("description", t.get("description").clone()), ("parameters", t.get("input_schema").clone())]))]));
+        let ts = ts
+            .iter()
+            .filter(|t| !matches!(t.get("input_schema"), Json::Null))
+            .map(|t| {
+                obj(vec![
+                    ("type", s("function")),
+                    (
+                        "function",
+                        obj(vec![
+                            ("name", t.get("name").clone()),
+                            ("description", t.get("description").clone()),
+                            ("parameters", t.get("input_schema").clone()),
+                        ]),
+                    ),
+                ])
+            });
         out.push(("tools", Json::Arr(ts.collect())));
     }
     match j.get("tool_choice").get("type").as_str() {
         Some("any") => out.push(("tool_choice", s("required"))),
         Some("none") => out.push(("tool_choice", s("none"))),
-        Some("tool") => out.push(("tool_choice", obj(vec![("type", s("function")), ("function", obj(vec![("name", j.get("tool_choice").get("name").clone())]))]))),
+        Some("tool") => out.push((
+            "tool_choice",
+            obj(vec![
+                ("type", s("function")),
+                (
+                    "function",
+                    obj(vec![("name", j.get("tool_choice").get("name").clone())]),
+                ),
+            ]),
+        )),
         _ => {}
     }
-    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
-        if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
+    for (from, to) in [
+        ("max_tokens", "max_tokens"),
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("min_p", "min_p"),
+        ("top_k", "top_k"),
+        ("stop_sequences", "stop"),
+        ("stream", "stream"),
+    ] {
+        if !matches!(j.get(from), Json::Null) {
+            out.push((to, j.get(from).clone()));
+        }
     }
     if j.get("thinking").get("type").as_str() == Some("enabled") {
-        out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
+        out.push((
+            "chat_template_kwargs",
+            obj(vec![("enable_thinking", Json::Bool(true))]),
+        ));
         if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
-            out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+            out.push((
+                "thinking_budget",
+                j.get("thinking").get("budget_tokens").clone(),
+            ));
         }
     }
     Ok(obj(out).dump().into_bytes())

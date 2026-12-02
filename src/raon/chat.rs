@@ -1,6 +1,10 @@
 //! `rustingstrata generate|chat|serve` for KRAFTON Raon-1 mini (`raon1`).
 use super::{dflash::RaonDFlash, forward::RaonModel};
-use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
+use crate::{
+    chat::{Json, Msg},
+    gguf::Gguf,
+    tokenizer::Tokenizer,
+};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -21,7 +25,9 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
     let first_sys = msgs.first().is_some_and(|m| m.role == "system");
 
     if has_tools {
-        s += &format!("{IM_START}system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        s += &format!(
+            "{IM_START}system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
+        );
         for t in tools {
             s += "\n";
             s += &t.dump();
@@ -88,7 +94,9 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
                 s += body;
                 for (ci, c) in m.calls.iter().enumerate() {
                     if ci == 0 {
-                        if !body.trim().is_empty() { s += "\n\n"; }
+                        if !body.trim().is_empty() {
+                            s += "\n\n";
+                        }
                     } else {
                         s += "\n";
                     }
@@ -106,9 +114,13 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
             "tool" => {
                 let prev_tool = i > 0 && msgs[i - 1].role == "tool";
                 let next_tool = msgs.get(i + 1).is_some_and(|x| x.role == "tool");
-                if !prev_tool { s += &format!("{IM_START}user"); }
+                if !prev_tool {
+                    s += &format!("{IM_START}user");
+                }
                 s += &format!("\n<tool_response>\n{content}\n</tool_response>");
-                if !next_tool { s += &format!("{IM_END}\n"); }
+                if !next_tool {
+                    s += &format!("{IM_END}\n");
+                }
             }
             _ => {}
         }
@@ -125,18 +137,36 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let start = from + text[from..].find(CALL_TAG)?;
     let mut calls = Vec::new();
     for block in text[start..].split(CALL_TAG).skip(1) {
-        let Some(inner) = block.split("</tool_call>").next() else { continue; };
-        let Some((_, after_fn)) = inner.split_once("<function=") else { continue; };
-        let Some((name, rest)) = after_fn.split_once('>') else { continue; };
-        let Some(body) = rest.split("</function>").next() else { continue; };
+        let Some(inner) = block.split("</tool_call>").next() else {
+            continue;
+        };
+        let Some((_, after_fn)) = inner.split_once("<function=") else {
+            continue;
+        };
+        let Some((name, rest)) = after_fn.split_once('>') else {
+            continue;
+        };
+        let Some(body) = rest.split("</function>").next() else {
+            continue;
+        };
         let mut args = serde_json::Map::new();
         for part in body.split("<parameter=").skip(1) {
-            let Some((k, vrest)) = part.split_once('>') else { continue; };
-            let Some(val) = vrest.split("</parameter>").next() else { continue; };
+            let Some((k, vrest)) = part.split_once('>') else {
+                continue;
+            };
+            let Some(val) = vrest.split("</parameter>").next() else {
+                continue;
+            };
             let val = val.trim();
-            args.insert(k.trim().to_string(), serde_json::from_str(val).unwrap_or_else(|_| val.into()));
+            args.insert(
+                k.trim().to_string(),
+                serde_json::from_str(val).unwrap_or_else(|_| val.into()),
+            );
         }
-        calls.push((name.trim().to_string(), serde_json::Value::Object(args).to_string()));
+        calls.push((
+            name.trim().to_string(),
+            serde_json::Value::Object(args).to_string(),
+        ));
     }
     (!calls.is_empty()).then(|| (text[from..start].trim().to_string(), calls))
 }
@@ -155,19 +185,29 @@ fn decode(
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         let s = tok.decode(out).unwrap_or_default();
         if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
+            if !piece(&s[*shown..]) {
+                return false;
+            }
             *shown = s.len();
         }
         true
     };
     while out.len() < n {
         let next = crate::ops::argmax(&logits) as u32;
-        if eos.contains(&next) { return (out, true); }
+        if eos.contains(&next) {
+            return (out, true);
+        }
         out.push(next);
-        if !emit(&out, &mut shown) { break; }
-        if out.len() >= n { break; }
+        if !emit(&out, &mut shown) {
+            break;
+        }
+        if out.len() >= n {
+            break;
+        }
         let rem = n - out.len();
-        if let Some(dflash) = df.as_deref_mut() && rem >= 2 {
+        if let Some(dflash) = df.as_deref_mut()
+            && rem >= 2
+        {
             let t0 = std::time::Instant::now();
             let feats = m.take_pending_feats();
             dflash.commit_ctx(&feats);
@@ -195,8 +235,12 @@ fn decode(
                 logits = next_logits;
                 for t in accepted {
                     out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
+                    if !emit(&out, &mut shown) {
+                        return (out, false);
+                    }
+                    if out.len() >= n {
+                        return (out, false);
+                    }
                 }
                 continue;
             }
@@ -208,8 +252,12 @@ fn decode(
                 logits = next_logits;
                 for t in accepted {
                     out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
+                    if !emit(&out, &mut shown) {
+                        return (out, false);
+                    }
+                    if out.len() >= n {
+                        return (out, false);
+                    }
                 }
                 continue;
             }
@@ -224,7 +272,12 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
-pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) -> anyhow::Result<()> {
+pub fn generate(
+    g: &Gguf,
+    prompt: &str,
+    n: usize,
+    draft_model: Option<&Path>,
+) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = RaonModel::new(g)?;
@@ -235,14 +288,31 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) ->
     }
     let max_ctx = m.cfg.n_ctx;
     let ids = tok.encode(prompt)?;
-    anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+    anyhow::ensure!(
+        !ids.is_empty() && ids.len() < max_ctx,
+        "{}",
+        crate::serve::too_long(ids.len(), max_ctx)
+    );
     let logits = m.prefill(&ids);
-    decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+    decode(
+        &mut m,
+        df.as_mut(),
+        &tok,
+        logits,
+        n.min(max_ctx - ids.len()),
+        show,
+    );
     println!();
     Ok(())
 }
 
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model: Option<&Path>) -> anyhow::Result<()> {
+pub fn chat(
+    g: &Gguf,
+    system: Option<String>,
+    n: usize,
+    think: bool,
+    draft_model: Option<&Path>,
+) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = RaonModel::new(g)?;
@@ -259,9 +329,13 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
         print!("{}", crate::term::prompt());
         std::io::stdout().flush()?;
         let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
         let line = line.trim_end();
-        if line.is_empty() { continue; }
+        if line.is_empty() {
+            continue;
+        }
         history.push(Msg::new("user", line));
         let text = render(&history, &[], think, None);
         let ids = tok.encode(&text)?;
@@ -273,92 +347,178 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
             m.toks.len()
         } else {
             m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
+            if let Some(d) = df.as_mut() {
+                d.reset();
+            }
             0
         };
         let logits = m.prefill(&ids[keep..]);
-        let (out, _) = decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+        let (out, _) = decode(
+            &mut m,
+            df.as_mut(),
+            &tok,
+            logits,
+            n.min(max_ctx - ids.len()),
+            show,
+        );
         println!();
         let reply = tok.decode(&out).unwrap_or_default();
-        let stored = if think { format!("{THINK_OPEN}{reply}") } else { reply };
+        let stored = if think {
+            format!("{THINK_OPEN}{reply}")
+        } else {
+            reply
+        };
         history.push(Msg::new("assistant", &stored));
     }
     Ok(())
 }
 
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(
+    g: &'a Gguf,
+    tok: &'a Tokenizer,
+    name: &'a str,
+) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
     gpu_defaults();
     let mut m = RaonModel::new(g)?;
     let max_ctx = m.cfg.n_ctx;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let think = q.think.unwrap_or(false);
-        m.set_effort(q.reasoning_effort.as_deref(), think);
-        let ids = tok.encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
-            .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream {
-            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
-        }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL_TAG);
-        let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode(&mut m, None, &tok, logits, n, |p| {
-            let t = hold.push(p);
-            !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
-        });
-        let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
+    Ok(Box::new(
+        move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+            let think = q.think.unwrap_or(false);
+            m.set_effort(q.reasoning_effort.as_deref(), think);
+            let ids = tok
+                .encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
+                .ok()
+                .filter(|i| !i.is_empty())
+                .context("cannot encode prompt")?;
+            anyhow::ensure!(
+                ids.len() < max_ctx,
+                "{}",
+                crate::serve::too_long(ids.len(), max_ctx)
+            );
+            let t = std::time::Instant::now();
+            let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+                m.toks.len()
+            } else {
+                m.reset();
+                0
+            };
+            if q.stream {
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
+            }
+            let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+            let prefill_s = t.elapsed().as_secs_f64();
+            let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
+            let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+            let tools = q.tool_calls && !q.tools.is_empty();
+            let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL_TAG);
+            let mut alive = std::time::Instant::now();
+            let (out, stopped) = decode(&mut m, None, &tok, logits, n, |p| {
+                let t = hold.push(p);
+                !q.stream
+                    || if t.is_empty() {
+                        crate::serve::held(c, &mut alive)
+                    } else {
+                        write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()
+                    }
+            });
+            let calls = if tools { parse_calls(&hold.text) } else { None };
+            let done = if calls.is_some() {
+                "tool_calls"
+            } else if stopped {
+                "stop"
+            } else {
+                "length"
+            };
+            let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
+                let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
                 if stream { c["index"] = k.into(); }
                 c
             }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            match &calls {
-                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
-                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-                None => {}
-            }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
-        } else {
-            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
+                if stream {
+                    json!({"tool_calls": c})
+                } else {
+                    json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c})
+                }
+            };
+            let d = crate::serve::Done {
+                prompt: ids.len(),
+                cached: keep,
+                completion: out.len(),
+                prefill_s,
+                finish: done,
+            };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
+            if q.stream {
+                match &calls {
+                    Some(x) => {
+                        let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None));
+                    }
+                    None if !hold.rest().is_empty() => {
+                        let _ = write!(
+                            c,
+                            "data: {}\n\n",
+                            chunk(json!({"content": hold.rest()}), None)
+                        );
+                    }
+                    None => {}
+                }
+                let mut last = chunk(json!({}), Some(done));
+                last["usage"] = usage;
+                last["timings"] = timings;
+                let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
+            } else {
+                let message = match &calls {
+                    Some(x) => calls_json(x, false),
+                    None => json!({"role": "assistant", "content": hold.text}),
+                };
+                let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
                 "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
+                crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+            }
+            Ok(d)
+        },
+    ))
 }
 
 #[test]
 fn template_and_calls() {
     let user = [Msg::new("user", "hi")];
-    assert_eq!(render(&user, &[], false, None), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n");
-    assert_eq!(render(&user, &[], true, None), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    assert_eq!(
+        render(&user, &[], false, None),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+    );
+    assert_eq!(
+        render(&user, &[], true, None),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
     let reply = "<think>\nplan\n</think>\n\nok\n\n<tool_call>\n<function=get>\n<parameter=city>\nSeoul\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>";
-    assert_eq!(parse_calls(reply), Some(("ok".into(), vec![("get".into(), r#"{"city":"Seoul","n":3}"#.into())])));
+    assert_eq!(
+        parse_calls(reply),
+        Some((
+            "ok".into(),
+            vec![("get".into(), r#"{"city":"Seoul","n":3}"#.into())]
+        ))
+    );
     // One malformed tool_call block must not discard valid sibling blocks.
-    let mixed = "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>";
-    assert_eq!(parse_calls(mixed), Some(("".into(), vec![("ping".into(), "{}".into())])));
+    let mixed =
+        "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    assert_eq!(
+        parse_calls(mixed),
+        Some(("".into(), vec![("ping".into(), "{}".into())]))
+    );
     // Multi-turn history with think=true preserves reasoning block properly.
-    let hist = [Msg::new("user", "hi"), Msg::new("assistant", "<think>\nplan\n</think>\n\nhello"), Msg::new("user", "next")];
+    let hist = [
+        Msg::new("user", "hi"),
+        Msg::new("assistant", "<think>\nplan\n</think>\n\nhello"),
+        Msg::new("user", "next"),
+    ];
     let rendered = render(&hist, &[], true, Some(false));
     assert!(rendered.contains("<|im_start|>assistant\n<think></think>\n\nhello<|im_end|>\n"));
 }

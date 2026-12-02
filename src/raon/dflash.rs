@@ -31,9 +31,9 @@ struct DfLayer<'a> {
 }
 
 struct Selector<'a> {
-    hidden: Mat<'a>,      // [H, rank]
-    pred: Mat<'a>,        // [rank, vocab]
-    succ: Mat<'a>,        // [rank, vocab]
+    hidden: Mat<'a>, // [H, rank]
+    pred: Mat<'a>,   // [rank, vocab]
+    succ: Mat<'a>,   // [rank, vocab]
     rank: usize,
     top_k: usize,
 }
@@ -86,7 +86,16 @@ fn rope_neox_inplace(v: &mut [f32], n_heads: usize, hd: usize, pos: usize, base:
 
 /// DFlash2 `GroupedDynamicCausalConv` (matches `src/vulkan/shaders/dflash2_conv.comp`).
 /// `x`: `[T, H]`, `dyn_w`: `[T, 2, K, G]`, `base`: `[2, K, H]`, `part`: 0 (prepare) or 1 (finish).
-fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: usize, t_len: usize, part: usize) -> Vec<f32> {
+fn dflash2_conv(
+    x: &[f32],
+    dyn_w: &[f32],
+    base: &[f32],
+    h: usize,
+    gs: usize,
+    k: usize,
+    t_len: usize,
+    part: usize,
+) -> Vec<f32> {
     let g_cnt = h / gs;
     let mut out = vec![0.0f32; t_len * h];
     for t in 0..t_len {
@@ -95,7 +104,8 @@ fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: 
             if t >= off {
                 let src = &x[(t - off) * h..(t - off + 1) * h];
                 let b_row = &base[(part * k + off) * h..(part * k + off + 1) * h];
-                let d_row = &dyn_w[((t * 2 + part) * k + off) * g_cnt..((t * 2 + part) * k + off + 1) * g_cnt];
+                let d_row = &dyn_w
+                    [((t * 2 + part) * k + off) * g_cnt..((t * 2 + part) * k + off + 1) * g_cnt];
                 for i in 0..h {
                     dst[i] += (b_row[i] + d_row[i / gs]) * src[i];
                 }
@@ -107,8 +117,14 @@ fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: 
 
 impl<'a> RaonDFlash<'a> {
     pub fn load(g: &'a Gguf) -> Result<Self> {
-        let u = |k: &str, def: usize| -> usize { g.get(k).ok().and_then(|v| v.as_u64()).map_or(def, |v| v as usize) };
-        let f = |k: &str, def: f32| -> f32 { g.get(k).ok().and_then(|v| v.as_f32()).unwrap_or(def) };
+        let u = |k: &str, def: usize| -> usize {
+            g.get(k)
+                .ok()
+                .and_then(|v| v.as_u64())
+                .map_or(def, |v| v as usize)
+        };
+        let f =
+            |k: &str, def: f32| -> f32 { g.get(k).ok().and_then(|v| v.as_f32()).unwrap_or(def) };
 
         let n_layer = u("dflash.block_count", 5);
         let n_embd = u("dflash.embedding_length", 2560);
@@ -125,10 +141,16 @@ impl<'a> RaonDFlash<'a> {
 
         // `dflash.target_layers` in GGUF stores 1-indexed hidden-state IDs (e.g. [2, 7, 12, 17, 22]),
         // corresponding to 0-indexed Raon layer outputs [1, 6, 11, 16, 21].
-        let target_layers: Vec<usize> = g.get("dflash.target_layers")
+        let target_layers: Vec<usize> = g
+            .get("dflash.target_layers")
             .ok()
             .and_then(|v| v.as_arr())
-            .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|id| (id as usize).saturating_sub(1)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .map(|id| (id as usize).saturating_sub(1))
+                    .collect()
+            })
             .filter(|v: &Vec<usize>| !v.is_empty())
             .unwrap_or_else(|| vec![1, 6, 11, 16, 21]);
 
@@ -139,22 +161,24 @@ impl<'a> RaonDFlash<'a> {
 
         let mut layers = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
-            let attn_conv = if conv_k > 0 && g.tensors.contains_key(&format!("blk.{il}.attn_conv_base")) {
-                Some(DfConv {
-                    base: vec_f32(g, &format!("blk.{il}.attn_conv_base"))?,
-                    proj: hm(&format!("blk.{il}.attn_conv_proj.weight"))?,
-                })
-            } else {
-                None
-            };
-            let ffn_conv = if conv_k > 0 && g.tensors.contains_key(&format!("blk.{il}.ffn_conv_base")) {
-                Some(DfConv {
-                    base: vec_f32(g, &format!("blk.{il}.ffn_conv_base"))?,
-                    proj: hm(&format!("blk.{il}.ffn_conv_proj.weight"))?,
-                })
-            } else {
-                None
-            };
+            let attn_conv =
+                if conv_k > 0 && g.tensors.contains_key(&format!("blk.{il}.attn_conv_base")) {
+                    Some(DfConv {
+                        base: vec_f32(g, &format!("blk.{il}.attn_conv_base"))?,
+                        proj: hm(&format!("blk.{il}.attn_conv_proj.weight"))?,
+                    })
+                } else {
+                    None
+                };
+            let ffn_conv =
+                if conv_k > 0 && g.tensors.contains_key(&format!("blk.{il}.ffn_conv_base")) {
+                    Some(DfConv {
+                        base: vec_f32(g, &format!("blk.{il}.ffn_conv_base"))?,
+                        proj: hm(&format!("blk.{il}.ffn_conv_proj.weight"))?,
+                    })
+                } else {
+                    None
+                };
             layers.push(DfLayer {
                 attn_norm: vec_f32(g, &format!("blk.{il}.attn_norm.weight"))?,
                 attn_conv,
@@ -211,14 +235,20 @@ impl<'a> RaonDFlash<'a> {
     }
 
     pub fn reset(&mut self) {
-        for k in &mut self.k_cache { k.clear(); }
-        for v in &mut self.v_cache { v.clear(); }
+        for k in &mut self.k_cache {
+            k.clear();
+        }
+        for v in &mut self.v_cache {
+            v.clear();
+        }
         self.ctx_len = 0;
     }
 
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
     pub fn commit_ctx(&mut self, feats: &[Vec<f32>]) {
-        if feats.is_empty() { return; }
+        if feats.is_empty() {
+            return;
+        }
         let nt = feats.len();
         let frefs: Vec<&[f32]> = feats.iter().map(Vec::as_slice).collect();
         let fc_out = matvec_rows(&self.fc, &frefs);
@@ -256,9 +286,17 @@ impl<'a> RaonDFlash<'a> {
     /// Draft `k_eff` (`<= block_size - 1`) speculative tokens following `anchor`.
     pub fn draft_block(&mut self, anchor: u32, target: &RaonModel, k_eff: usize) -> Vec<u32> {
         let k_eff = k_eff.min(self.block_size.saturating_sub(1));
-        if k_eff == 0 { return Vec::new(); }
+        if k_eff == 0 {
+            return Vec::new();
+        }
         let b_len = k_eff + 1;
-        let (ne, nh, nkv, hd, eps) = (self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.eps);
+        let (ne, nh, nkv, hd, eps) = (
+            self.n_embd,
+            self.n_head,
+            self.n_head_kv,
+            self.head_dim,
+            self.eps,
+        );
         let kv_dim = nkv * hd;
         let gqa = nh / nkv;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -277,12 +315,26 @@ impl<'a> RaonDFlash<'a> {
         for (il, dl) in self.layers.iter().enumerate() {
             // 1. Attention norm + optional DFlash2 conv prepare
             for t in 0..b_len {
-                rms_norm_w(&x[t * ne..(t + 1) * ne], &dl.attn_norm, eps, &mut h[t * ne..(t + 1) * ne]);
+                rms_norm_w(
+                    &x[t * ne..(t + 1) * ne],
+                    &dl.attn_norm,
+                    eps,
+                    &mut h[t * ne..(t + 1) * ne],
+                );
             }
             let (q_in, attn_dyn) = if let Some(cv) = &dl.attn_conv {
                 let hrefs: Vec<&[f32]> = h.chunks_exact(ne).collect();
                 let dyn_w = matvec_rows(&cv.proj, &hrefs);
-                let pre = dflash2_conv(&h, &dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 0);
+                let pre = dflash2_conv(
+                    &h,
+                    &dyn_w,
+                    &cv.base,
+                    ne,
+                    self.conv_gs,
+                    self.conv_k,
+                    b_len,
+                    0,
+                );
                 (pre, Some(dyn_w))
             } else {
                 (h.clone(), None)
@@ -329,28 +381,39 @@ impl<'a> RaonDFlash<'a> {
                 for p in ctx_start..start {
                     let kv = &k_ctx[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
                     let s = dot(qv, kv) * scale;
-                    if s > mx { mx = s; }
+                    if s > mx {
+                        mx = s;
+                    }
                     scores.push(s);
                 }
                 for p in 0..b_len {
                     let kv = &ks_blk[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
                     let s = dot(qv, kv) * scale;
-                    if s > mx { mx = s; }
+                    if s > mx {
+                        mx = s;
+                    }
                     scores.push(s);
                 }
                 let mut sum = 0.0f32;
-                for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
                 let inv = 1.0 / sum;
                 for (si, &s) in scores[..n_ctx].iter().enumerate() {
                     let w = s * inv;
                     let p = ctx_start + si;
                     let vv = &v_ctx[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
-                    for j in 0..hd { oh[j] += w * vv[j]; }
+                    for j in 0..hd {
+                        oh[j] += w * vv[j];
+                    }
                 }
                 for (p, &s) in scores[n_ctx..].iter().enumerate() {
                     let w = s * inv;
                     let vv = &vs_blk[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
-                    for j in 0..hd { oh[j] += w * vv[j]; }
+                    for j in 0..hd {
+                        oh[j] += w * vv[j];
+                    }
                 }
             });
 
@@ -359,16 +422,32 @@ impl<'a> RaonDFlash<'a> {
             if let (Some(cv), Some(dyn_w)) = (&dl.attn_conv, &attn_dyn) {
                 o = dflash2_conv(&o, dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 1);
             }
-            for (xv, &ov) in x.iter_mut().zip(&o) { *xv += ov; }
+            for (xv, &ov) in x.iter_mut().zip(&o) {
+                *xv += ov;
+            }
 
             // 2. FFN norm + optional DFlash2 conv prepare + SwiGLU + conv finish
             for t in 0..b_len {
-                rms_norm_w(&x[t * ne..(t + 1) * ne], &dl.ffn_norm, eps, &mut h[t * ne..(t + 1) * ne]);
+                rms_norm_w(
+                    &x[t * ne..(t + 1) * ne],
+                    &dl.ffn_norm,
+                    eps,
+                    &mut h[t * ne..(t + 1) * ne],
+                );
             }
             let (m_in, ffn_dyn) = if let Some(cv) = &dl.ffn_conv {
                 let hrefs: Vec<&[f32]> = h.chunks_exact(ne).collect();
                 let dyn_w = matvec_rows(&cv.proj, &hrefs);
-                let pre = dflash2_conv(&h, &dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 0);
+                let pre = dflash2_conv(
+                    &h,
+                    &dyn_w,
+                    &cv.base,
+                    ne,
+                    self.conv_gs,
+                    self.conv_k,
+                    b_len,
+                    0,
+                );
                 (pre, Some(dyn_w))
             } else {
                 (h.clone(), None)
@@ -376,20 +455,38 @@ impl<'a> RaonDFlash<'a> {
             let mrefs: Vec<&[f32]> = m_in.chunks_exact(ne).collect();
             let mut gy = matvec_rows(&dl.gate, &mrefs);
             let uy = matvec_rows(&dl.up, &mrefs);
-            for (g, u) in gy.iter_mut().zip(&uy) { *g = silu(*g) * *u; }
+            for (g, u) in gy.iter_mut().zip(&uy) {
+                *g = silu(*g) * *u;
+            }
             let nf = dl.gate.rows;
             let grefs: Vec<&[f32]> = gy.chunks_exact(nf).collect();
             let mut fo = matvec_rows(&dl.down, &grefs);
             if let (Some(cv), Some(dyn_w)) = (&dl.ffn_conv, &ffn_dyn) {
-                fo = dflash2_conv(&fo, dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 1);
+                fo = dflash2_conv(
+                    &fo,
+                    dyn_w,
+                    &cv.base,
+                    ne,
+                    self.conv_gs,
+                    self.conv_k,
+                    b_len,
+                    1,
+                );
             }
-            for (xv, &ov) in x.iter_mut().zip(&fo) { *xv += ov; }
+            for (xv, &ov) in x.iter_mut().zip(&fo) {
+                *xv += ov;
+            }
         }
 
         // 3. Final norm + shared target lm_head on draft positions [1..b_len]
         let mut h_draft = vec![0.0f32; k_eff * ne];
         for i in 0..k_eff {
-            rms_norm_w(&x[(i + 1) * ne..(i + 2) * ne], &self.out_norm, eps, &mut h_draft[i * ne..(i + 1) * ne]);
+            rms_norm_w(
+                &x[(i + 1) * ne..(i + 2) * ne],
+                &self.out_norm,
+                eps,
+                &mut h_draft[i * ne..(i + 1) * ne],
+            );
         }
         let drefs: Vec<&[f32]> = h_draft.chunks_exact(ne).collect();
         let logits = target.lm_head_rows(&drefs);
@@ -408,14 +505,18 @@ impl<'a> RaonDFlash<'a> {
             for pos in 0..k_eff {
                 let row = &logits[pos * n_voc..(pos + 1) * n_voc];
                 cands.clear();
-                for (idx, &v) in row.iter().enumerate() { cands.push((idx, v)); }
+                for (idx, &v) in row.iter().enumerate() {
+                    cands.push((idx, v));
+                }
                 if cands.len() > k_top {
                     cands.select_nth_unstable_by(k_top - 1, |a, b| b.1.total_cmp(&a.1));
                     cands.truncate(k_top);
                 }
                 sel.pred.row_into(pred as usize, &mut pred_vec);
                 let hp = &h_proj[pos * rank..(pos + 1) * rank];
-                for r in 0..rank { q_vec[r] = pred_vec[r] * hp[r]; }
+                for r in 0..rank {
+                    q_vec[r] = pred_vec[r] * hp[r];
+                }
                 let mut best_tok = cands[0].0 as u32;
                 let mut best_s = f32::NEG_INFINITY;
                 for &(idx, u) in &cands {

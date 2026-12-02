@@ -9,16 +9,32 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 /// A JSON value that keeps object key order. serde_json's `Map` sorts keys without its `preserve_order` feature,
 /// and templates print tools and arguments in the client's order.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Json { Null, Bool(bool), Num(serde_json::Number), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(serde_json::Number),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
 
 static NULL: Json = Json::Null;
 
 impl Json {
     /// Field `k` of an object; null when missing or not an object.
     pub fn get(&self, k: &str) -> &Json {
-        match self { Json::Obj(o) => o.iter().find(|(x, _)| x == k).map_or(&NULL, |x| &x.1), _ => &NULL }
+        match self {
+            Json::Obj(o) => o.iter().find(|(x, _)| x == k).map_or(&NULL, |x| &x.1),
+            _ => &NULL,
+        }
     }
-    pub fn as_str(&self) -> Option<&str> { if let Json::Str(s) = self { Some(s) } else { None } }
+    pub fn as_str(&self) -> Option<&str> {
+        if let Json::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
     /// Jinja's `tojson` as llama.cpp prints it: `", "` and `": "` separators, non-ASCII kept, floats as C `%g`.
     pub fn dump(&self) -> String {
         let mut s = String::new();
@@ -35,7 +51,9 @@ impl Json {
             Json::Arr(a) => {
                 s.push('[');
                 for (i, v) in a.iter().enumerate() {
-                    if i > 0 { s.push_str(", "); }
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
                     v.dump_to(s);
                 }
                 s.push(']');
@@ -43,7 +61,9 @@ impl Json {
             Json::Obj(o) => {
                 s.push('{');
                 for (i, (k, v)) in o.iter().enumerate() {
-                    if i > 0 { s.push_str(", "); }
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
                     s.push_str(&key(k));
                     s.push_str(": ");
                     v.dump_to(s);
@@ -67,14 +87,32 @@ impl Json {
 
 /// Number text: integers exact, floats like C's `%g` (6 significant digits), which is what llama.cpp prints.
 fn num(n: &serde_json::Number) -> String {
-    let Some(f) = n.as_f64().filter(|_| n.is_f64()) else { return n.to_string() };
-    if f == 0.0 { return (if f.is_sign_negative() { "-0" } else { "0" }).into(); }
-    let strip = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    let Some(f) = n.as_f64().filter(|_| n.is_f64()) else {
+        return n.to_string();
+    };
+    if f == 0.0 {
+        return (if f.is_sign_negative() { "-0" } else { "0" }).into();
+    }
+    let strip = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
     let e = format!("{f:.5e}");
     let (m, x) = e.split_once('e').unwrap();
     let x: i32 = x.parse().unwrap();
-    if (-4..6).contains(&x) { strip(&format!("{f:.*}", (5 - x) as usize)) }
-    else { format!("{}e{}{:02}", strip(m), if x < 0 { '-' } else { '+' }, x.abs()) }
+    if (-4..6).contains(&x) {
+        strip(&format!("{f:.*}", (5 - x) as usize))
+    } else {
+        format!(
+            "{}e{}{:02}",
+            strip(m),
+            if x < 0 { '-' } else { '+' },
+            x.abs()
+        )
+    }
 }
 
 impl<'de> Deserialize<'de> for Json {
@@ -82,19 +120,37 @@ impl<'de> Deserialize<'de> for Json {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = Json;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("JSON") }
-            fn visit_unit<E>(self) -> Result<Json, E> { Ok(Json::Null) }
-            fn visit_bool<E>(self, b: bool) -> Result<Json, E> { Ok(Json::Bool(b)) }
-            fn visit_i64<E>(self, n: i64) -> Result<Json, E> { Ok(Json::Num(n.into())) }
-            fn visit_u64<E>(self, n: u64) -> Result<Json, E> { Ok(Json::Num(n.into())) }
-            fn visit_f64<E: serde::de::Error>(self, f: f64) -> Result<Json, E> {
-                serde_json::Number::from_f64(f).map(Json::Num).ok_or_else(|| E::custom("bad number"))
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
             }
-            fn visit_str<E>(self, s: &str) -> Result<Json, E> { Ok(Json::Str(s.into())) }
-            fn visit_string<E>(self, s: String) -> Result<Json, E> { Ok(Json::Str(s)) }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_bool<E>(self, b: bool) -> Result<Json, E> {
+                Ok(Json::Bool(b))
+            }
+            fn visit_i64<E>(self, n: i64) -> Result<Json, E> {
+                Ok(Json::Num(n.into()))
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<Json, E> {
+                Ok(Json::Num(n.into()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, f: f64) -> Result<Json, E> {
+                serde_json::Number::from_f64(f)
+                    .map(Json::Num)
+                    .ok_or_else(|| E::custom("bad number"))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Json, E> {
+                Ok(Json::Str(s.into()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<Json, E> {
+                Ok(Json::Str(s))
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
                 let mut v = Vec::new();
-                while let Some(x) = a.next_element()? { v.push(x); }
+                while let Some(x) = a.next_element()? {
+                    v.push(x);
+                }
                 Ok(Json::Arr(v))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
@@ -103,7 +159,13 @@ impl<'de> Deserialize<'de> for Json {
                 let mut at = std::collections::HashMap::<String, usize>::new();
                 while let Some((k, x)) = a.next_entry::<String, Json>()? {
                     // A repeated key keeps its first place and its last value, as in nlohmann's ordered_json.
-                    match at.get(&k) { Some(&i) => v[i].1 = x, None => { at.insert(k.clone(), v.len()); v.push((k, x)) } }
+                    match at.get(&k) {
+                        Some(&i) => v[i].1 = x,
+                        None => {
+                            at.insert(k.clone(), v.len());
+                            v.push((k, x))
+                        }
+                    }
                 }
                 Ok(Json::Obj(v))
             }
@@ -115,21 +177,40 @@ impl<'de> Deserialize<'de> for Json {
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
 /// `<image>` placeholder per image in `images`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
+pub struct Msg {
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub calls: Vec<Call>,
+    pub images: Vec<String>,
+}
 
 /// A tool call in an assistant message; `args` is the parsed arguments object.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Call { pub name: String, pub args: Json }
+pub struct Call {
+    pub name: String,
+    pub args: Json,
+}
 
 impl Msg {
-    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
+    pub fn new(role: &str, content: &str) -> Msg {
+        Msg {
+            role: role.into(),
+            content: content.into(),
+            reasoning: None,
+            calls: vec![],
+            images: vec![],
+        }
+    }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
     pub fn from_json(m: &Json) -> anyhow::Result<Msg> {
         let role = m.get("role").as_str().context("message without role")?;
         let role = if role == "developer" { "system" } else { role };
-        if !["system", "user", "assistant", "tool"].contains(&role) { bail!("unknown role {role:?}"); }
+        if !["system", "user", "assistant", "tool"].contains(&role) {
+            bail!("unknown role {role:?}");
+        }
         let mut images = vec![];
         let content = match m.get("content") {
             Json::Str(s) => s.clone(),
@@ -142,7 +223,9 @@ impl Msg {
                         "image_url" => {
                             let u = p.get("image_url");
                             let url = u.get("url").as_str().or_else(|| u.as_str()).unwrap_or("");
-                            if url.is_empty() { continue; }
+                            if url.is_empty() {
+                                continue;
+                            }
                             images.push(url.to_string());
                             "<image>".to_string()
                         }
@@ -150,16 +233,26 @@ impl Msg {
                             let src = p.get("source");
                             let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
                                 (src.get("type").as_str() == Some("base64")).then(|| {
-                                    format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
+                                    format!(
+                                        "data:{};base64,{}",
+                                        src.get("media_type").as_str().unwrap_or("image/png"),
+                                        src.get("data").as_str().unwrap_or("")
+                                    )
                                 })
                             });
-                            let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) else { continue };
+                            let Some(url) =
+                                url.filter(|u| !u.is_empty() && !u.ends_with(";base64,"))
+                            else {
+                                continue;
+                            };
                             images.push(url);
                             "<image>".to_string()
                         }
                         _ => continue,
                     };
-                    if !first { text.push('\n'); }
+                    if !first {
+                        text.push('\n');
+                    }
                     text.push_str(&piece);
                     first = false;
                 }
@@ -170,40 +263,81 @@ impl Msg {
             _ => bail!("bad content"),
         };
         // Messages come from the network: a plain path would make the server read a local file.
-        if let Some(u) = images.iter().find(|u| !["data:", "http://", "https://"].iter().any(|p| u.starts_with(p))) {
+        if let Some(u) = images.iter().find(|u| {
+            !["data:", "http://", "https://"]
+                .iter()
+                .any(|p| u.starts_with(p))
+        }) {
             bail!("image source {u:?} is not a data: or http(s) URL");
         }
         let calls = match m.get("tool_calls") {
             Json::Null => vec![],
-            Json::Arr(a) if role == "assistant" => a.iter().map(|c| {
-                let f = c.get("function");
-                let name = f.get("name").as_str().context("tool call without function name")?.to_string();
-                // llama.cpp parses string arguments, so both families print them as JSON.
-                let args = match f.get("arguments") {
-                    Json::Str(s) => serde_json::from_str(s).context("tool call arguments are not valid JSON")?,
-                    Json::Null => bail!("tool call without arguments"),
-                    a => a.clone(),
-                };
-                Ok(Call { name, args })
-            }).collect::<anyhow::Result<_>>()?,
+            Json::Arr(a) if role == "assistant" => a
+                .iter()
+                .map(|c| {
+                    let f = c.get("function");
+                    let name = f
+                        .get("name")
+                        .as_str()
+                        .context("tool call without function name")?
+                        .to_string();
+                    // llama.cpp parses string arguments, so both families print them as JSON.
+                    let args = match f.get("arguments") {
+                        Json::Str(s) => serde_json::from_str(s)
+                            .context("tool call arguments are not valid JSON")?,
+                        Json::Null => bail!("tool call without arguments"),
+                        a => a.clone(),
+                    };
+                    Ok(Call { name, args })
+                })
+                .collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images })
+        Ok(Msg {
+            role: role.into(),
+            content,
+            reasoning: m.get("reasoning_content").as_str().map(Into::into),
+            calls,
+            images,
+        })
     }
 }
 
 /// A tool as llama.cpp hands it to the template: the type, then the function's name, description and parameters,
 /// nothing else.
 pub fn tool_def(t: &Json) -> anyhow::Result<Json> {
-    if !matches!(t.get("type"), Json::Null) && t.get("type").as_str() != Some("function") { bail!("tool type must be \"function\""); }
+    if !matches!(t.get("type"), Json::Null) && t.get("type").as_str() != Some("function") {
+        bail!("tool type must be \"function\"");
+    }
     let f = t.get("function");
-    let name = f.get("name").as_str().context("tool without function name")?;
-    let or = |v: &Json, d: Json| if matches!(v, Json::Null) { d } else { v.clone() };
-    Ok(Json::Obj(vec![("type".into(), Json::Str("function".into())), ("function".into(), Json::Obj(vec![
-        ("name".into(), Json::Str(name.into())),
-        ("description".into(), or(f.get("description"), Json::Str(String::new()))),
-        ("parameters".into(), or(f.get("parameters"), Json::Obj(vec![]))),
-    ]))]))
+    let name = f
+        .get("name")
+        .as_str()
+        .context("tool without function name")?;
+    let or = |v: &Json, d: Json| {
+        if matches!(v, Json::Null) {
+            d
+        } else {
+            v.clone()
+        }
+    };
+    Ok(Json::Obj(vec![
+        ("type".into(), Json::Str("function".into())),
+        (
+            "function".into(),
+            Json::Obj(vec![
+                ("name".into(), Json::Str(name.into())),
+                (
+                    "description".into(),
+                    or(f.get("description"), Json::Str(String::new())),
+                ),
+                (
+                    "parameters".into(),
+                    or(f.get("parameters"), Json::Obj(vec![])),
+                ),
+            ]),
+        ),
+    ]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,17 +368,29 @@ const DS_CALLS: &str = "<｜DSML｜ calls>";
 /// (a new empty system message when there is none), and tools anywhere keep the reasoning of earlier turns.
 // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
 fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
-    enum It<'a> { Sys(&'a str), User(Vec<String>, bool), Asst(&'a Msg) }
+    enum It<'a> {
+        Sys(&'a str),
+        User(Vec<String>, bool),
+        Asst(&'a Msg),
+    }
     let mut items: Vec<It> = vec![];
-    if !tools.is_empty() && msgs.first().is_none_or(|m| m.role != "system") { items.push(It::Sys("")); }
+    if !tools.is_empty() && msgs.first().is_none_or(|m| m.role != "system") {
+        items.push(It::Sys(""));
+    }
     for m in msgs {
         match m.role.as_str() {
             "tool" => {
                 let p = format!("<tool_result>{}</tool_result>", m.content);
-                match items.last_mut() { Some(It::User(v, _)) => v.push(p), _ => items.push(It::User(vec![p], false)) }
+                match items.last_mut() {
+                    Some(It::User(v, _)) => v.push(p),
+                    _ => items.push(It::User(vec![p], false)),
+                }
             }
             "user" => match items.last_mut() {
-                Some(It::User(v, real)) => { v.push(m.content.clone()); *real = true }
+                Some(It::User(v, real)) => {
+                    v.push(m.content.clone());
+                    *real = true
+                }
                 _ => items.push(It::User(vec![m.content.clone()], true)),
             },
             "assistant" => items.push(It::Asst(m)),
@@ -252,29 +398,49 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
             _ => {}
         }
     }
-    let last_user = items.iter().rposition(|x| matches!(x, It::User(_, true)) || matches!(x, It::Sys(_))).filter(|&i| i > 0 || matches!(items[0], It::User(..))).map_or(-1, |i| i as i64);
+    let last_user = items
+        .iter()
+        .rposition(|x| matches!(x, It::User(_, true)) || matches!(x, It::Sys(_)))
+        .filter(|&i| i > 0 || matches!(items[0], It::User(..)))
+        .map_or(-1, |i| i as i64);
     let keep_all = preserve || !tools.is_empty();
     let mut s = String::from("<｜begin▁of▁sentence｜>");
     for (i, it) in items.iter().enumerate() {
         if i == 0 {
-            if think || matches!(it, It::Sys(_)) { s += "<｜System｜>"; }
-            if think { s += "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"; }
+            if think || matches!(it, It::Sys(_)) {
+                s += "<｜System｜>";
+            }
+            if think {
+                s += "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            }
         }
         match it {
             It::Sys(c) => {
-                if i > 0 { s += "<｜System｜>"; }
+                if i > 0 {
+                    s += "<｜System｜>";
+                }
                 s += c;
                 if i == 0 && !tools.is_empty() {
                     s += "\n\n";
                     s += DS_TOOLS_HEAD;
-                    s += &tools.iter().map(|t| t.get("function").dump()).collect::<Vec<_>>().join("\n");
+                    s += &tools
+                        .iter()
+                        .map(|t| t.get("function").dump())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     s += DS_TOOLS_TAIL;
                 }
             }
-            It::User(v, _) => { s += "<｜User｜>"; s += &v.join("\n\n"); }
+            It::User(v, _) => {
+                s += "<｜User｜>";
+                s += &v.join("\n\n");
+            }
             It::Asst(m) => {
                 let (r, c) = split_think(m, &m.content);
-                if think && (keep_all || i as i64 > last_user) { s += r; s += "</think>"; }
+                if think && (keep_all || i as i64 > last_user) {
+                    s += r;
+                    s += "</think>";
+                }
                 s += c;
                 if !m.calls.is_empty() {
                     let inv: Vec<String> = m.calls.iter().map(|call| {
@@ -291,9 +457,16 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
             }
         }
         let last = i + 1 == items.len();
-        if (last || matches!(items[i + 1], It::Asst(_))) && (matches!(it, It::User(..)) || (matches!(it, It::Sys(_)) && i > 0)) && (generate || !last) {
+        if (last || matches!(items[i + 1], It::Asst(_)))
+            && (matches!(it, It::User(..)) || (matches!(it, It::Sys(_)) && i > 0))
+            && (generate || !last)
+        {
             s += "<｜Assistant｜>";
-            s += if think && (keep_all || i as i64 >= last_user) { "<think>" } else { "</think>" };
+            s += if think && (keep_all || i as i64 >= last_user) {
+                "<think>"
+            } else {
+                "</think>"
+            };
         }
     }
     s
@@ -301,8 +474,19 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
 
 /// Recursive Flint: escape the template's own markers in user text and drop NULs and think tags.
 fn flint_text(s: &str) -> String {
-    let mut t = s.replace('\0', "").replace(" thinking", "").replace("</think>", "");
-    for m in ["<|begin_of_text|>", "<|end_of_text|>", "<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"] {
+    let mut t = s
+        .replace('\0', "")
+        .replace(" thinking", "")
+        .replace("</think>", "");
+    for m in [
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|system|>",
+        "<|developer|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+    ] {
         t = t.replace(m, &m.replace('<', "&lt;").replace('>', "&gt;"));
     }
     t
@@ -310,7 +494,9 @@ fn flint_text(s: &str) -> String {
 
 /// The tool block Flint puts in a system turn before the first non-system message.
 fn flint_preamble(tools: &[Json]) -> String {
-    let mut s = String::from("<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+    let mut s = String::from(
+        "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
     for t in tools {
         s += &t.dump();
     }
@@ -329,14 +515,27 @@ fn render_flint(msgs: &[Msg], tools: &[Json], generate: bool) -> String {
             pending = false;
         }
         match m.role.as_str() {
-            "system" => { s += "<|system|>"; s += &flint_text(&m.content); }
-            "developer" => { s += "<|developer|>"; s += &flint_text(&m.content); }
-            "user" => { s += "<|user|>"; s += &flint_text(&m.content); }
+            "system" => {
+                s += "<|system|>";
+                s += &flint_text(&m.content);
+            }
+            "developer" => {
+                s += "<|developer|>";
+                s += &flint_text(&m.content);
+            }
+            "user" => {
+                s += "<|user|>";
+                s += &flint_text(&m.content);
+            }
             "assistant" => {
                 s += "<|assistant|>";
                 let (r, c) = split_think(m, &m.content);
                 let reasoning = m.reasoning.as_deref().unwrap_or(r);
-                if !reasoning.is_empty() { s += " thinking"; s += reasoning; s += "</think>"; }
+                if !reasoning.is_empty() {
+                    s += " thinking";
+                    s += reasoning;
+                    s += "</think>";
+                }
                 s += c;
                 for call in &m.calls {
                     s += "<tool_call>";
@@ -346,25 +545,37 @@ fn render_flint(msgs: &[Msg], tools: &[Json], generate: bool) -> String {
                             s += "<arg_key>";
                             s += k;
                             s += "</arg_key><arg_value>";
-                            match v { Json::Str(x) => s += x, _ => s += &v.dump() }
+                            match v {
+                                Json::Str(x) => s += x,
+                                _ => s += &v.dump(),
+                            }
                             s += "</arg_value>";
                         }
                     }
                     s += "</tool_call>";
                 }
             }
-            "tool" => { s += "<|observation|><tool_response>"; s += &flint_text(&m.content); s += "</tool_response>"; }
+            "tool" => {
+                s += "<|observation|><tool_response>";
+                s += &flint_text(&m.content);
+                s += "</tool_response>";
+            }
             _ => {}
         }
     }
-    if pending { s += &preamble; }
-    if generate { s += "<|assistant|>"; }
+    if pending {
+        s += &preamble;
+    }
+    if generate {
+        s += "<|assistant|>";
+    }
     s
 }
 
 /// One `<arg_value>` as JSON text. Values that parse as JSON keep their type; anything else is a string.
 fn flint_arg(raw: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(raw).map_or_else(|_| serde_json::to_string(raw).unwrap(), |v| v.to_string())
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map_or_else(|_| serde_json::to_string(raw).unwrap(), |v| v.to_string())
 }
 
 /// Flint reply calls: `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>`.
@@ -375,12 +586,16 @@ fn flint_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let mut calls = Vec::new();
     loop {
         rest = rest.trim_start();
-        if rest.is_empty() { break; }
+        if rest.is_empty() {
+            break;
+        }
         let (body, tail) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
         rest = tail;
         let at = body.find("<arg_key>").unwrap_or(body.len());
         let name = body[..at].trim();
-        if name.is_empty() { return None; }
+        if name.is_empty() {
+            return None;
+        }
         let mut args = String::from("{");
         let mut b = &body[at..];
         let mut first = true;
@@ -389,13 +604,17 @@ fn flint_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
             let x = x.strip_prefix("<arg_value>")?;
             let (v, x) = x.split_once("</arg_value>")?;
             b = x;
-            if !first { args.push(','); }
+            if !first {
+                args.push(',');
+            }
             first = false;
             args += &serde_json::to_string(k.trim()).ok()?;
             args.push(':');
             args += &flint_arg(v);
         }
-        if !b.trim().is_empty() { return None; }
+        if !b.trim().is_empty() {
+            return None;
+        }
         args.push('}');
         calls.push((name.to_string(), args));
     }
@@ -404,18 +623,38 @@ fn flint_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
 
 /// Index of the last user turn that is not a tool response (the templates' `last_query_index`).
 fn last_query(msgs: &[Msg], trim: bool) -> usize {
-    msgs.iter().rposition(|m| {
-        let c = if trim { m.content.trim() } else { &m.content };
-        m.role == "user" && !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))
-    }).unwrap_or(msgs.len().saturating_sub(1))
+    msgs.iter()
+        .rposition(|m| {
+            let c = if trim { m.content.trim() } else { &m.content };
+            m.role == "user"
+                && !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))
+        })
+        .unwrap_or(msgs.len().saturating_sub(1))
 }
 
 /// Reasoning and answer of an assistant turn: `reasoning_content` when given, else the `<think>` part of `c`.
 fn split_think<'a>(m: &'a Msg, c: &'a str) -> (&'a str, &'a str) {
-    if let Some(r) = &m.reasoning { return (r, c); }
-    if !c.contains("</think>") { return ("", c); }
-    let r = c.split("</think>").next().unwrap().trim_end_matches('\n').rsplit("<think>").next().unwrap();
-    (r.trim_start_matches('\n'), c.rsplit("</think>").next().unwrap().trim_start_matches('\n'))
+    if let Some(r) = &m.reasoning {
+        return (r, c);
+    }
+    if !c.contains("</think>") {
+        return ("", c);
+    }
+    let r = c
+        .split("</think>")
+        .next()
+        .unwrap()
+        .trim_end_matches('\n')
+        .rsplit("<think>")
+        .next()
+        .unwrap();
+    (
+        r.trim_start_matches('\n'),
+        c.rsplit("</think>")
+            .next()
+            .unwrap()
+            .trim_start_matches('\n'),
+    )
 }
 
 impl Template {
@@ -423,8 +662,12 @@ impl Template {
     pub fn detect(src: Option<&str>) -> Template {
         match src {
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
-            Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
-            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content") },
+            Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => {
+                Template::Flint
+            }
+            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json {
+                reasoning: s.contains("reasoning_content"),
+            },
             _ => Template::Xml,
         }
     }
@@ -433,26 +676,43 @@ impl Template {
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
     /// every earlier reply, not only of those after the last user turn (Qwen3.6's `preserve_thinking`), so a new user
     /// turn leaves the text of the earlier ones as it was and their cached state can be reused.
-    pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
+    pub fn render(
+        &self,
+        msgs: &[Msg],
+        tools: &[Json],
+        think: bool,
+        preserve: bool,
+        generate: bool,
+    ) -> String {
         let mut s = String::new();
         let tool_end = |s: &mut String, i: usize| {
-            if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { *s += "<|im_end|>\n"; }
+            if i + 1 == msgs.len() || msgs[i + 1].role != "tool" {
+                *s += "<|im_end|>\n";
+            }
         };
         match *self {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Xml => {
                 let (n_sys, sys) = match msgs {
-                    [a, b, ..] if a.role == "system" && b.role == "system" => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
+                    [a, b, ..] if a.role == "system" && b.role == "system" => {
+                        (2, format!("{}\n{}", a.content.trim(), b.content.trim()))
+                    }
                     [a, ..] if a.role == "system" => (1, a.content.trim().to_string()),
                     _ => (0, String::new()),
                 };
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
-                    for t in tools { s += "\n"; s += &t.dump(); }
+                    for t in tools {
+                        s += "\n";
+                        s += &t.dump();
+                    }
                     s += "\n</tools>";
                     s += XML_RULES;
-                    if !sys.is_empty() { s += "\n\n"; s += &sys; }
+                    if !sys.is_empty() {
+                        s += "\n\n";
+                        s += &sys;
+                    }
                     s += "<|im_end|>\n";
                 } else if !sys.is_empty() {
                     s += &format!("<|im_start|>system\n{sys}<|im_end|>\n");
@@ -464,35 +724,69 @@ impl Template {
                         "user" => s += &format!("<|im_start|>user\n{c}<|im_end|>\n"),
                         "assistant" => {
                             let (r, c) = split_think(m, c);
-                            if preserve || i > lq { s += &format!("<|im_start|>assistant\n<think>\n{}\n</think>\n\n{c}", r.trim()); }
-                            else { s += &format!("<|im_start|>assistant\n{c}"); }
+                            if preserve || i > lq {
+                                s += &format!(
+                                    "<|im_start|>assistant\n<think>\n{}\n</think>\n\n{c}",
+                                    r.trim()
+                                );
+                            } else {
+                                s += &format!("<|im_start|>assistant\n{c}");
+                            }
                             for (k, call) in m.calls.iter().enumerate() {
-                                s += if k > 0 { "\n" } else if c.trim().is_empty() { "" } else { "\n\n" };
+                                s += if k > 0 {
+                                    "\n"
+                                } else if c.trim().is_empty() {
+                                    ""
+                                } else {
+                                    "\n\n"
+                                };
                                 s += &format!("<tool_call>\n<function={}>\n", call.name);
                                 if let Json::Obj(o) = &call.args {
-                                    for (k, v) in o { s += &format!("<parameter={k}>\n{}\n</parameter>\n", v.param()); }
+                                    for (k, v) in o {
+                                        s += &format!(
+                                            "<parameter={k}>\n{}\n</parameter>\n",
+                                            v.param()
+                                        );
+                                    }
                                 }
                                 s += "</function>\n</tool_call>";
                             }
                             s += "<|im_end|>\n";
                         }
                         "tool" => {
-                            if i > 0 && msgs[i - 1].role != "tool" { s += "<|im_start|>user"; }
+                            if i > 0 && msgs[i - 1].role != "tool" {
+                                s += "<|im_start|>user";
+                            }
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
                         }
-                        _ => {}  // later system messages are dropped
+                        _ => {} // later system messages are dropped
                     }
                 }
-                if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
+                if generate {
+                    s += if think {
+                        "<|im_start|>assistant\n<think>\n"
+                    } else {
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    };
+                }
             }
             Template::Json { reasoning } => {
-                let sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
+                let sys = msgs
+                    .first()
+                    .filter(|m| m.role == "system")
+                    .map(|m| m.content.as_str());
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n";
-                    if let Some(c) = sys { s += c; s += "\n\n"; }
+                    if let Some(c) = sys {
+                        s += c;
+                        s += "\n\n";
+                    }
                     s += JSON_HEAD;
-                    for t in tools { s += "\n"; s += &t.dump(); }
+                    for t in tools {
+                        s += "\n";
+                        s += &t.dump();
+                    }
                     s += JSON_TAIL;
                 } else if let Some(c) = sys {
                     s += &format!("<|im_start|>system\n{c}<|im_end|>\n");
@@ -504,27 +798,45 @@ impl Template {
                         "user" => s += &format!("<|im_start|>user\n{c}<|im_end|>\n"),
                         "system" if i > 0 => s += &format!("<|im_start|>system\n{c}<|im_end|>\n"),
                         "assistant" => {
-                            let (r, c) = if reasoning { split_think(m, c) } else { ("", c) };
+                            let (r, c) = if reasoning {
+                                split_think(m, c)
+                            } else {
+                                ("", c)
+                            };
                             if reasoning && i > lq && (i + 1 == msgs.len() || !r.is_empty()) {
-                                s += &format!("<|im_start|>assistant\n<think>\n{}\n</think>\n\n{}", r.trim_matches('\n'), c.trim_start_matches('\n'));
+                                s += &format!(
+                                    "<|im_start|>assistant\n<think>\n{}\n</think>\n\n{}",
+                                    r.trim_matches('\n'),
+                                    c.trim_start_matches('\n')
+                                );
                             } else {
                                 s += &format!("<|im_start|>assistant\n{c}");
                             }
                             for (k, call) in m.calls.iter().enumerate() {
-                                if k > 0 || !c.is_empty() { s += "\n"; }
-                                s += &format!("<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>", call.name, call.args.dump());
+                                if k > 0 || !c.is_empty() {
+                                    s += "\n";
+                                }
+                                s += &format!(
+                                    "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
+                                    call.name,
+                                    call.args.dump()
+                                );
                             }
                             s += "<|im_end|>\n";
                         }
                         "tool" => {
-                            if i == 0 || msgs[i - 1].role != "tool" { s += "<|im_start|>user"; }
+                            if i == 0 || msgs[i - 1].role != "tool" {
+                                s += "<|im_start|>user";
+                            }
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
                         }
                         _ => {}
                     }
                 }
-                if generate { s += "<|im_start|>assistant\n"; }
+                if generate {
+                    s += "<|im_start|>assistant\n";
+                }
             }
         }
         s
@@ -533,32 +845,63 @@ impl Template {
     /// The prompt that ends inside the last message when it is an assistant message without tool calls, so the
     /// model continues that reply (prefill, as llama.cpp's server and the Anthropic Messages API do). `None` when
     /// the last message is not one.
-    pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
-        msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
+    pub fn render_open(
+        &self,
+        msgs: &[Msg],
+        tools: &[Json],
+        think: bool,
+        preserve: bool,
+    ) -> Option<String> {
+        msgs.last()
+            .filter(|m| m.role == "assistant" && m.calls.is_empty())?;
         let s = self.render(msgs, tools, think, preserve, false);
-        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
+        let end = match self {
+            Template::Ds => "<｜end▁of▁sentence｜>",
+            Template::Flint => "",
+            _ => "<|im_end|>\n",
+        };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { if let Template::Ds = self { DS_CALLS } else { TAG } }
+    pub fn call_tag(&self) -> &'static str {
+        if let Template::Ds = self {
+            DS_CALLS
+        } else {
+            TAG
+        }
+    }
 
     /// Tool calls at the end of a reply: the text before them, and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
     // ponytail: a literal `<tool_call>` inside the thinking part makes the reply plain text; strip the think block
     // first if thinking with tools matters.
-    pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
-        if let Template::Ds = self { return ds_calls(text); }
-        if let Template::Flint = self { return flint_calls(text); }
+    pub fn parse_calls(
+        &self,
+        text: &str,
+        tools: &[Json],
+    ) -> Option<(String, Vec<(String, String)>)> {
+        if let Template::Ds = self {
+            return ds_calls(text);
+        }
+        if let Template::Flint = self {
+            return flint_calls(text);
+        }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
             rest = rest.trim_start();
-            if rest.is_empty() { break; }
+            if rest.is_empty() {
+                break;
+            }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self {
+                Template::Ds | Template::Flint => unreachable!(),
+                Template::Xml => xml_call(inner, tools)?,
+                Template::Json { .. } => json_call(inner)?,
+            });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -569,15 +912,30 @@ impl Template {
     // ponytail: rescans the whole reply each token (quadratic); fine for the size of a reply.
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        if matches!(self, Template::Ds | Template::Flint) { return out; }
-        let Some(start) = text.find(TAG) else { return out };
+        if matches!(self, Template::Ds | Template::Flint) {
+            return out;
+        }
+        let Some(start) = text.find(TAG) else {
+            return out;
+        };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
-                if let Template::Xml = self && let Some(c) = xml_partial(r, tools) { out.push(c); }
+                if let Template::Xml = self
+                    && let Some(c) = xml_partial(r, tools)
+                {
+                    out.push(c);
+                }
                 break;
             };
-            match if let Template::Xml = self { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
+            match if let Template::Xml = self {
+                xml_call(inner, tools)
+            } else {
+                json_call(inner)
+            } {
+                Some(c) => out.push(c),
+                None => break,
+            }
             rest = after;
         }
         out
@@ -596,19 +954,35 @@ fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
     loop {
         rest = rest.trim_start();
         if let Some(x) = rest.strip_prefix("</｜DSML｜ calls>") {
-            if !x.trim().is_empty() || calls.is_empty() { return None; }
+            if !x.trim().is_empty() || calls.is_empty() {
+                return None;
+            }
             break;
         }
-        let (name, mut r) = rest.strip_prefix("<｜DSML｜ invoke name=\"")?.split_once("\">")?;
+        let (name, mut r) = rest
+            .strip_prefix("<｜DSML｜ invoke name=\"")?
+            .split_once("\">")?;
         let mut args = Vec::new();
         loop {
             r = r.trim_start();
-            if let Some(x) = r.strip_prefix("</｜DSML｜ invoke>") { rest = x; break; }
-            let (head, x) = r.strip_prefix("<｜DSML｜ parameter name=\"")?.split_once("\">")?;
+            if let Some(x) = r.strip_prefix("</｜DSML｜ invoke>") {
+                rest = x;
+                break;
+            }
+            let (head, x) = r
+                .strip_prefix("<｜DSML｜ parameter name=\"")?
+                .split_once("\">")?;
             let (k, string) = head.split_once("\" string=\"")?;
             let (v, x) = x.split_once("</｜DSML｜ parameter>")?;
             r = x;
-            args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+            args.push((
+                k.to_string(),
+                if string == "true" {
+                    Json::Str(v.into())
+                } else {
+                    serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into()))
+                },
+            ));
         }
         calls.push((name.to_string(), Json::Obj(args).dump()));
     }
@@ -629,14 +1003,22 @@ fn json_call(inner: &str) -> Option<(String, String)> {
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
 /// says so, else JSON if it parses as JSON, else a string.
 fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
-    let (name, mut r) = inner.trim_start().strip_prefix("<function=")?.split_once('>')?;
-    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
+    let (name, mut r) = inner
+        .trim_start()
+        .strip_prefix("<function=")?
+        .split_once('>')?;
+    let props = tools
+        .iter()
+        .map(|t| t.get("function"))
+        .find(|f| f.get("name").as_str() == Some(name))
         .map_or(&NULL, |f| f.get("parameters").get("properties"));
     let mut args = Vec::new();
     loop {
         r = r.trim_start();
         if let Some(x) = r.strip_prefix("</function>") {
-            if !x.trim().is_empty() { return None; }
+            if !x.trim().is_empty() {
+                return None;
+            }
             break;
         }
         let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
@@ -651,17 +1033,38 @@ fn xml_value(v: &str, prop: &Json) -> Json {
     let v = v.strip_prefix('\n').unwrap_or(v);
     let v = v.strip_suffix('\n').unwrap_or(v);
     // The template prints earlier calls' booleans and null in Python spelling, and the model copies it.
-    let py = |v: &str| match v.trim() { "True" => Some(Json::Bool(true)), "False" => Some(Json::Bool(false)), "None" => Some(Json::Null), _ => None };
-    if prop.get("type").as_str() == Some("string") { Json::Str(v.into()) } else { serde_json::from_str(v).ok().or_else(|| py(v)).unwrap_or_else(|| Json::Str(v.into())) }
+    let py = |v: &str| match v.trim() {
+        "True" => Some(Json::Bool(true)),
+        "False" => Some(Json::Bool(false)),
+        "None" => Some(Json::Null),
+        _ => None,
+    };
+    if prop.get("type").as_str() == Some("string") {
+        Json::Str(v.into())
+    } else {
+        serde_json::from_str(v)
+            .ok()
+            .or_else(|| py(v))
+            .unwrap_or_else(|| Json::Str(v.into()))
+    }
 }
 
 /// The open call of `partial_calls`: `r` is the text after its `<tool_call>`.
 fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
     let (name, mut r) = r.trim_start().strip_prefix("<function=")?.split_once('>')?;
-    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
+    let props = tools
+        .iter()
+        .map(|t| t.get("function"))
+        .find(|f| f.get("name").as_str() == Some(name))?
+        .get("parameters")
+        .get("properties");
     let key = |k: &str| serde_json::to_string(k).unwrap();
     let mut s = String::from("{");
-    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
+    while let Some((k, x)) = r
+        .trim_start()
+        .strip_prefix("<parameter=")
+        .and_then(|x| x.split_once('>'))
+    {
         let sep = if s.len() > 1 { ", " } else { "" };
         if let Some((v, x)) = x.split_once("</parameter>") {
             s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
@@ -672,7 +1075,10 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
             // The value so far, less a tail that could still be the `\n</parameter>` that ends it.
             let v = x.strip_prefix('\n').unwrap_or(x);
             let end = "\n</parameter>";
-            let hold = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])).unwrap_or(0);
+            let hold = (1..=end.len().min(v.len()))
+                .rev()
+                .find(|&n| v.ends_with(&end[..n]))
+                .unwrap_or(0);
             let q = key(&v[..v.len() - hold]);
             s += &format!("{sep}{}: {}", key(k), &q[..q.len() - 1]);
         }
@@ -684,53 +1090,103 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
-pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, pub stopped: bool }
+pub struct Hold {
+    pub text: String,
+    sent: usize,
+    held: bool,
+    no_tag: bool,
+    tag: &'static str,
+    stops: Vec<String>,
+    pub stopped: bool,
+}
 
 impl Hold {
-    pub fn new(tag: bool, stops: Vec<String>) -> Hold { Hold { no_tag: !tag, stops, ..Hold::default() } }
+    pub fn new(tag: bool, stops: Vec<String>) -> Hold {
+        Hold {
+            no_tag: !tag,
+            stops,
+            ..Hold::default()
+        }
+    }
     /// Holds back from `tag` instead of `<tool_call>` (the DeepSeek call block).
-    pub fn tagged(mut self, tag: &'static str) -> Hold { self.tag = tag; self }
+    pub fn tagged(mut self, tag: &'static str) -> Hold {
+        self.tag = tag;
+        self
+    }
     /// Adds a piece of the reply; returns the text that is safe to send now.
     pub fn push(&mut self, piece: &str) -> &str {
         let from = self.sent;
-        if self.stopped { return ""; }
+        if self.stopped {
+            return "";
+        }
         self.text += piece;
         // A stop string starts in the unsent text: a tail that could start one is never sent.
-        if let Some(p) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
+        if let Some(p) = self
+            .stops
+            .iter()
+            .filter_map(|s| self.text[from..].find(s.as_str()))
+            .min()
+        {
             self.text.truncate(from + p);
             self.stopped = true;
         }
         if !self.held {
             self.sent = match self.text[from..].find(self.tag()).filter(|_| !self.no_tag) {
-                Some(p) => { self.held = true; from + p }
+                Some(p) => {
+                    self.held = true;
+                    from + p
+                }
                 None if self.stopped => self.text.len(),
                 None => (self.text.len() - self.tail()).max(from),
             };
         }
         &self.text[from..self.sent]
     }
-    fn tag(&self) -> &'static str { if self.tag.is_empty() { TAG } else { self.tag } }
+    fn tag(&self) -> &'static str {
+        if self.tag.is_empty() { TAG } else { self.tag }
+    }
     /// The longest end of the text that could be the start of the tag or of a stop string.
     fn tail(&self) -> usize {
-        (!self.no_tag).then_some(self.tag()).into_iter().chain(self.stops.iter().map(String::as_str))
+        (!self.no_tag)
+            .then_some(self.tag())
+            .into_iter()
+            .chain(self.stops.iter().map(String::as_str))
             .flat_map(|s| s.char_indices().skip(1).map(move |(k, _)| &s[..k]))
-            .filter(|p| self.text.ends_with(p)).map(str::len).max().unwrap_or(0)
+            .filter(|p| self.text.ends_with(p))
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
     }
     /// The text not sent yet.
-    pub fn rest(&self) -> &str { &self.text[self.sent..] }
+    pub fn rest(&self) -> &str {
+        &self.text[self.sent..]
+    }
 }
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, buf: String }
+pub struct Think {
+    open: bool,
+    lead: bool,
+    buf: String,
+}
 
 impl Think {
     const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, buf: String::new() } }
+    pub fn new(open: bool) -> Think {
+        Think {
+            open,
+            lead: false,
+            buf: String::new(),
+        }
+    }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
         self.buf += piece;
-        if !self.open { let b = std::mem::take(&mut self.buf); return (String::new(), self.answer(b)); }
+        if !self.open {
+            let b = std::mem::take(&mut self.buf);
+            return (String::new(), self.answer(b));
+        }
         if let Some(p) = self.buf.find(Self::TAG) {
             self.open = false;
             self.lead = true;
@@ -740,7 +1196,10 @@ impl Think {
             let a = self.answer(rest);
             return (r, a);
         }
-        let keep = (1..Self::TAG.len()).rev().find(|&k| self.buf.ends_with(&Self::TAG[..k])).unwrap_or(0);
+        let keep = (1..Self::TAG.len())
+            .rev()
+            .find(|&k| self.buf.ends_with(&Self::TAG[..k]))
+            .unwrap_or(0);
         let cut = self.buf.len() - keep;
         let r = self.buf[..cut].to_string();
         self.buf.drain(..cut);
@@ -748,7 +1207,9 @@ impl Think {
     }
     /// The answer without the blank lines after `</think>`.
     fn answer(&mut self, a: String) -> String {
-        if !self.lead { return a; }
+        if !self.lead {
+            return a;
+        }
         let t = a.trim_start_matches('\n');
         self.lead = t.is_empty();
         t.to_string()
@@ -756,7 +1217,11 @@ impl Think {
     /// What is still held when the reply ends.
     pub fn finish(&mut self) -> (String, String) {
         let b = std::mem::take(&mut self.buf);
-        if self.open { (b, String::new()) } else { (String::new(), self.answer(b)) }
+        if self.open {
+            (b, String::new())
+        } else {
+            (String::new(), self.answer(b))
+        }
     }
 }
 
@@ -766,7 +1231,12 @@ mod think_tests {
     /// Issue 136: a `developer` message is a `system` message; a role no template knows is still refused.
     #[test]
     fn developer_role_is_system() {
-        let m = |r: &str| Msg::from_json(&serde_json::from_str::<Json>(&format!(r#"{{"role":"{r}","content":"be brief"}}"#)).unwrap());
+        let m = |r: &str| {
+            Msg::from_json(
+                &serde_json::from_str::<Json>(&format!(r#"{{"role":"{r}","content":"be brief"}}"#))
+                    .unwrap(),
+            )
+        };
         assert_eq!(m("developer").unwrap().role, "system");
         assert!(m("narrator").is_err());
     }
@@ -774,36 +1244,65 @@ mod think_tests {
     /// and a long string parameter streams before its call ends.
     #[test]
     fn partial_calls_are_prefixes() {
-        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"write","parameters":{"properties":
-            {"path":{"type":"string"},"n":{"type":"integer"},"content":{"type":"string"}}}}}]"#).unwrap();
+        let tools: Vec<Json> = serde_json::from_str(
+            r#"[{"type":"function","function":{"name":"write","parameters":{"properties":
+            {"path":{"type":"string"},"n":{"type":"integer"},"content":{"type":"string"}}}}}]"#,
+        )
+        .unwrap();
         let text = "Ok.\n<tool_call>\n<function=write>\n<parameter=path>\na \"b\".rs\n</parameter>\n<parameter=n>\n3\n</parameter>\n\
             <parameter=content>\nfn main() {\n\tprintln!(\"é\");\n}\n\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n\
             <function=write>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>";
         let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
         let mut grew = false;
         for (p, _) in text.char_indices() {
-            for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+            for (k, (f, a)) in Template::Xml
+                .partial_calls(&text[..p], &tools)
+                .iter()
+                .enumerate()
+            {
                 assert_eq!(f, &done[k].0);
-                assert!(done[k].1.starts_with(a.as_str()), "at {p}: {a:?} vs {:?}", done[k].1);
+                assert!(
+                    done[k].1.starts_with(a.as_str()),
+                    "at {p}: {a:?} vs {:?}",
+                    done[k].1
+                );
                 grew |= k == 0 && a.contains("println");
             }
         }
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
-        assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+        assert!(
+            Template::Xml
+                .partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools)
+                .is_empty()
+        );
     }
     #[test]
     fn image_source_must_be_a_url() {
-        let req = |url: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes());
+        let req = |url: &str| {
+            crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes())
+        };
         assert!(req("/etc/hostname").is_err());
-        assert_eq!(req("data:image/png;base64,AA==").unwrap().messages[0].images.len(), 1);
+        assert_eq!(
+            req("data:image/png;base64,AA==").unwrap().messages[0]
+                .images
+                .len(),
+            1
+        );
     }
     #[test]
     fn splits_across_tokens() {
         let mut t = Think::new(true);
-        let mut r = String::new(); let mut a = String::new();
-        for p in ["hm", " ok\n</th", "ink>", "\n\nHi", "!"] { let (x, y) = t.feed(p); r += &x; a += &y; }
-        let (x, y) = t.finish(); r += &x; a += &y;
+        let mut r = String::new();
+        let mut a = String::new();
+        for p in ["hm", " ok\n</th", "ink>", "\n\nHi", "!"] {
+            let (x, y) = t.feed(p);
+            r += &x;
+            a += &y;
+        }
+        let (x, y) = t.finish();
+        r += &x;
+        a += &y;
         assert_eq!((r.trim_end(), a.as_str()), ("hm ok", "Hi!"));
     }
 }
@@ -816,32 +1315,69 @@ mod ds_tests {
     fn deepseek_plain_chat() {
         let t = Template::Ds;
         let u = [Msg::new("user", "Hi")];
-        assert_eq!(t.render(&u, &[], true, false, true), "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>");
-        assert_eq!(t.render(&u, &[], false, false, true), "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>");
-        let m = [Msg::new("system", "Be brief."), Msg::new("user", "Hi"), Msg::new("assistant", "Hello."), Msg::new("user", "Bye")];
-        assert_eq!(t.render(&m, &[], false, false, true), "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜></think>");
+        assert_eq!(
+            t.render(&u, &[], true, false, true),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+        );
+        assert_eq!(
+            t.render(&u, &[], false, false, true),
+            "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>"
+        );
+        let m = [
+            Msg::new("system", "Be brief."),
+            Msg::new("user", "Hi"),
+            Msg::new("assistant", "Hello."),
+            Msg::new("user", "Bye"),
+        ];
+        assert_eq!(
+            t.render(&m, &[], false, false, true),
+            "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜></think>"
+        );
         let mut a = Msg::new("assistant", "Hello.");
         a.reasoning = Some("greet".into());
-        let m = [Msg::new("system", "Be brief."), Msg::new("user", "Hi"), a, Msg::new("user", "Bye")];
-        assert_eq!(t.render(&m, &[], true, false, true), "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>");
+        let m = [
+            Msg::new("system", "Be brief."),
+            Msg::new("user", "Hi"),
+            a,
+            Msg::new("user", "Bye"),
+        ];
+        assert_eq!(
+            t.render(&m, &[], true, false, true),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+        );
         // llama-server /apply-template default (reasoning of earlier turns kept): checked against build b12116.
         let mut r = Msg::new("assistant", "Hello!");
         r.reasoning = Some("greet".into());
         let m = [Msg::new("user", "Hi"), r, Msg::new("user", "Bye")];
-        assert_eq!(t.render(&m, &[], true, true, true), "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>greet</think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>");
-        let m = [Msg::new("system", "Be brief."), Msg::new("user", "Hi"), Msg::new("assistant", "Hello!"), Msg::new("user", "Bye")];
-        assert_eq!(t.render(&m, &[], true, true, true), "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜><think></think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>");
+        assert_eq!(
+            t.render(&m, &[], true, true, true),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>greet</think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+        );
+        let m = [
+            Msg::new("system", "Be brief."),
+            Msg::new("user", "Hi"),
+            Msg::new("assistant", "Hello!"),
+            Msg::new("user", "Bye"),
+        ];
+        assert_eq!(
+            t.render(&m, &[], true, true, true),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜><think></think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+        );
     }
 
     #[test]
     fn deepseek_tools() {
         // tools/deepseek_ref/render_tools.py renders the model's template with jinja2.
-        let j: Json = serde_json::from_str(include_str!("../tools/deepseek_ref/tpl_tools.json")).unwrap();
+        let j: Json =
+            serde_json::from_str(include_str!("../tools/deepseek_ref/tpl_tools.json")).unwrap();
         let Json::Arr(cases) = j else { panic!() };
         for c in &cases {
             let q = crate::serve::chat_request(c.get("req").dump().as_bytes()).unwrap();
             let think = matches!(c.get("think"), Json::Bool(true));
-            assert_eq!(Template::Ds.render(&q.messages, &q.tools, think, true, true), c.get("prompt").as_str().unwrap());
+            assert_eq!(
+                Template::Ds.render(&q.messages, &q.tools, think, true, true),
+                c.get("prompt").as_str().unwrap()
+            );
         }
     }
 
@@ -850,9 +1386,19 @@ mod ds_tests {
         let t = "<think>a <｜DSML｜ calls> b</think>ok\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         let (txt, c) = Template::Ds.parse_calls(t, &[]).unwrap();
         assert_eq!(txt, "<think>a <｜DSML｜ calls> b</think>ok");
-        assert_eq!(c, vec![("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string()), ("g".to_string(), "{}".to_string())]);
+        assert_eq!(
+            c,
+            vec![
+                ("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string()),
+                ("g".to_string(), "{}".to_string())
+            ]
+        );
         assert!(Template::Ds.parse_calls("plain", &[]).is_none());
-        assert!(Template::Ds.parse_calls("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">", &[]).is_none());
+        assert!(
+            Template::Ds
+                .parse_calls("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">", &[])
+                .is_none()
+        );
     }
 }
 
@@ -864,12 +1410,21 @@ mod flint_tests {
     #[test]
     fn flint_plain_chat() {
         let t = Template::Flint;
-        let m = [Msg::new("system", "You are helpful."), Msg::new("user", "Hi <|user|>")];
-        assert_eq!(t.render(&m, &[], false, false, true), "<|system|>You are helpful.<|user|>Hi &lt;|user|&gt;<|assistant|>");
+        let m = [
+            Msg::new("system", "You are helpful."),
+            Msg::new("user", "Hi <|user|>"),
+        ];
+        assert_eq!(
+            t.render(&m, &[], false, false, true),
+            "<|system|>You are helpful.<|user|>Hi &lt;|user|&gt;<|assistant|>"
+        );
         let mut a = Msg::new("assistant", "Hello");
         a.reasoning = Some("think".into());
         let m = [Msg::new("user", "Hi"), a, Msg::new("user", "Bye")];
-        assert_eq!(t.render(&m, &[], false, false, true), "<|user|>Hi<|assistant|> thinkingthink</think>Hello<|user|>Bye<|assistant|>");
+        assert_eq!(
+            t.render(&m, &[], false, false, true),
+            "<|user|>Hi<|assistant|> thinkingthink</think>Hello<|user|>Bye<|assistant|>"
+        );
     }
 
     #[test]
@@ -878,14 +1433,19 @@ mod flint_tests {
             r#"{"name":"calc","description":"do math","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}"#,
         ).unwrap();
         let m = [Msg::new("user", "What is 2+2?")];
-        assert_eq!(Template::Flint.render(&m, &[tool], false, false, true),
-            "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>{\"name\": \"calc\", \"description\": \"do math\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}}}}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call><|user|>What is 2+2?<|assistant|>");
+        assert_eq!(
+            Template::Flint.render(&m, &[tool], false, false, true),
+            "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>{\"name\": \"calc\", \"description\": \"do math\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}}}}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call><|user|>What is 2+2?<|assistant|>"
+        );
     }
 
     #[test]
     fn flint_parses_calls() {
         let t = "Hel<tool_call>calc<arg_key>x</arg_key><arg_value>2</arg_value></tool_call>";
-        assert_eq!(Template::Flint.parse_calls(t, &[]).unwrap(), ("Hel".into(), vec![("calc".into(), r#"{"x":2}"#.into())]));
+        assert_eq!(
+            Template::Flint.parse_calls(t, &[]).unwrap(),
+            ("Hel".into(), vec![("calc".into(), r#"{"x":2}"#.into())])
+        );
         assert_eq!(Template::Flint.parse_calls("plain", &[]), None);
     }
 }

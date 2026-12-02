@@ -5,7 +5,10 @@
 //! The prompt runs layer by layer over a chunk of tokens: one GPU GEMM per dense matrix and per routed expert.
 //! ponytail: the attention scores run on the CPU. Move them to the GPU when a long prompt waits on them.
 use super::Inkling2Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
+use crate::deepseek::mat::{
+    Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many,
+    matvec_rows_sets, situ_chunk, situ_experts,
+};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
 use crate::quant::GgmlType;
@@ -119,20 +122,42 @@ pub struct Inkling2Model<'a> {
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
 /// for the router's input.
-const PROF: [&str; 8] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits"];
+const PROF: [&str; 8] = [
+    "mix",
+    "proj",
+    "scores",
+    "out-proj",
+    "route",
+    "experts-gpu",
+    "experts-cpu",
+    "logits",
+];
 
 /// A tensor read from the mapped file only: never uploaded.
 fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
-    let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+    let t = g
+        .tensors
+        .get(name)
+        .with_context(|| format!("missing tensor {name}"))?;
     let rows = t.dims[1..].iter().product::<u64>() as usize;
-    Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows, cols: t.dims[0] as usize, cpu: false, gpu: None, scale: 1.0 })
+    Ok(Mat {
+        data: g.bytes(t),
+        ty: GgmlType::from_u32(t.ty)?,
+        rows,
+        cols: t.dims[0] as usize,
+        cpu: false,
+        gpu: None,
+        scale: 1.0,
+    })
 }
 
 /// A small tensor as f32, row-major (`dims[0]` is the row width).
 fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let m = host_mat(g, name)?;
     let mut v = vec![0f32; m.rows * m.cols];
-    for (r, row) in v.chunks_exact_mut(m.cols).enumerate() { m.row_into(r, row); }
+    for (r, row) in v.chunks_exact_mut(m.cols).enumerate() {
+        m.row_into(r, row);
+    }
     Ok(v)
 }
 
@@ -148,7 +173,15 @@ fn exp(x: f32) -> f32 {
     let k = (x * std::f32::consts::LOG2_E).round_ties_even();
     let r = k.mul_add(2.121_944_4e-4, k.mul_add(-0.693_359_375, x));
     let mut p = 1.987_569_1e-4f32;
-    for c in [1.398_2e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5] { p = p.mul_add(r, c); }
+    for c in [
+        1.398_2e-3,
+        8.333_452e-3,
+        4.166_579_6e-2,
+        1.666_666_5e-1,
+        0.5,
+    ] {
+        p = p.mul_add(r, c);
+    }
     ((p * r).mul_add(r, r) + 1.0) * f32::from_bits(((k as i32 + 127) as u32) << 23)
 }
 
@@ -162,11 +195,15 @@ fn tanh(x: f32) -> f32 {
 /// Scale each row of width `w` down to an L2 norm of at most `thr`, after the optional per-channel scale.
 fn clip(x: &mut [f32], scale: Option<&[f32]>, thr: f32, w: usize) {
     if let Some(s) = scale {
-        for (x, s) in x.iter_mut().zip(s) { *x *= s; }
+        for (x, s) in x.iter_mut().zip(s) {
+            *x *= s;
+        }
     }
     for row in x.chunks_exact_mut(w) {
         let f = (thr / (dot(row, row).sqrt() + 1e-6)).clamp(0.0, 1.0);
-        for v in row { *v *= f; }
+        for v in row {
+            *v *= f;
+        }
     }
 }
 
@@ -174,20 +211,30 @@ fn clip(x: &mut [f32], scale: Option<&[f32]>, thr: f32, w: usize) {
 /// the earlier block outputs (the newest first, as llama.cpp stacks them) and the current stream.
 fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32]) -> Vec<f32> {
     let n = cur.len();
-    let states: Vec<Vec<f32>> = blocks.iter().rev().map(|b| b.as_slice()).chain([cur]).map(|s| {
-        let mut o = vec![0f32; n];
-        rms_norm(s, MIX_EPS, &mut o);
-        o
-    }).collect();
+    let states: Vec<Vec<f32>> = blocks
+        .iter()
+        .rev()
+        .map(|b| b.as_slice())
+        .chain([cur])
+        .map(|s| {
+            let mut o = vec![0f32; n];
+            rms_norm(s, MIX_EPS, &mut o);
+            o
+        })
+        .collect();
     let scale = 1.0 / (n as f32).sqrt();
     let mut out = vec![0f32; query.len()];
     for (q, o) in query.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
         let mut sc: Vec<f32> = states.iter().map(|s| dot(s, q) * scale).collect();
         let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        for s in sc.iter_mut() { *s = (*s - mx).exp(); }
+        for s in sc.iter_mut() {
+            *s = (*s - mx).exp();
+        }
         let z: f32 = sc.iter().sum();
         for (s, p) in states.iter().zip(&sc) {
-            for (o, s) in o.iter_mut().zip(s) { *o += p / z * s; }
+            for (o, s) in o.iter_mut().zip(s) {
+                *o += p / z * s;
+            }
         }
     }
     out
@@ -195,19 +242,41 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32]) -> Vec<f32> {
 
 /// Causal short convolution with a residual. `hist` holds the last `n_conv - 1` inputs and is advanced by `cur`.
 /// `taps` (`[head][lag]`, lag 0 is the current input) adds input-dependent taps shared by the channels of a head.
-fn convolve(cur: &[f32], w: &[f32], taps: Option<&[f32]>, hist: &mut Vec<f32>, n_conv: usize) -> Vec<f32> {
+fn convolve(
+    cur: &[f32],
+    w: &[f32],
+    taps: Option<&[f32]>,
+    hist: &mut Vec<f32>,
+    n_conv: usize,
+) -> Vec<f32> {
     let n = cur.len();
     hist.resize((n_conv - 1) * n, 0.0);
-    let x = |k: usize, c: usize| if k + 1 < n_conv { hist[k * n + c] } else { cur[c] };
-    let per = taps.map_or(n, |t| n / (t.len() / n_conv));
-    let s = 1.0 / ((if taps.is_some() { 2 * n_conv + 1 } else { n_conv + 1 }) as f32).sqrt();
-    let out = (0..n).map(|c| {
-        let mut o: f32 = (0..n_conv).map(|k| x(k, c) * w[c * n_conv + k]).sum();
-        if let Some(t) = taps {
-            for lag in 0..n_conv { o += x(n_conv - 1 - lag, c) * t[c / per * n_conv + lag]; }
+    let x = |k: usize, c: usize| {
+        if k + 1 < n_conv {
+            hist[k * n + c]
+        } else {
+            cur[c]
         }
-        (cur[c] + o) * s
-    }).collect();
+    };
+    let per = taps.map_or(n, |t| n / (t.len() / n_conv));
+    let s = 1.0
+        / ((if taps.is_some() {
+            2 * n_conv + 1
+        } else {
+            n_conv + 1
+        }) as f32)
+            .sqrt();
+    let out = (0..n)
+        .map(|c| {
+            let mut o: f32 = (0..n_conv).map(|k| x(k, c) * w[c * n_conv + k]).sum();
+            if let Some(t) = taps {
+                for lag in 0..n_conv {
+                    o += x(n_conv - 1 - lag, c) * t[c / per * n_conv + lag];
+                }
+            }
+            (cur[c] + o) * s
+        })
+        .collect();
     hist.copy_within(n.., 0);
     hist[(n_conv - 2) * n..].copy_from_slice(cur);
     out
@@ -215,15 +284,34 @@ fn convolve(cur: &[f32], w: &[f32], taps: Option<&[f32]>, hist: &mut Vec<f32>, n
 
 /// `convolve` of a chunk of tokens at once: token t reads the inputs of the tokens before it, those of the chunk
 /// and (in `hist`) those before the chunk.
-fn convolve_rows(rows: &[&[f32]], w: &[f32], taps: Option<&[&[f32]]>, hist: &mut Vec<f32>, n_conv: usize) -> Vec<Vec<f32>> {
-    if let [row] = rows { return vec![convolve(row, w, taps.map(|t| t[0]), hist, n_conv)]; }
+fn convolve_rows(
+    rows: &[&[f32]],
+    w: &[f32],
+    taps: Option<&[&[f32]]>,
+    hist: &mut Vec<f32>,
+    n_conv: usize,
+) -> Vec<Vec<f32>> {
+    if let [row] = rows {
+        return vec![convolve(row, w, taps.map(|t| t[0]), hist, n_conv)];
+    }
     let n = rows[0].len();
     hist.resize((n_conv - 1) * n, 0.0);
     let mut all = std::mem::take(hist);
-    for r in rows { all.extend_from_slice(r); }
-    let out = (0..rows.len()).into_par_iter().map(|t| {
-        convolve(rows[t], w, taps.map(|x| x[t]), &mut all[t * n..(t + n_conv - 1) * n].to_vec(), n_conv)
-    }).collect();
+    for r in rows {
+        all.extend_from_slice(r);
+    }
+    let out = (0..rows.len())
+        .into_par_iter()
+        .map(|t| {
+            convolve(
+                rows[t],
+                w,
+                taps.map(|x| x[t]),
+                &mut all[t * n..(t + n_conv - 1) * n].to_vec(),
+                n_conv,
+            )
+        })
+        .collect();
     *hist = all[rows.len() * n..].to_vec();
     out
 }
@@ -255,7 +343,9 @@ pub(crate) fn dots_h(p: &mut [f32], scale: f32, w: &[f16], x: &[f32], n: usize) 
         }
     }
     for (a, w) in w.chunks_exact(hd).enumerate() {
-        for (j, x) in x.chunks_exact(hd).enumerate() { p[j * n + a] += scale * dot_h(w, x); }
+        for (j, x) in x.chunks_exact(hd).enumerate() {
+            p[j * n + a] += scale * dot_h(w, x);
+        }
     }
 }
 
@@ -270,11 +360,24 @@ fn dots_k<const K: usize>(p: &mut [f32], scale: f32, w: &[f16], x: &[f32], n: us
             let mut acc = [[_mm256_setzero_ps(); 4]; K];
             for c in (0..hd).step_by(32) {
                 for b in 0..4 {
-                    let k = _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(a * hd + c + 8 * b).cast()));
-                    for j in 0..K { acc[j][b] = _mm256_fmadd_ps(k, _mm256_loadu_ps(x.as_ptr().add(j * hd + c + 8 * b)), acc[j][b]); }
+                    let k =
+                        _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(a * hd + c + 8 * b).cast()));
+                    for j in 0..K {
+                        acc[j][b] = _mm256_fmadd_ps(
+                            k,
+                            _mm256_loadu_ps(x.as_ptr().add(j * hd + c + 8 * b)),
+                            acc[j][b],
+                        );
+                    }
                 }
             }
-            for j in 0..K { p[j * n + a] += scale * hsum(_mm256_add_ps(_mm256_add_ps(acc[j][0], acc[j][1]), _mm256_add_ps(acc[j][2], acc[j][3]))); }
+            for j in 0..K {
+                p[j * n + a] += scale
+                    * hsum(_mm256_add_ps(
+                        _mm256_add_ps(acc[j][0], acc[j][1]),
+                        _mm256_add_ps(acc[j][2], acc[j][3]),
+                    ));
+            }
         }
     }
 }
@@ -286,16 +389,32 @@ pub(crate) fn dot_h(w: &[f16], x: &[f32]) -> f32 {
     {
         use std::arch::x86_64::*;
         let (cw, cx) = (w.chunks_exact(32), x.chunks_exact(32));
-        let tail: f32 = cw.remainder().iter().zip(cx.remainder()).map(|(w, x)| w.to_f32() * x).sum();
+        let tail: f32 = cw
+            .remainder()
+            .iter()
+            .zip(cx.remainder())
+            .map(|(w, x)| w.to_f32() * x)
+            .sum();
         // Four sums: one would wait on its own multiply-add.
         let mut acc = [unsafe { _mm256_setzero_ps() }; 4];
         for (w, x) in cw.zip(cx) {
             for i in 0..4 {
                 // SAFETY: both chunks hold 32 values, and the features are those of the build.
-                acc[i] = unsafe { _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(8 * i).cast())), _mm256_loadu_ps(x.as_ptr().add(8 * i)), acc[i]) };
+                acc[i] = unsafe {
+                    _mm256_fmadd_ps(
+                        _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(8 * i).cast())),
+                        _mm256_loadu_ps(x.as_ptr().add(8 * i)),
+                        acc[i],
+                    )
+                };
             }
         }
-        let s: [f32; 8] = unsafe { std::mem::transmute(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]))) };
+        let s: [f32; 8] = unsafe {
+            std::mem::transmute(_mm256_add_ps(
+                _mm256_add_ps(acc[0], acc[1]),
+                _mm256_add_ps(acc[2], acc[3]),
+            ))
+        };
         s.iter().sum::<f32>() + tail
     }
     #[cfg(not(all(target_feature = "f16c", target_feature = "fma")))]
@@ -311,13 +430,26 @@ fn axpy_h(o: &mut [f32], p: f32, w: &[f16]) {
         let tail = cw.remainder();
         for (o, w) in co.zip(cw) {
             // SAFETY: both chunks hold 8 values, and the features are those of the build.
-            unsafe { _mm256_storeu_ps(o.as_mut_ptr(), _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().cast())), _mm256_set1_ps(p), _mm256_loadu_ps(o.as_ptr()))) };
+            unsafe {
+                _mm256_storeu_ps(
+                    o.as_mut_ptr(),
+                    _mm256_fmadd_ps(
+                        _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().cast())),
+                        _mm256_set1_ps(p),
+                        _mm256_loadu_ps(o.as_ptr()),
+                    ),
+                )
+            };
         }
         let at = o.len() - tail.len();
-        for (o, w) in o[at..].iter_mut().zip(tail) { *o += p * w.to_f32(); }
+        for (o, w) in o[at..].iter_mut().zip(tail) {
+            *o += p * w.to_f32();
+        }
     }
     #[cfg(not(all(target_feature = "f16c", target_feature = "fma")))]
-    for (o, w) in o.iter_mut().zip(w) { *o += p * w.to_f32(); }
+    for (o, w) in o.iter_mut().zip(w) {
+        *o += p * w.to_f32();
+    }
 }
 
 /// Row j of `o` += the sum over the `n` f16 rows of `w` of `p[j * n + row]` times that row. One to three rows of
@@ -334,7 +466,9 @@ pub(crate) fn mix_h(o: &mut [f32], p: &[f32], w: &[f16], n: usize) {
         }
     }
     for (a, w) in w.chunks_exact(hd).enumerate() {
-        for (j, o) in o.chunks_exact_mut(hd).enumerate() { axpy_h(o, p[j * n + a], w); }
+        for (j, o) in o.chunks_exact_mut(hd).enumerate() {
+            axpy_h(o, p[j * n + a], w);
+        }
     }
 }
 
@@ -347,15 +481,26 @@ fn mix_k<const K: usize>(o: &mut [f32], p: &[f32], w: &[f16], n: usize) {
     for c in (0..hd).step_by(32) {
         unsafe {
             let mut acc = [[_mm256_setzero_ps(); 4]; K];
-            for j in 0..K { for b in 0..4 { acc[j][b] = _mm256_loadu_ps(o.as_ptr().add(j * hd + c + 8 * b)); } }
+            for j in 0..K {
+                for b in 0..4 {
+                    acc[j][b] = _mm256_loadu_ps(o.as_ptr().add(j * hd + c + 8 * b));
+                }
+            }
             for a in 0..n {
                 let pj: [__m256; K] = std::array::from_fn(|j| _mm256_broadcast_ss(&p[j * n + a]));
                 for b in 0..4 {
-                    let v = _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(a * hd + c + 8 * b).cast()));
-                    for j in 0..K { acc[j][b] = _mm256_fmadd_ps(v, pj[j], acc[j][b]); }
+                    let v =
+                        _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(a * hd + c + 8 * b).cast()));
+                    for j in 0..K {
+                        acc[j][b] = _mm256_fmadd_ps(v, pj[j], acc[j][b]);
+                    }
                 }
             }
-            for j in 0..K { for b in 0..4 { _mm256_storeu_ps(o.as_mut_ptr().add(j * hd + c + 8 * b), acc[j][b]); } }
+            for j in 0..K {
+                for b in 0..4 {
+                    _mm256_storeu_ps(o.as_mut_ptr().add(j * hd + c + 8 * b), acc[j][b]);
+                }
+            }
         }
     }
 }
@@ -366,20 +511,31 @@ fn mix_k<const K: usize>(o: &mut [f32], p: &[f32], w: &[f16], n: usize) {
 fn control(jobs: &[(&[f32], &[f32])], lp: &Loop, c: usize) -> Vec<Vec<f32>> {
     let n = jobs[0].0.len();
     let rank = lp.down[c].len() / (2 * n);
-    jobs.par_chunks(3).flat_map_iter(|js| {
-        let mut cat = vec![0f32; js.len() * 2 * n];
-        for (cat, &(cur, msg)) in cat.chunks_exact_mut(2 * n).zip(js) {
-            rms_norm(cur, MIX_EPS, &mut cat[..n]);
-            rms_norm(msg, MIX_EPS, &mut cat[n..]);
-        }
-        let (mut gate, mut g, mut f) = (vec![0f32; js.len() * rank], vec![0f32; js.len() * n], vec![0f32; js.len() * n]);
-        dots_h(&mut gate, 1.0, &lp.down[c], &cat, rank);
-        mix_h(&mut g, &gate, &lp.gain[c], rank);
-        mix_h(&mut f, &gate, &lp.forget[c], rank);
-        js.iter().zip(g.chunks_exact(n).zip(f.chunks_exact(n))).map(|(&(cur, msg), (g, f))| {
-            (0..n).map(|i| cur[i] - tanh(f[i]) * cur[i] + tanh(g[i]) * msg[i]).collect::<Vec<f32>>()
-        }).collect::<Vec<_>>()
-    }).collect()
+    jobs.par_chunks(3)
+        .flat_map_iter(|js| {
+            let mut cat = vec![0f32; js.len() * 2 * n];
+            for (cat, &(cur, msg)) in cat.chunks_exact_mut(2 * n).zip(js) {
+                rms_norm(cur, MIX_EPS, &mut cat[..n]);
+                rms_norm(msg, MIX_EPS, &mut cat[n..]);
+            }
+            let (mut gate, mut g, mut f) = (
+                vec![0f32; js.len() * rank],
+                vec![0f32; js.len() * n],
+                vec![0f32; js.len() * n],
+            );
+            dots_h(&mut gate, 1.0, &lp.down[c], &cat, rank);
+            mix_h(&mut g, &gate, &lp.gain[c], rank);
+            mix_h(&mut f, &gate, &lp.forget[c], rank);
+            js.iter()
+                .zip(g.chunks_exact(n).zip(f.chunks_exact(n)))
+                .map(|(&(cur, msg), (g, f))| {
+                    (0..n)
+                        .map(|i| cur[i] - tanh(f[i]) * cur[i] + tanh(g[i]) * msg[i])
+                        .collect::<Vec<f32>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb) on one output of the fused gate_up matrix
@@ -398,12 +554,23 @@ fn situ(y: &[f32], s: f32, cfg: &Inkling2Config) -> Vec<f32> {
 /// The experts of one token and their weights: sigmoid router, the selection bias only picks the experts. The
 /// weight carries the expert's down scale.
 fn route(l: &Layer, x: &[f32], cfg: &Inkling2Config) -> Vec<(usize, f32)> {
-    let probs: Vec<f32> = l.gate_inp.chunks_exact(x.len()).map(|w| sigmoid(dot(w, x))).collect();
+    let probs: Vec<f32> = l
+        .gate_inp
+        .chunks_exact(x.len())
+        .map(|w| sigmoid(dot(w, x)))
+        .collect();
     let mut sel: Vec<usize> = (0..cfg.n_expert).collect();
-    sel.sort_by(|&a, &b| (probs[b] + l.bias[b]).partial_cmp(&(probs[a] + l.bias[a])).unwrap().then(a.cmp(&b)));
+    sel.sort_by(|&a, &b| {
+        (probs[b] + l.bias[b])
+            .partial_cmp(&(probs[a] + l.bias[a]))
+            .unwrap()
+            .then(a.cmp(&b))
+    });
     sel.truncate(cfg.n_used);
     let sum = sel.iter().map(|&e| probs[e]).sum::<f32>() + 1e-20;
-    sel.into_iter().map(|e| (e, probs[e] / sum * cfg.exp_scale * l.down_scale[e])).collect()
+    sel.into_iter()
+        .map(|e| (e, probs[e] / sum * cfg.exp_scale * l.down_scale[e]))
+        .collect()
 }
 
 /// Weighted sum of the listed experts' outputs, `(gate_up, down, weight, gate_up scale)` each. Experts that share a GPU run as two
@@ -411,20 +578,28 @@ fn route(l: &Layer, x: &[f32], cfg: &Inkling2Config) -> Vec<(usize, f32)> {
 fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -> Vec<f32> {
     let (nf, nl) = (cfg.n_ff_exp, x.len());
     let mut mix = vec![0f32; nl];
-    let batched = (!list.is_empty() && list.iter().all(|e| e.0.gpu.is_some())).then(|| {
-        let (gus, downs): (Vec<Mat>, Vec<Mat>) = list.iter().map(|e| (e.0, e.1)).unzip();
-        let gs: Vec<f32> = list.iter().map(|e| e.3).collect();
-        // One round trip with the activation on the device; two, with the activation here, on more than one GPU.
-        situ_experts(&gus, &downs, &gs, x, cfg.situ_beta, cfg.situ_linear_beta).or_else(|| {
-            let y = matvec_many_opt(&gus, x, 0)?;
-            let a: Vec<f32> = y.chunks_exact(2 * nf).zip(&gs).flat_map(|(y, &s)| situ(y, s, cfg)).collect();
-            matvec_many_opt(&downs, &a, nf)
+    let batched = (!list.is_empty() && list.iter().all(|e| e.0.gpu.is_some()))
+        .then(|| {
+            let (gus, downs): (Vec<Mat>, Vec<Mat>) = list.iter().map(|e| (e.0, e.1)).unzip();
+            let gs: Vec<f32> = list.iter().map(|e| e.3).collect();
+            // One round trip with the activation on the device; two, with the activation here, on more than one GPU.
+            situ_experts(&gus, &downs, &gs, x, cfg.situ_beta, cfg.situ_linear_beta).or_else(|| {
+                let y = matvec_many_opt(&gus, x, 0)?;
+                let a: Vec<f32> = y
+                    .chunks_exact(2 * nf)
+                    .zip(&gs)
+                    .flat_map(|(y, &s)| situ(y, s, cfg))
+                    .collect();
+                matvec_many_opt(&downs, &a, nf)
+            })
         })
-    }).flatten();
+        .flatten();
     match batched {
         Some(dy) => {
             for (e, dy) in list.iter().zip(dy.chunks_exact(nl)) {
-                for (m, d) in mix.iter_mut().zip(dy) { *m += e.2 * d; }
+                for (m, d) in mix.iter_mut().zip(dy) {
+                    *m += e.2 * d;
+                }
             }
         }
         None => {
@@ -433,11 +608,17 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
             let gs: Vec<f32> = list.iter().map(|e| e.3).collect();
             let gx: Vec<&[f32]> = vec![x; list.len()];
             if let Some(y) = matvec_many_cpu(&gus, &gx) {
-                let a: Vec<f32> = y.chunks_exact(2 * nf).zip(&gs).flat_map(|(y, &s)| situ(y, s, cfg)).collect();
+                let a: Vec<f32> = y
+                    .chunks_exact(2 * nf)
+                    .zip(&gs)
+                    .flat_map(|(y, &s)| situ(y, s, cfg))
+                    .collect();
                 let acts: Vec<&[f32]> = a.chunks_exact(nf).collect();
                 if let Some(dy) = matvec_many_cpu(&downs, &acts) {
                     for (e, dy) in list.iter().zip(dy.chunks_exact(nl)) {
-                        for (m, d) in mix.iter_mut().zip(dy) { *m += e.2 * d; }
+                        for (m, d) in mix.iter_mut().zip(dy) {
+                            *m += e.2 * d;
+                        }
                     }
                     return mix;
                 }
@@ -446,7 +627,9 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
             for (gu, down, w, s) in list {
                 gu.matvec(x, &mut y);
                 down.matvec(&situ(&y, *s, cfg), &mut dy);
-                for (m, d) in mix.iter_mut().zip(&dy) { *m += w * d; }
+                for (m, d) in mix.iter_mut().zip(&dy) {
+                    *m += w * d;
+                }
             }
         }
     }
@@ -461,7 +644,9 @@ impl<'a> Inkling2Model<'a> {
     /// Load the model with a context limit up to `cfg.ctx`.
     pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() {
-            unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
+            unsafe {
+                std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9");
+            }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
         let has = |n: &str| g.tensors.contains_key(n);
@@ -473,11 +658,19 @@ impl<'a> Inkling2Model<'a> {
             let swa = cfg.swa[il];
             layers.push(Layer {
                 swa,
-                res_query: if has(&p("attn_res_query.weight")) { Some(v("attn_res_query.weight")?) } else { None },
+                res_query: if has(&p("attn_res_query.weight")) {
+                    Some(v("attn_res_query.weight")?)
+                } else {
+                    None
+                },
                 norms: if swa {
                     vec![v("attn_norm.weight")?]
                 } else {
-                    vec![v("attn_q_inp_norm.weight")?, v("attn_k_inp_norm.weight")?, v("attn_v_inp_norm.weight")?]
+                    vec![
+                        v("attn_q_inp_norm.weight")?,
+                        v("attn_k_inp_norm.weight")?,
+                        v("attn_v_inp_norm.weight")?,
+                    ]
                 },
                 wq: m("attn_q.weight")?,
                 wk: m("attn_k.weight")?,
@@ -486,54 +679,121 @@ impl<'a> Inkling2Model<'a> {
                 gate: m("attn_gate.weight")?,
                 // Few rows: `Mat` would take the f32 reference dots on the CPU, which cost more than all of Q's
                 // integer dots. `cpu` selects the integer dots; with a VRAM copy the flag changes nothing.
-                rel: Mat { cpu: true, ..m("attn_rel.weight")? },
-                sink: Mat { cpu: true, ..m("attn_sink_proj.weight")? },
-                conv_proj: if swa { None } else { Some([m("attn_k_conv_proj.weight")?, m("attn_v_conv_proj.weight")?]) },
+                rel: Mat {
+                    cpu: true,
+                    ..m("attn_rel.weight")?
+                },
+                sink: Mat {
+                    cpu: true,
+                    ..m("attn_sink_proj.weight")?
+                },
+                conv_proj: if swa {
+                    None
+                } else {
+                    Some([m("attn_k_conv_proj.weight")?, m("attn_v_conv_proj.weight")?])
+                },
                 q_clip: v("attn_q_clip.weight")?,
                 rel_bias: {
                     let (b, nr, ext) = (v("attn_rel_bias.weight")?, cfg.n_rel, cfg.rel_extent);
-                    ensure!(b.len() == nr * ext, "attn_rel_bias: {} values for {ext} distances of {nr}", b.len());
-                    (0..nr * ext).map(|i| b[(ext - 1 - i % ext) * nr + i / ext]).collect()
+                    ensure!(
+                        b.len() == nr * ext,
+                        "attn_rel_bias: {} values for {ext} distances of {nr}",
+                        b.len()
+                    );
+                    (0..nr * ext)
+                        .map(|i| b[(ext - 1 - i % ext) * nr + i / ext])
+                        .collect()
                 },
                 rel_clip: v("attn_rel_clip.weight")?,
-                convs: [v("attn_k_conv.weight")?, v("attn_v_conv.weight")?, v("attn_post_conv.weight")?, v("ffn_post_conv.weight")?],
+                convs: [
+                    v("attn_k_conv.weight")?,
+                    v("attn_v_conv.weight")?,
+                    v("attn_post_conv.weight")?,
+                    v("ffn_post_conv.weight")?,
+                ],
                 ffn_query: v("ffn_res_query.weight")?,
                 ffn_norm: v("ffn_norm.weight")?,
                 gate_inp: v("ffn_gate_inp.weight")?,
-                bias: if has(&p("exp_probs_b.bias")) { v("exp_probs_b.bias")? } else { vec![0.0; cfg.n_expert] },
+                bias: if has(&p("exp_probs_b.bias")) {
+                    v("exp_probs_b.bias")?
+                } else {
+                    vec![0.0; cfg.n_expert]
+                },
                 gate_up: m("ffn_gate_up_exps.weight")?,
                 down: m("ffn_down_exps.weight")?,
-                gu_scale: if has(&p("ffn_gate_up_exps.scale")) { v("ffn_gate_up_exps.scale")? } else { vec![1.0; cfg.n_expert] },
-                down_scale: if has(&p("ffn_down_exps.scale")) { v("ffn_down_exps.scale")? } else { vec![1.0; cfg.n_expert] },
+                gu_scale: if has(&p("ffn_gate_up_exps.scale")) {
+                    v("ffn_gate_up_exps.scale")?
+                } else {
+                    vec![1.0; cfg.n_expert]
+                },
+                down_scale: if has(&p("ffn_down_exps.scale")) {
+                    v("ffn_down_exps.scale")?
+                } else {
+                    vec![1.0; cfg.n_expert]
+                },
             });
         }
         let mut loops = vec![];
         // The `inkling2` layout: the message queries of all core layers are two tensors, (Q, FFN) and (K, V) per layer.
         let runs = has("loop_res_query.weight");
-        let pairs = if runs { Some([f32s(g, "loop_res_query.weight")?, f32s(g, "loop_kv_res_query.weight")?]) } else { None };
+        let pairs = if runs {
+            Some([
+                f32s(g, "loop_res_query.weight")?,
+                f32s(g, "loop_kv_res_query.weight")?,
+            ])
+        } else {
+            None
+        };
         for il in cfg.loop_start..cfg.loop_end {
             let v = |s: &str| f32s(g, &format!("blk.{il}.loop_{s}.weight"));
-            let ctrl = |kind: &str| [("q", "attn"), ("k", "k"), ("v", "v"), ("ffn", "mlp")].iter().map(|(c, r)| {
-                let mut w = v(&if runs { format!("{r}_{kind}") } else { format!("{c}_ctrl_{kind}") })?;
-                if kind != "down" {
-                    let (n, rank) = (cfg.n_embd, w.len() / cfg.n_embd);
-                    w = (0..w.len()).map(|i| w[i % n * rank + i / n]).collect();
-                }
-                let mut h = vec![f16::ZERO; w.len()];
-                h.convert_from_f32_slice(&w);
-                Ok(h)
-            }).collect::<Result<Vec<_>>>();
+            let ctrl = |kind: &str| {
+                [("q", "attn"), ("k", "k"), ("v", "v"), ("ffn", "mlp")]
+                    .iter()
+                    .map(|(c, r)| {
+                        let mut w = v(&if runs {
+                            format!("{r}_{kind}")
+                        } else {
+                            format!("{c}_ctrl_{kind}")
+                        })?;
+                        if kind != "down" {
+                            let (n, rank) = (cfg.n_embd, w.len() / cfg.n_embd);
+                            w = (0..w.len()).map(|i| w[i % n * rank + i / n]).collect();
+                        }
+                        let mut h = vec![f16::ZERO; w.len()];
+                        h.convert_from_f32_slice(&w);
+                        Ok(h)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
             let msg_query = match &pairs {
                 Some([qf, kv]) => {
                     let (n, at) = (cfg.n_embd, 2 * (il - cfg.loop_start) * cfg.n_embd);
-                    ensure!(qf.len() >= at + 2 * n && kv.len() >= at + 2 * n, "loop_res_query: too few rows for the core layers");
-                    [&qf[at..at + n], &kv[at..at + n], &kv[at + n..at + 2 * n], &qf[at + n..at + 2 * n]].concat()
+                    ensure!(
+                        qf.len() >= at + 2 * n && kv.len() >= at + 2 * n,
+                        "loop_res_query: too few rows for the core layers"
+                    );
+                    [
+                        &qf[at..at + n],
+                        &kv[at..at + n],
+                        &kv[at + n..at + 2 * n],
+                        &qf[at + n..at + 2 * n],
+                    ]
+                    .concat()
                 }
                 None => v("msg_query")?,
             };
-            loops.push(Loop { msg_query, down: ctrl("down")?, gain: ctrl("gain")?, forget: ctrl("forget")? });
+            loops.push(Loop {
+                msg_query,
+                down: ctrl("down")?,
+                gain: ctrl("gain")?,
+                forget: ctrl("forget")?,
+            });
         }
-        let ctx_cap = if max_ctx == 0 { cfg.n_ctx } else { max_ctx.clamp(1, cfg.n_ctx) };
+        let ctx_cap = if max_ctx == 0 {
+            cfg.n_ctx
+        } else {
+            max_ctx.clamp(1, cfg.n_ctx)
+        };
         let mut m = Self {
             max_ctx: ctx_cap,
             tok_embd: host_mat(g, "token_embd.weight")?,
@@ -565,11 +825,19 @@ impl<'a> Inkling2Model<'a> {
     }
 
     pub fn reset(&mut self) {
-        for s in &mut self.slots { *s = Slot::default(); }
+        for s in &mut self.slots {
+            *s = Slot::default();
+        }
         self.toks.clear();
-        if let Some(d) = &mut self.device { d.forget(); }
-        if let Some(ng) = &mut self.ngram { ng.reset(); }
-        if let Some(ds) = &mut self.dspark { ds.reset(); }
+        if let Some(d) = &mut self.device {
+            d.forget();
+        }
+        if let Some(ng) = &mut self.ngram {
+            ng.reset();
+        }
+        if let Some(ds) = &mut self.dspark {
+            ds.reset();
+        }
     }
 
     pub fn has_spec(&self) -> bool {
@@ -578,13 +846,19 @@ impl<'a> Inkling2Model<'a> {
 
     /// Look up `tok` in `tok_embd`, writing the row to `out` (`[n_embd]`) with no norm.
     pub fn embed_raw(&self, tok: u32, out: &mut [f32]) {
-        assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
+        assert!(
+            (tok as usize) < self.tok_embd.rows,
+            "token {tok} is outside the vocabulary"
+        );
         self.tok_embd.row_into(tok as usize, out);
     }
 
     /// Look up `tok` in `tok_embd` and RMS-normalize with `tok_norm` (`cfg.eps`), writing `out` (`[n_embd]`).
     pub fn embed_normed(&self, tok: u32, out: &mut [f32]) {
-        assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
+        assert!(
+            (tok as usize) < self.tok_embd.rows,
+            "token {tok} is outside the vocabulary"
+        );
         let mut emb = vec![0.0f32; self.cfg.n_embd];
         self.tok_embd.row_into(tok as usize, &mut emb);
         rms_norm_w(&emb, &self.tok_norm, self.cfg.eps, out);
@@ -602,12 +876,22 @@ impl<'a> Inkling2Model<'a> {
 
     /// Add `w2 @ latent + bias` onto `pf.logits_buf[step]` on GPU and return the argmax token ID.
     pub(super) fn markov_w2_argmax_gpu(
-        &self, w2: &crate::backend::GpuTensor, bias_addr: u64, bias_len: usize, latent: &[f32], step: usize,
+        &self,
+        w2: &crate::backend::GpuTensor,
+        bias_addr: u64,
+        bias_len: usize,
+        latent: &[f32],
+        step: usize,
     ) -> Option<u32> {
-        self.device.as_ref()?.markov_w2_argmax_gpu(self, w2, bias_addr, bias_len, latent, step).ok()
+        self.device
+            .as_ref()?
+            .markov_w2_argmax_gpu(self, w2, bias_addr, bias_len, latent, step)
+            .ok()
     }
 
-    pub(super) fn output_rows(&self) -> usize { self.output.rows }
+    pub(super) fn output_rows(&self) -> usize {
+        self.output.rows
+    }
 
     /// Project `nt` hidden states (`[nt, n_embd]`) through the target LM head on CPU only.
     pub(super) fn lm_head_batch_cpu(&self, h_rows: &[f32], nt: usize) -> Vec<f32> {
@@ -647,75 +931,161 @@ impl<'a> Inkling2Model<'a> {
         if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
             use std::io::Write;
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{name}-{il}.f32")).unwrap().write_all(&bytes).unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("{dir}/{name}-{il}.f32"))
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
         }
         if self.trace {
             let n = v.len();
             let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
+            eprintln!(
+                "TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}",
+                f(0),
+                f(1),
+                f(2),
+                f(n - 3),
+                f(n - 2),
+                f(n - 1),
+                v.iter().sum::<f32>()
+            );
         }
     }
 
     /// Attention of a chunk of tokens (the first at `pos`) in `slot` with the weights of layer `ip`. `ins` are the
     /// normed inputs of each token: one shared, or one each for Q, K and V.
-    fn attention(&self, ip: usize, slot: &mut Slot, ins: &[Vec<Vec<f32>>], pos: usize) -> Vec<Vec<f32>> {
+    fn attention(
+        &self,
+        ip: usize,
+        slot: &mut Slot,
+        ins: &[Vec<Vec<f32>>],
+        pos: usize,
+    ) -> Vec<Vec<f32>> {
         let (cfg, l, nt) = (&self.cfg, &self.layers[ip], ins.len());
-        let (hd, nh, nkv, nr, nc) = (cfg.head_dim, cfg.n_head, cfg.n_head_kv, cfg.n_rel, cfg.n_conv);
+        let (hd, nh, nkv, nr, nc) = (
+            cfg.head_dim,
+            cfg.n_head,
+            cfg.n_head_kv,
+            cfg.n_rel,
+            cfg.n_conv,
+        );
         let kw = hd * nkv;
         // Q, the relative-position code, the sink and the output gate read the Q input, K and V (and their tap
         // projections) their own. One token: every projection in one round trip. A chunk: one GEMM per matrix.
         let t = std::time::Instant::now();
-        let mut ms = vec![(l.wq, 0), (l.rel, 0), (l.sink, 0), (l.gate, 0), (l.wk, 1), (l.wv, 2)];
-        if let Some([kp, vp]) = l.conv_proj { ms.extend([(kp, 1), (vp, 2)]); }
+        let mut ms = vec![
+            (l.wq, 0),
+            (l.rel, 0),
+            (l.sink, 0),
+            (l.gate, 0),
+            (l.wk, 1),
+            (l.wv, 2),
+        ];
+        if let Some([kp, vp]) = l.conv_proj {
+            ms.extend([(kp, 1), (vp, 2)]);
+        }
         let inp = |t: usize, j: usize| &ins[t][j.min(ins[t].len() - 1)][..];
         let ys = if nt == 1 {
             let mats: Vec<Mat> = ms.iter().map(|m| m.0).collect();
             if ins[0].len() == 1 {
                 matvec_many(&mats, inp(0, 0), 0)
             } else {
-                matvec_many(&mats, &ms.iter().flat_map(|m| inp(0, m.1).iter().copied()).collect::<Vec<_>>(), cfg.n_embd)
+                matvec_many(
+                    &mats,
+                    &ms.iter()
+                        .flat_map(|m| inp(0, m.1).iter().copied())
+                        .collect::<Vec<_>>(),
+                    cfg.n_embd,
+                )
             }
         } else {
             // The inputs go up once: one set when the three are the same.
             let sets = ins[0].len().min(3);
             let mut x = Vec::with_capacity(sets * nt * cfg.n_embd);
-            for j in 0..sets { for t in 0..nt { x.extend_from_slice(inp(t, j)); } }
-            matvec_rows_sets(&ms.iter().map(|&(m, j)| (m, j.min(sets - 1))).collect::<Vec<_>>(), &x, nt)
+            for j in 0..sets {
+                for t in 0..nt {
+                    x.extend_from_slice(inp(t, j));
+                }
+            }
+            matvec_rows_sets(
+                &ms.iter()
+                    .map(|&(m, j)| (m, j.min(sets - 1)))
+                    .collect::<Vec<_>>(),
+                &x,
+                nt,
+            )
         };
         // Matrix after matrix, each a row a token.
-        let at: Vec<usize> = ms.iter().scan(0, |a, m| { *a += nt * m.0.rows; Some(*a - nt * m.0.rows) }).collect();
-        let row = |m: usize, t: usize| { let w = ms[m].0.rows; &ys[at[m] + t * w..at[m] + (t + 1) * w] };
+        let at: Vec<usize> = ms
+            .iter()
+            .scan(0, |a, m| {
+                *a += nt * m.0.rows;
+                Some(*a - nt * m.0.rows)
+            })
+            .collect();
+        let row = |m: usize, t: usize| {
+            let w = ms[m].0.rows;
+            &ys[at[m] + t * w..at[m] + (t + 1) * w]
+        };
         let t0 = self.lap(1, t);
         // A sliding-window layer sees the last `n_swa` positions; drop the older rows now and then.
         slot.k.resize(nkv, vec![]);
         slot.v.resize(nkv, vec![]);
         if l.swa && slot.k[0].len() >= 2 * cfg.n_swa * hd {
             let cut = slot.k[0].len() - cfg.n_swa * hd;
-            for h in slot.k.iter_mut().chain(&mut slot.v) { h.drain(..cut); }
+            for h in slot.k.iter_mut().chain(&mut slot.v) {
+                h.drain(..cut);
+            }
         }
         let base = slot.k[0].len() / hd;
         let mut half = vec![f16::ZERO; kw];
-        let (mut qs, mut rs) = (Vec::with_capacity(nt * nh * hd), Vec::with_capacity(nt * nh * nr));
+        let (mut qs, mut rs) = (
+            Vec::with_capacity(nt * nh * hd),
+            Vec::with_capacity(nt * nh * nr),
+        );
         let rows_of = |m: usize| -> Vec<&[f32]> { (0..nt).map(|t| row(m, t)).collect() };
         let taps = l.conv_proj.map(|_| (rows_of(6), rows_of(7)));
-        let ks = convolve_rows(&rows_of(4), &l.convs[0], taps.as_ref().map(|t| &t.0[..]), &mut slot.hist[0], nc);
-        let vs = convolve_rows(&rows_of(5), &l.convs[1], taps.as_ref().map(|t| &t.1[..]), &mut slot.hist[1], nc);
-        let prep: Vec<[Vec<f32>; 4]> = ks.into_par_iter().zip(vs).enumerate().map(|(t, (mut k, mut v))| {
-            let (mut q, mut r) = (row(0, t).to_vec(), row(1, t).to_vec());
-            clip(&mut q, Some(&l.q_clip), cfg.qk_clip, hd);
-            clip(&mut k, None, cfg.qk_clip, hd);
-            for h in v.chunks_exact_mut(hd) {
-                let t = h.to_vec();
-                rms_norm(&t, cfg.eps, h);
-            }
-            clip(&mut r, Some(&l.rel_clip), cfg.rel_clip, nr);
-            if !l.swa {
-                // Log-scaled positions sharpen the full-attention layers in a long context.
-                let tau = 1.0 + cfg.log_alpha * ((pos + t + 1) as f32 / cfg.log_floor).max(1.0).ln();
-                for x in q.iter_mut().chain(r.iter_mut()) { *x *= tau; }
-            }
-            [q, r, k, v]
-        }).collect();
+        let ks = convolve_rows(
+            &rows_of(4),
+            &l.convs[0],
+            taps.as_ref().map(|t| &t.0[..]),
+            &mut slot.hist[0],
+            nc,
+        );
+        let vs = convolve_rows(
+            &rows_of(5),
+            &l.convs[1],
+            taps.as_ref().map(|t| &t.1[..]),
+            &mut slot.hist[1],
+            nc,
+        );
+        let prep: Vec<[Vec<f32>; 4]> = ks
+            .into_par_iter()
+            .zip(vs)
+            .enumerate()
+            .map(|(t, (mut k, mut v))| {
+                let (mut q, mut r) = (row(0, t).to_vec(), row(1, t).to_vec());
+                clip(&mut q, Some(&l.q_clip), cfg.qk_clip, hd);
+                clip(&mut k, None, cfg.qk_clip, hd);
+                for h in v.chunks_exact_mut(hd) {
+                    let t = h.to_vec();
+                    rms_norm(&t, cfg.eps, h);
+                }
+                clip(&mut r, Some(&l.rel_clip), cfg.rel_clip, nr);
+                if !l.swa {
+                    // Log-scaled positions sharpen the full-attention layers in a long context.
+                    let tau =
+                        1.0 + cfg.log_alpha * ((pos + t + 1) as f32 / cfg.log_floor).max(1.0).ln();
+                    for x in q.iter_mut().chain(r.iter_mut()) {
+                        *x *= tau;
+                    }
+                }
+                [q, r, k, v]
+            })
+            .collect();
         for [q, r, k, v] in &prep {
             if nt == 1 {
                 self.tr("Qcur", ip, q);
@@ -726,7 +1096,9 @@ impl<'a> Inkling2Model<'a> {
             rs.extend_from_slice(r);
             for (rows, x) in [(&mut slot.k, k), (&mut slot.v, v)] {
                 half.convert_from_f32_slice(x);
-                for (rows, h) in rows.iter_mut().zip(half.chunks_exact(hd)) { rows.extend_from_slice(h); }
+                for (rows, h) in rows.iter_mut().zip(half.chunks_exact(hd)) {
+                    rows.extend_from_slice(h);
+                }
             }
         }
         let (scale, group) = (1.0 / (hd as f32).sqrt(), nh / nkv);
@@ -737,7 +1109,11 @@ impl<'a> Inkling2Model<'a> {
             let (t, kh) = (i / nkv, i % nkv);
             // Token t sees the rows up to its own.
             let rows = base + t + 1;
-            let first = if l.swa { rows.saturating_sub(cfg.n_swa) } else { 0 };
+            let first = if l.swa {
+                rows.saturating_sub(cfg.n_swa)
+            } else {
+                0
+            };
             let (keys, vals, n) = (&keys[kh], &vals[kh], rows - first);
             // Logit of a row at distance d: q.k/sqrt(width) + bias[d].r - sink. Rows past the bias table have no
             // bias. The sink is one more logit of zero that takes probability mass and has no value.
@@ -748,23 +1124,42 @@ impl<'a> Inkling2Model<'a> {
             for (j, sc) in sc.chunks_exact_mut(n).enumerate() {
                 sc.fill(-row(2, t)[kh * group + j]);
                 for (c, &r) in rs[(h0 + j) * nr..(h0 + j + 1) * nr].iter().enumerate() {
-                    for (s, b) in sc[n - m..].iter_mut().zip(&l.rel_bias[(c + 1) * ext - m..(c + 1) * ext]) { *s += r * b; }
+                    for (s, b) in sc[n - m..]
+                        .iter_mut()
+                        .zip(&l.rel_bias[(c + 1) * ext - m..(c + 1) * ext])
+                    {
+                        *s += r * b;
+                    }
                 }
             }
-            dots_h(&mut sc, scale, &keys[first * hd..rows * hd], &qs[h0 * hd..(h0 + group) * hd], n);
+            dots_h(
+                &mut sc,
+                scale,
+                &keys[first * hd..rows * hd],
+                &qs[h0 * hd..(h0 + group) * hd],
+                n,
+            );
             for sc in sc.chunks_exact_mut(n) {
                 let mx = sc.iter().cloned().fold(0f32, f32::max);
                 let mut z = (-mx).exp();
                 // Two loops: the running sum keeps the first from vector code.
-                for s in sc.iter_mut() { *s = exp(*s - mx); }
-                for s in sc.iter() { z += *s; }
-                for s in sc.iter_mut() { *s /= z; }
+                for s in sc.iter_mut() {
+                    *s = exp(*s - mx);
+                }
+                for s in sc.iter() {
+                    z += *s;
+                }
+                for s in sc.iter_mut() {
+                    *s /= z;
+                }
             }
             mix_h(o, &sc, &vals[first * hd..rows * hd], n);
         };
         out.par_chunks_mut(group * hd).enumerate().for_each(head);
         for (t, o) in out.chunks_exact_mut(nh * hd).enumerate() {
-            for (o, g) in o.iter_mut().zip(row(3, t)) { *o *= sigmoid(*g); }
+            for (o, g) in o.iter_mut().zip(row(3, t)) {
+                *o *= sigmoid(*g);
+            }
         }
         let t0 = self.lap(2, t0);
         let proj = if nt == 1 {
@@ -775,36 +1170,59 @@ impl<'a> Inkling2Model<'a> {
             matvec_rows(&l.wo, &out.chunks_exact(nh * hd).collect::<Vec<_>>())
         };
         self.lap(3, t0);
-        convolve_rows(&proj.chunks_exact(l.wo.rows).collect::<Vec<_>>(), &l.convs[2], None, &mut slot.hist[2], nc)
+        convolve_rows(
+            &proj.chunks_exact(l.wo.rows).collect::<Vec<_>>(),
+            &l.convs[2],
+            None,
+            &mut slot.hist[2],
+            nc,
+        )
     }
 
     /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
     fn share(&self, share: &std::cell::Cell<f32>) -> (f32, bool) {
         static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let fixed = *FIXED.get_or_init(|| {
-            let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
+            let share = std::env::var("STRATA_DS_CPU_SHARE")
+                .ok()
+                .and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::deepseek::mat::dev_info().is_none() {
+            return (1.0, true);
+        }
         // A single token (and a draft check) gives every miss to the CPU: staging an expert costs an allocation,
         // copies and a wait a layer run, which the balance does not see as a fixed cost. On an RTX 2060 under Windows
         // the staged share cost 230-290 ms a token (decode 2.4 tok/s, 6.1 with none); on an RTX 3060 under Linux
         // staging none was also the fastest (17.0 tok/s against 16.1).
         let fixed = fixed.or(std::ptr::eq(share, &self.cpu_share).then_some(1.0));
-        (fixed.unwrap_or(share.get()).clamp(0.0, 1.0), fixed.is_some())
+        (
+            fixed.unwrap_or(share.get()).clamp(0.0, 1.0),
+            fixed.is_some(),
+        )
     }
 
     /// The routed experts of one token in layer `ip`: those of the GPU as `(gate_up, expert, weight)`, those of the
     /// CPU as `(gate_up, down, weight, gate_up scale)`, and whether the CPU share follows the two times.
     #[allow(clippy::type_complexity)]
-    fn plan(&self, ip: usize, x: &[f32]) -> (Vec<(Mat<'a>, usize, f32)>, Vec<(Mat<'a>, Mat<'a>, f32, f32)>, bool) {
+    fn plan(
+        &self,
+        ip: usize,
+        x: &[f32],
+    ) -> (
+        Vec<(Mat<'a>, usize, f32)>,
+        Vec<(Mat<'a>, Mat<'a>, f32, f32)>,
+        bool,
+    ) {
         let (cfg, l) = (&self.cfg, &self.layers[ip]);
         let ne = cfg.n_expert;
         let t = std::time::Instant::now();
         let sel = route(l, x, cfg);
         if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             for &(e, _) in &sel {
-                for m in [&l.gate_up, &l.down] { m.prefetch_expert(e, ne); }
+                for m in [&l.gate_up, &l.down] {
+                    m.prefetch_expert(e, ne);
+                }
             }
         }
         // Experts resident in VRAM run on the GPU. Of the others, the CPU computes `cpu_share` from the mapped file
@@ -812,7 +1230,13 @@ impl<'a> Inkling2Model<'a> {
         // share; 0 (also `--fixed-experts`) runs every expert on the GPU: the same numerics on every run.
         self.lap(4, t);
         let (share, fixed) = self.share(&self.cpu_share);
-        let gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
+        let gus: Vec<Mat> = sel
+            .iter()
+            .map(|s| {
+                l.gate_up
+                    .expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())
+            })
+            .collect();
         let n_miss = gus.iter().filter(|m| m.gpu.is_none()).count();
         let mut left = (share * n_miss as f32).round() as usize;
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -828,15 +1252,51 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// The GPU's experts of `plan` with both matrices in VRAM: in a cache slot, or copied up for this use.
-    fn resident(l: &Layer<'a>, ne: usize, on_gpu: &[(Mat<'a>, usize, f32)]) -> Vec<(Mat<'a>, Mat<'a>, f32, f32)> {
-        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, true, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
-        on_gpu.iter().map(|&(gu, e, w)| (if gu.gpu.is_some() { gu } else { on(&l.gate_up, e) }, on(&l.down, e), w, l.gu_scale[e])).collect()
+    fn resident(
+        l: &Layer<'a>,
+        ne: usize,
+        on_gpu: &[(Mat<'a>, usize, f32)],
+    ) -> Vec<(Mat<'a>, Mat<'a>, f32, f32)> {
+        let on = |m: &Mat<'a>, e: usize| {
+            let x = m.expert_opt_in(e, ne, true, &l.gate_up, l.down.data.len());
+            if x.gpu.is_some() { x } else { x.staged() }
+        };
+        on_gpu
+            .iter()
+            .map(|&(gu, e, w)| {
+                (
+                    if gu.gpu.is_some() {
+                        gu
+                    } else {
+                        on(&l.gate_up, e)
+                    },
+                    on(&l.down, e),
+                    w,
+                    l.gu_scale[e],
+                )
+            })
+            .collect()
     }
 
     /// The experts `plan` gave to the GPU, on the host: for a card with no room left to stage a routed weight.
-    pub(super) fn experts_host(&self, ip: usize, on_gpu: &[(Mat<'a>, usize, f32)], x: &[f32]) -> Vec<f32> {
+    pub(super) fn experts_host(
+        &self,
+        ip: usize,
+        on_gpu: &[(Mat<'a>, usize, f32)],
+        x: &[f32],
+    ) -> Vec<f32> {
         let (l, ne) = (&self.layers[ip], self.cfg.n_expert);
-        let list: Vec<_> = on_gpu.iter().map(|&(_, e, w)| (l.gate_up.expert_host(e, ne), l.down.expert_host(e, ne), w, l.gu_scale[e])).collect();
+        let list: Vec<_> = on_gpu
+            .iter()
+            .map(|&(_, e, w)| {
+                (
+                    l.gate_up.expert_host(e, ne),
+                    l.down.expert_host(e, ne),
+                    w,
+                    l.gu_scale[e],
+                )
+            })
+            .collect();
         run_experts(&list, x, &self.cfg)
     }
 
@@ -847,7 +1307,10 @@ impl<'a> Inkling2Model<'a> {
         let (on_gpu, on_cpu, adapt) = self.plan(ip, x);
         let gpu_side = || {
             let t = std::time::Instant::now();
-            (run_experts(&Self::resident(l, ne, &on_gpu), x, cfg), t.elapsed().as_secs_f32())
+            (
+                run_experts(&Self::resident(l, ne, &on_gpu), x, cfg),
+                t.elapsed().as_secs_f32(),
+            )
         };
         let cpu_side = || {
             let t = std::time::Instant::now();
@@ -868,20 +1331,40 @@ impl<'a> Inkling2Model<'a> {
         // Per expert: the (token, rank in the token's selection) pairs that use it.
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
-            for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
+            for (k, &(e, _)) in sel.iter().enumerate() {
+                by_e.entry(e).or_default().push((t, k));
+            }
         }
         if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             for &e in by_e.keys() {
-                for m in [&l.gate_up, &l.down] { m.prefetch_expert(e, ne); }
+                for m in [&l.gate_up, &l.down] {
+                    m.prefetch_expert(e, ne);
+                }
             }
         }
         self.lap(4, t);
         // A draft check is a few rows with nearly no shared experts, so it splits like single tokens and leaves the
         // split of the prefill chunks alone.
-        let cell = if xs.len() <= device::VERIFY_MAX { &self.cpu_share } else { &self.chunk_share };
+        let cell = if xs.len() <= device::VERIFY_MAX {
+            &self.cpu_share
+        } else {
+            &self.chunk_share
+        };
         let (share, fixed) = self.share(cell);
-        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
-        let gus: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, l.gate_up.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()))).collect();
+        let on = |m: &Mat<'a>, e: usize| {
+            let x = m.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len());
+            if x.gpu.is_some() { x } else { x.staged() }
+        };
+        let gus: Vec<(usize, Mat)> = by_e
+            .keys()
+            .map(|&e| {
+                (
+                    e,
+                    l.gate_up
+                        .expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()),
+                )
+            })
+            .collect();
         let n_miss = gus.iter().filter(|g| g.1.gpu.is_none()).count();
         let mut left = (share * n_miss as f32).round() as usize;
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -890,41 +1373,83 @@ impl<'a> Inkling2Model<'a> {
                 left -= 1;
                 on_cpu.push((e, gu, l.down.expert_host(e, ne)));
             } else {
-                on_gpu.push((e, if gu.gpu.is_some() { gu } else { gu.staged() }, on(&l.down, e)));
+                on_gpu.push((
+                    e,
+                    if gu.gpu.is_some() { gu } else { gu.staged() },
+                    on(&l.down, e),
+                ));
             }
         }
-        let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| &xs[t][..]).collect() };
+        let rows_of =
+            |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| &xs[t][..]).collect() };
         let gpu_side = || {
             let t = std::time::Instant::now();
             // All the experts of the layer in one round trip, with a row a token up and down. Without room on the
             // device (or on more than one GPU): two round trips with a row a (token, expert) pair, the activation here.
-            let (gus, downs): (Vec<Mat>, Vec<Mat>) = on_gpu.iter().map(|(_, gu, d)| (*gu, *d)).unzip();
-            let pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, ..)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
+            let (gus, downs): (Vec<Mat>, Vec<Mat>) =
+                on_gpu.iter().map(|(_, gu, d)| (*gu, *d)).unzip();
+            let pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu
+                .iter()
+                .map(|(e, ..)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect())
+                .collect();
             let gs: Vec<f32> = on_gpu.iter().map(|(e, ..)| l.gu_scale[*e]).collect();
-            if let Some(sum) = situ_chunk(&gus, &downs, &gs, &pairs, &xs.concat(), cfg.n_used, cfg.situ_beta, cfg.situ_linear_beta) {
+            if let Some(sum) = situ_chunk(
+                &gus,
+                &downs,
+                &gs,
+                &pairs,
+                &xs.concat(),
+                cfg.n_used,
+                cfg.situ_beta,
+                cfg.situ_linear_beta,
+            ) {
                 return ((Some(sum), vec![]), t.elapsed().as_secs_f32());
             }
-            let mut x = Vec::with_capacity(on_gpu.iter().map(|(e, ..)| by_e[e].len()).sum::<usize>() * nl);
+            let mut x =
+                Vec::with_capacity(on_gpu.iter().map(|(e, ..)| by_e[e].len()).sum::<usize>() * nl);
             for (e, ..) in &on_gpu {
-                for &(t, _) in &by_e[e] { x.extend_from_slice(&xs[t]); }
+                for &(t, _) in &by_e[e] {
+                    x.extend_from_slice(&xs[t]);
+                }
             }
-            let jobs = |down: bool| -> Vec<(Mat, usize)> { on_gpu.iter().map(|(e, gu, d)| (if down { *d } else { *gu }, by_e[e].len())).collect() };
-            let rs: Vec<f32> = on_gpu.iter().flat_map(|(e, ..)| std::iter::repeat_n(l.gu_scale[*e], by_e[e].len())).collect();
-            let a: Vec<f32> = matvec_rows_many(&jobs(false), &x).par_chunks_exact(2 * nf).zip(&rs).flat_map_iter(|(y, &s)| situ(y, s, cfg)).collect();
+            let jobs = |down: bool| -> Vec<(Mat, usize)> {
+                on_gpu
+                    .iter()
+                    .map(|(e, gu, d)| (if down { *d } else { *gu }, by_e[e].len()))
+                    .collect()
+            };
+            let rs: Vec<f32> = on_gpu
+                .iter()
+                .flat_map(|(e, ..)| std::iter::repeat_n(l.gu_scale[*e], by_e[e].len()))
+                .collect();
+            let a: Vec<f32> = matvec_rows_many(&jobs(false), &x)
+                .par_chunks_exact(2 * nf)
+                .zip(&rs)
+                .flat_map_iter(|(y, &s)| situ(y, s, cfg))
+                .collect();
             let dy = matvec_rows_many(&jobs(true), &a);
             let mut at = 0;
-            let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, ..)| {
-                at += by_e[e].len() * nl;
-                (*e, dy[at - by_e[e].len() * nl..at].to_vec())
-            }).collect();
+            let out: Vec<(usize, Vec<f32>)> = on_gpu
+                .iter()
+                .map(|(e, ..)| {
+                    at += by_e[e].len() * nl;
+                    (*e, dy[at - by_e[e].len() * nl..at].to_vec())
+                })
+                .collect();
             ((None, out), t.elapsed().as_secs_f32())
         };
         let cpu_side = || {
             let t = std::time::Instant::now();
-            let out: Vec<(usize, Vec<f32>)> = on_cpu.par_iter().map(|(e, gu, d)| {
-                let a: Vec<f32> = matvec_rows(gu, &rows_of(*e)).chunks_exact(2 * nf).flat_map(|y| situ(y, l.gu_scale[*e], cfg)).collect();
-                (*e, matvec_rows(d, &a.chunks_exact(nf).collect::<Vec<_>>()))
-            }).collect();
+            let out: Vec<(usize, Vec<f32>)> = on_cpu
+                .par_iter()
+                .map(|(e, gu, d)| {
+                    let a: Vec<f32> = matvec_rows(gu, &rows_of(*e))
+                        .chunks_exact(2 * nf)
+                        .flat_map(|y| situ(y, l.gu_scale[*e], cfg))
+                        .collect();
+                    (*e, matvec_rows(d, &a.chunks_exact(nf).collect::<Vec<_>>()))
+                })
+                .collect();
             (out, t.elapsed().as_secs_f32())
         };
         let (((sum, a), tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
@@ -933,27 +1458,47 @@ impl<'a> Inkling2Model<'a> {
         // Each token sums its experts in its own selection order, as `ffn` does (after the sum made on the device).
         let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
         for (e, dy) in a.iter().chain(&b) {
-            for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
-        }
-        ds.par_iter().zip(&sels).enumerate().map(|(t, (ds, sel))| {
-            let mut m = sum.as_ref().map_or_else(|| vec![0f32; nl], |s| s[t * nl..(t + 1) * nl].to_vec());
-            for (d, &(_, w)) in ds.iter().zip(sel) {
-                for (m, d) in m.iter_mut().zip(*d) { *m += w * d; }
+            for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) {
+                ds[t][k] = d;
             }
-            m
-        }).collect()
+        }
+        ds.par_iter()
+            .zip(&sels)
+            .enumerate()
+            .map(|(t, (ds, sel))| {
+                let mut m = sum
+                    .as_ref()
+                    .map_or_else(|| vec![0f32; nl], |s| s[t * nl..(t + 1) * nl].to_vec());
+                for (d, &(_, w)) in ds.iter().zip(sel) {
+                    for (m, d) in m.iter_mut().zip(*d) {
+                        *m += w * d;
+                    }
+                }
+                m
+            })
+            .collect()
     }
 
     /// Count the two sides' times and move the CPU share toward the side that finished first.
     fn balance(&self, share: &std::cell::Cell<f32>, adapt: bool, tg: f32, tc: f32) {
         self.prof[5].set(self.prof[5].get() + tg as f64);
         self.prof[6].set(self.prof[6].get() + tc as f64);
-        if adapt && tg + tc > 0.0 { share.set((share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+        if adapt && tg + tc > 0.0 {
+            share.set((share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0));
+        }
     }
 
     /// One layer run of a chunk of tokens (the first at `pos`): slot `il` (state) with the weights of layer `ip`.
     /// `cur`, `blocks` and `msgs` (the four cross-pass messages of a repeated core layer) have one entry a token.
-    fn layer(&mut self, il: usize, ip: usize, cur: Vec<Vec<f32>>, blocks: &mut [Vec<Vec<f32>>], msgs: Option<&[Vec<f32>]>, pos: usize) -> Vec<Vec<f32>> {
+    fn layer(
+        &mut self,
+        il: usize,
+        ip: usize,
+        cur: Vec<Vec<f32>>,
+        blocks: &mut [Vec<Vec<f32>>],
+        msgs: Option<&[Vec<f32>]>,
+        pos: usize,
+    ) -> Vec<Vec<f32>> {
         let mut slot = std::mem::take(&mut self.slots[il]);
         let (cfg, l, nt) = (&self.cfg, &self.layers[ip], cur.len());
         let n = cfg.n_embd;
@@ -961,53 +1506,121 @@ impl<'a> Inkling2Model<'a> {
         let t = std::time::Instant::now();
         let bl = &*blocks;
         // Attention inputs: a sliding-window layer mixes one, a full-attention layer one each for Q, K and V.
-        let mut ins: Vec<Vec<Vec<f32>>> = (0..nt).into_par_iter().map(|t| match &l.res_query {
-            Some(q) => mix(&bl[t], &cur[t], q).chunks_exact(n).map(|c| c.to_vec()).collect(),
-            None => vec![cur[t].clone()],
-        }).collect();
+        let mut ins: Vec<Vec<Vec<f32>>> = (0..nt)
+            .into_par_iter()
+            .map(|t| match &l.res_query {
+                Some(q) => mix(&bl[t], &cur[t], q)
+                    .chunks_exact(n)
+                    .map(|c| c.to_vec())
+                    .collect(),
+                None => vec![cur[t].clone()],
+            })
+            .collect();
         if let Some(m) = msgs {
             // The messages make the Q, K and V inputs of a sliding-window layer differ.
-            let mut o: Vec<Vec<Vec<f32>>> = (0..3usize).into_par_iter().map(|j| {
-                control(&(0..nt).map(|t| (&ins[t][j.min(ins[t].len() - 1)][..], &m[t][j * n..(j + 1) * n])).collect::<Vec<_>>(), lp, j)
-            }).collect();
-            ins = (0..nt).map(|t| (0..3).map(|j| std::mem::take(&mut o[j][t])).collect()).collect();
+            let mut o: Vec<Vec<Vec<f32>>> = (0..3usize)
+                .into_par_iter()
+                .map(|j| {
+                    control(
+                        &(0..nt)
+                            .map(|t| {
+                                (
+                                    &ins[t][j.min(ins[t].len() - 1)][..],
+                                    &m[t][j * n..(j + 1) * n],
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        lp,
+                        j,
+                    )
+                })
+                .collect();
+            ins = (0..nt)
+                .map(|t| (0..3).map(|j| std::mem::take(&mut o[j][t])).collect())
+                .collect();
         }
-        let ins: Vec<Vec<Vec<f32>>> = ins.into_par_iter().map(|ins| {
-            (0..ins.len().max(l.norms.len())).map(|j| {
-                let mut o = vec![0f32; n];
-                rms_norm_w(&ins[j.min(ins.len() - 1)], &l.norms[j.min(l.norms.len() - 1)], cfg.eps, &mut o);
-                o
-            }).collect()
-        }).collect();
+        let ins: Vec<Vec<Vec<f32>>> = ins
+            .into_par_iter()
+            .map(|ins| {
+                (0..ins.len().max(l.norms.len()))
+                    .map(|j| {
+                        let mut o = vec![0f32; n];
+                        rms_norm_w(
+                            &ins[j.min(ins.len() - 1)],
+                            &l.norms[j.min(l.norms.len() - 1)],
+                            cfg.eps,
+                            &mut o,
+                        );
+                        o
+                    })
+                    .collect()
+            })
+            .collect();
         self.lap(0, t);
         let mut x = self.attention(ip, &mut slot, &ins, pos);
-        if nt == 1 { self.tr("attn_out", il, &x[0]); }
+        if nt == 1 {
+            self.tr("attn_out", il, &x[0]);
+        }
         // The first layer of each block starts a new residual stream; the earlier one joins the mixed blocks.
         for ((x, cur), blocks) in x.iter_mut().zip(cur).zip(blocks.iter_mut()) {
             if ip % cfg.block_size == 0 {
                 blocks.push(cur);
             } else {
-                for (x, c) in x.iter_mut().zip(&cur) { *x += c; }
+                for (x, c) in x.iter_mut().zip(&cur) {
+                    *x += c;
+                }
             }
         }
-        if nt == 1 { self.tr("ffn_inp", il, &x[0]); }
+        if nt == 1 {
+            self.tr("ffn_inp", il, &x[0]);
+        }
         let t = std::time::Instant::now();
         let bl = &*blocks;
-        let mut h: Vec<Vec<f32>> = (0..nt).into_par_iter().map(|t| mix(&bl[t], &x[t], &l.ffn_query)).collect();
-        if let Some(m) = msgs { h = control(&(0..nt).map(|t| (&h[t][..], &m[t][3 * n..])).collect::<Vec<_>>(), lp, 3); }
-        let hn: Vec<Vec<f32>> = h.into_par_iter().map(|h| {
-            let mut hn = vec![0f32; n];
-            rms_norm_w(&h, &l.ffn_norm, cfg.eps, &mut hn);
-            hn
-        }).collect();
-        self.lap(0, t);
-        let ys = if nt == 1 { vec![self.ffn(ip, &hn[0])] } else { self.ffn_batch(ip, &hn) };
-        let ys = convolve_rows(&ys.iter().map(|y| &y[..]).collect::<Vec<_>>(), &l.convs[3], None, &mut slot.hist[3], cfg.n_conv);
-        for (x, y) in x.iter_mut().zip(&ys) {
-            if nt == 1 { self.tr("ffn_out", il, y); }
-            for (x, y) in x.iter_mut().zip(y) { *x += y; }
+        let mut h: Vec<Vec<f32>> = (0..nt)
+            .into_par_iter()
+            .map(|t| mix(&bl[t], &x[t], &l.ffn_query))
+            .collect();
+        if let Some(m) = msgs {
+            h = control(
+                &(0..nt)
+                    .map(|t| (&h[t][..], &m[t][3 * n..]))
+                    .collect::<Vec<_>>(),
+                lp,
+                3,
+            );
         }
-        if nt == 1 { self.tr("l_out", il, &x[0]); }
+        let hn: Vec<Vec<f32>> = h
+            .into_par_iter()
+            .map(|h| {
+                let mut hn = vec![0f32; n];
+                rms_norm_w(&h, &l.ffn_norm, cfg.eps, &mut hn);
+                hn
+            })
+            .collect();
+        self.lap(0, t);
+        let ys = if nt == 1 {
+            vec![self.ffn(ip, &hn[0])]
+        } else {
+            self.ffn_batch(ip, &hn)
+        };
+        let ys = convolve_rows(
+            &ys.iter().map(|y| &y[..]).collect::<Vec<_>>(),
+            &l.convs[3],
+            None,
+            &mut slot.hist[3],
+            cfg.n_conv,
+        );
+        for (x, y) in x.iter_mut().zip(&ys) {
+            if nt == 1 {
+                self.tr("ffn_out", il, y);
+            }
+            for (x, y) in x.iter_mut().zip(y) {
+                *x += y;
+            }
+        }
+        if nt == 1 {
+            self.tr("l_out", il, &x[0]);
+        }
         self.slots[il] = slot;
         x
     }
@@ -1034,7 +1647,9 @@ impl<'a> Inkling2Model<'a> {
                     return out;
                 }
                 Err(e) => {
-                    crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do");
+                    crate::say!(
+                        "inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do"
+                    );
                     d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                     self.no_device = true;
                 }
@@ -1048,7 +1663,9 @@ impl<'a> Inkling2Model<'a> {
             return self.verify_one(tok);
         }
         let out = self.step_with(tok, |d, m| d.step(m, tok), |l| l);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        if let Some(ng) = &mut self.ngram {
+            ng.accept(&[tok]);
+        }
         out
     }
 
@@ -1057,8 +1674,14 @@ impl<'a> Inkling2Model<'a> {
             let l = self.verify_one(tok);
             return crate::ops::argmax(&l) as u32;
         }
-        let out = self.step_with(tok, |d, m| d.step_argmax(m, tok), |l| crate::ops::argmax(&l) as u32);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        let out = self.step_with(
+            tok,
+            |d, m| d.step_argmax(m, tok),
+            |l| crate::ops::argmax(&l) as u32,
+        );
+        if let Some(ng) = &mut self.ngram {
+            ng.accept(&[tok]);
+        }
         out
     }
 
@@ -1069,7 +1692,11 @@ impl<'a> Inkling2Model<'a> {
         logits.pop().unwrap_or_default()
     }
 
-    fn verify_batch(&mut self, cand: &[u32], capture_dspark: bool) -> (Vec<Vec<f32>>, Option<Vec<f32>>) {
+    fn verify_batch(
+        &mut self,
+        cand: &[u32],
+        capture_dspark: bool,
+    ) -> (Vec<Vec<f32>>, Option<Vec<f32>>) {
         let pos0 = self.toks.len();
         if self.device.is_none() && !self.no_device {
             self.device = device::Device::new(self).map(Box::new);
@@ -1089,7 +1716,9 @@ impl<'a> Inkling2Model<'a> {
                     }
                 },
                 Err(e) => {
-                    crate::say!("inkling2: no room in VRAM for verify ({e:#}); falling back to host");
+                    crate::say!(
+                        "inkling2: no room in VRAM for verify ({e:#}); falling back to host"
+                    );
                     d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
                     self.no_device = true;
                 }
@@ -1098,9 +1727,17 @@ impl<'a> Inkling2Model<'a> {
         self.host_verify_forward(cand, capture_dspark)
     }
 
-    fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>) {
+    fn commit_batch(
+        &mut self,
+        pos0: usize,
+        keep: usize,
+        nt: usize,
+        cand: &[u32],
+        feats: Option<&[f32]>,
+    ) {
         if let Some(d) = &self.device {
-            d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
+            d.commit_verify(self, pos0, keep, nt)
+                .expect("inkling2 commit_verify");
             self.toks.extend_from_slice(&cand[..keep]);
         }
         if let Some(ng) = &mut self.ngram {
@@ -1113,11 +1750,18 @@ impl<'a> Inkling2Model<'a> {
 
     fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
         // Drafts are verified in one batch on the GPU; without a device there is nothing to gain from them.
-        if self.device.is_none() && self.no_device { return Vec::new(); }
+        if self.device.is_none() && self.no_device {
+            return Vec::new();
+        }
         let cap_ng = max_draft.min(device::VERIFY_MAX - 1);
-        let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1);
+        let cap_ds = max_draft
+            .min(self.spec_draft_max)
+            .min(device::VERIFY_MAX - 1);
         let mut draft = Vec::new();
-        if cap_ng > 0 && let Some(ng) = &mut self.ngram && ng.cfg.is_enabled() {
+        if cap_ng > 0
+            && let Some(ng) = &mut self.ngram
+            && ng.cfg.is_enabled()
+        {
             draft = ng.draft(anchor_tok, cap_ng);
         }
         if draft.is_empty() && cap_ds > 0 && self.dspark.is_some() {
@@ -1186,7 +1830,11 @@ impl<'a> Inkling2Model<'a> {
         eos: &[u32],
         smp: &mut crate::ops::Sampler,
     ) -> Vec<u32> {
-        let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
+        let pure_greedy = smp.temp <= 0.0
+            && smp.repeat == 1.0
+            && smp.presence == 0.0
+            && smp.frequency == 0.0
+            && smp.dry_mult <= 0.0;
         if pure_greedy {
             return self.spec_step_argmax(anchor_tok, max_draft, eos);
         }
@@ -1210,7 +1858,10 @@ impl<'a> Inkling2Model<'a> {
         let mut bonus = None;
         for (j, &d_tok) in draft.iter().enumerate() {
             if smp.temp <= 0.0 {
-                let want = smp.pick(&logits[j]).unwrap_or_else(|_| crate::ops::argmax(&logits[j])) as u32;
+                let want = smp
+                    .pick(&logits[j])
+                    .unwrap_or_else(|_| crate::ops::argmax(&logits[j]))
+                    as u32;
                 if want == d_tok {
                     accepted += 1;
                     out.push(d_tok);
@@ -1244,7 +1895,11 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         if !hit_eos {
-            let b = bonus.unwrap_or_else(|| smp.pick(&logits[accepted]).unwrap_or_else(|_| crate::ops::argmax(&logits[accepted])) as u32);
+            let b = bonus.unwrap_or_else(|| {
+                smp.pick(&logits[accepted])
+                    .unwrap_or_else(|_| crate::ops::argmax(&logits[accepted]))
+                    as u32
+            });
             out.push(b);
         }
         let keep = 1 + accepted;
@@ -1275,7 +1930,12 @@ impl<'a> Inkling2Model<'a> {
         self.toks.clone_from(&ckpt.toks);
         self.slots.clone_from(&ckpt.slots);
         if let Some(d) = &mut self.device {
-            d.restore_checkpoint(&ckpt.dev_hist, &ckpt.dev_swa, ckpt.dev_synced, ckpt.dev_ahead);
+            d.restore_checkpoint(
+                &ckpt.dev_hist,
+                &ckpt.dev_swa,
+                ckpt.dev_synced,
+                ckpt.dev_ahead,
+            );
         }
         if let Some(ng) = &mut self.ngram {
             ng.begin(&self.toks);
@@ -1294,10 +1954,18 @@ impl<'a> Inkling2Model<'a> {
 
     /// Run a sequence of prompt tokens and/or raw vision embeddings (`Some(emb)` skips `tok_norm`, per `inkling2.cpp`).
     pub fn prefill_embds(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
-        if seq.is_empty() { return vec![]; }
-        assert!(self.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
+        if seq.is_empty() {
+            return vec![];
+        }
+        assert!(
+            self.toks.len() + seq.len() <= self.max_ctx,
+            "context is limited to {} tokens",
+            self.max_ctx
+        );
         let dump_or_trace = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        let env_chunk: Option<usize> = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok());
+        let env_chunk: Option<usize> = std::env::var("STRATA_DS_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok());
         let cap_ds = self.dspark.is_some();
         if !dump_or_trace && env_chunk != Some(0) {
             if self.device.is_none() && !self.no_device {
@@ -1308,7 +1976,9 @@ impl<'a> Inkling2Model<'a> {
                 let target_end = self.toks.len() + seq.len() - 1;
                 match d.prepare(self, target_end) {
                     Ok(()) => {
-                        let chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, device::pf_tokens());
+                        let chunk = env_chunk
+                            .unwrap_or(device::pf_tokens())
+                            .clamp(1, device::pf_tokens());
                         let mut logits = vec![];
                         let mut done = 0usize;
                         let mut failed = None;
@@ -1323,13 +1993,20 @@ impl<'a> Inkling2Model<'a> {
                                     }
                                     done += c.len();
                                     crate::term::prefilled(c.len());
-                                    if want { logits = l; }
+                                    if want {
+                                        logits = l;
+                                    }
                                 }
-                                Err(e) => { failed = Some(e); break; }
+                                Err(e) => {
+                                    failed = Some(e);
+                                    break;
+                                }
                             }
                         }
                         if let Some(e) = failed {
-                            crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
+                            crate::say!(
+                                "inkling2: GPU prefill failed ({e:#}); falling back to host chunk path"
+                            );
                             let pos = self.toks.len();
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
@@ -1337,15 +2014,21 @@ impl<'a> Inkling2Model<'a> {
                                 let want = done + (i + 1) * 512 >= seq.len();
                                 logits = self.run_seq(c, want);
                             }
-                            if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                            if let Some(ng) = &mut self.ngram {
+                                ng.begin(&self.toks);
+                            }
                             return logits;
                         }
                         self.device = Some(d);
-                        if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                        if let Some(ng) = &mut self.ngram {
+                            ng.begin(&self.toks);
+                        }
                         return logits;
                     }
                     Err(e) => {
-                        crate::say!("inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path");
+                        crate::say!(
+                            "inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path"
+                        );
                         let pos = self.toks.len();
                         d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                         self.no_device = true;
@@ -1354,16 +2037,27 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         let mut chunk = env_chunk.unwrap_or(512);
-        if dump_or_trace { chunk = 1; }
+        if dump_or_trace {
+            chunk = 1;
+        }
         let mut logits = vec![];
-        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
-        if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+        for (i, c) in seq.chunks(chunk.max(1)).enumerate() {
+            logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len());
+            crate::term::prefilled(c.len());
+        }
+        if let Some(ng) = &mut self.ngram {
+            ng.begin(&self.toks);
+        }
         logits
     }
 
     /// Host fallback for `verify_forward`: saves `slots` before running `cand`, computes all `nt` logits,
     /// and leaves `commit_batch` to restore/re-run when `keep < nt` (only hit when GPU is disabled).
-    fn host_verify_forward(&mut self, cand: &[u32], _capture_dspark: bool) -> (Vec<Vec<f32>>, Option<Vec<f32>>) {
+    fn host_verify_forward(
+        &mut self,
+        cand: &[u32],
+        _capture_dspark: bool,
+    ) -> (Vec<Vec<f32>>, Option<Vec<f32>>) {
         // ponytail: the host forward has no batched verify and no rollback, so it runs the anchor only and the
         // caller drops the drafts. Token by token it would cost a forward per draft and gain nothing.
         (vec![self.run(&cand[..1], true)], None)
@@ -1379,39 +2073,65 @@ impl<'a> Inkling2Model<'a> {
         let cfg = self.cfg.clone();
         let (pos, nt) = (self.toks.len(), seq.len());
         let t0 = std::time::Instant::now();
-        if let Some(d) = &mut self.device { d.to_host(&cfg, &self.layers, &mut self.slots, pos, self.max_ctx); }
-        assert!(pos + nt <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
+        if let Some(d) = &mut self.device {
+            d.to_host(&cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
+        }
+        assert!(
+            pos + nt <= self.max_ctx,
+            "context is limited to {} tokens",
+            self.max_ctx
+        );
         let n = cfg.n_embd;
-        let mut cur: Vec<Vec<f32>> = seq.iter().map(|&(tok, raw_emb)| {
-            if let Some(e) = raw_emb {
-                assert_eq!(e.len(), n, "embedding width mismatch");
-                e.to_vec()
-            } else {
-                assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
-                let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
-                self.tok_embd.row_into(tok as usize, &mut emb);
-                rms_norm_w(&emb, &self.tok_norm, cfg.eps, &mut cur);
-                cur
-            }
-        }).collect();
+        let mut cur: Vec<Vec<f32>> = seq
+            .iter()
+            .map(|&(tok, raw_emb)| {
+                if let Some(e) = raw_emb {
+                    assert_eq!(e.len(), n, "embedding width mismatch");
+                    e.to_vec()
+                } else {
+                    assert!(
+                        (tok as usize) < self.tok_embd.rows,
+                        "token {tok} is outside the vocabulary"
+                    );
+                    let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
+                    self.tok_embd.row_into(tok as usize, &mut emb);
+                    rms_norm_w(&emb, &self.tok_norm, cfg.eps, &mut cur);
+                    cur
+                }
+            })
+            .collect();
         let mut blocks: Vec<Vec<Vec<f32>>> = vec![vec![]; nt];
-        for il in 0..cfg.loop_start { cur = self.layer(il, il, cur, &mut blocks, None, pos); }
+        for il in 0..cfg.loop_start {
+            cur = self.layer(il, il, cur, &mut blocks, None, pos);
+        }
         // Every pass of the core starts from the prelude output.
         let (prelude, n_pre, core) = (cur.clone(), blocks[0].len(), cfg.loop_end - cfg.loop_start);
         for pass in 0..cfg.loop_count {
             // The bank of the previous pass, per token: its blocks after the first core block, and its output.
             let bank: Option<Vec<(Vec<Vec<f32>>, Vec<f32>)>> = (pass > 0).then(|| {
                 let outs = std::mem::replace(&mut cur, prelude.clone());
-                blocks.iter_mut().zip(outs).map(|(b, out)| (b.split_off(n_pre).into_iter().skip(1).collect(), out)).collect()
+                blocks
+                    .iter_mut()
+                    .zip(outs)
+                    .map(|(b, out)| (b.split_off(n_pre).into_iter().skip(1).collect(), out))
+                    .collect()
             });
             for ip in cfg.loop_start..cfg.loop_end {
-                let il = if pass == 0 { ip } else { cfg.n_layer + (pass - 1) * core + ip - cfg.loop_start };
+                let il = if pass == 0 {
+                    ip
+                } else {
+                    cfg.n_layer + (pass - 1) * core + ip - cfg.loop_start
+                };
                 let query = &self.loops[ip - cfg.loop_start].msg_query;
-                let msgs: Option<Vec<Vec<f32>>> = bank.as_ref().map(|bk| bk.par_iter().map(|(b, out)| mix(b, out, query)).collect());
+                let msgs: Option<Vec<Vec<f32>>> = bank
+                    .as_ref()
+                    .map(|bk| bk.par_iter().map(|(b, out)| mix(b, out, query)).collect());
                 cur = self.layer(il, ip, cur, &mut blocks, msgs.as_deref(), pos);
             }
         }
-        for il in cfg.loop_end..cfg.n_layer { cur = self.layer(il, il, cur, &mut blocks, None, pos); }
+        for il in cfg.loop_end..cfg.n_layer {
+            cur = self.layer(il, il, cur, &mut blocks, None, pos);
+        }
         self.toks.extend(seq.iter().map(|&(t, _)| t));
         let t = std::time::Instant::now();
         let mut logits = vec![];
@@ -1423,7 +2143,11 @@ impl<'a> Inkling2Model<'a> {
             logits = vec![0f32; self.output.rows];
             self.output.matvec(&h, &mut logits);
             logits.truncate(cfg.n_vocab);
-            if cfg.softcap != 0.0 { logits.par_iter_mut().for_each(|v| *v = cfg.softcap * (*v / cfg.softcap).tanh()); }
+            if cfg.softcap != 0.0 {
+                logits
+                    .par_iter_mut()
+                    .for_each(|v| *v = cfg.softcap * (*v / cfg.softcap).tanh());
+            }
         }
         self.lap(7, t);
         self.report(pos, nt, t0);
@@ -1435,9 +2159,20 @@ impl<'a> Inkling2Model<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
-            let parts: Vec<String> = PROF.iter().zip(&self.prof).map(|(n, c)| format!("{n} {:.1}", c.replace(0.0) * 1e3)).collect();
-            eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, cpu share {:.2} chunk {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get(), self.chunk_share.get());
+            let parts: Vec<String> = PROF
+                .iter()
+                .zip(&self.prof)
+                .map(|(n, c)| format!("{n} {:.1}", c.replace(0.0) * 1e3))
+                .collect();
+            eprintln!(
+                "PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, cpu share {:.2} chunk {:.2}",
+                t0.elapsed().as_secs_f64() * 1e3,
+                parts.join(", "),
+                ex[0].swap(0, Relaxed),
+                ex[1].swap(0, Relaxed),
+                self.cpu_share.get(),
+                self.chunk_share.get()
+            );
         }
     }
 }
@@ -1449,27 +2184,44 @@ mod tests {
     #[test]
     fn f16_dot_and_axpy_follow_the_f16_values() {
         let x: Vec<f32> = (0..77).map(|i| (i as f32 * 0.37).sin()).collect();
-        let w: Vec<f16> = (0..77).map(|i| f16::from_f32((i as f32 * 0.11).cos())).collect();
+        let w: Vec<f16> = (0..77)
+            .map(|i| f16::from_f32((i as f32 * 0.11).cos()))
+            .collect();
         let want: f32 = w.iter().zip(&x).map(|(w, x)| w.to_f32() * x).sum();
         assert!((dot_h(&w, &x) - want).abs() < 1e-5);
         let mut o = x.clone();
         axpy_h(&mut o, 0.5, &w);
-        for i in 0..77 { assert!((o[i] - (x[i] + 0.5 * w[i].to_f32())).abs() < 1e-6); }
+        for i in 0..77 {
+            assert!((o[i] - (x[i] + 0.5 * w[i].to_f32())).abs() < 1e-6);
+        }
     }
 
     #[test]
     fn rows_in_one_pass_follow_the_row_kernels_and_do_not_depend_on_the_row_count() {
         let (n, hd) = (5, 64);
-        let w: Vec<f16> = (0..n * hd).map(|i| f16::from_f32((i as f32 * 0.11).cos())).collect();
+        let w: Vec<f16> = (0..n * hd)
+            .map(|i| f16::from_f32((i as f32 * 0.11).cos()))
+            .collect();
         let x: Vec<f32> = (0..3 * hd).map(|i| (i as f32 * 0.37).sin()).collect();
         let (mut p, mut o) = (vec![0f32; 3 * n], vec![0.25f32; 3 * hd]);
         dots_h(&mut p, 0.5, &w, &x, n);
         mix_h(&mut o, &p, &w, n);
         for j in 0..3 {
-            for a in 0..n { assert!((p[j * n + a] - 0.5 * dot_h(&w[a * hd..(a + 1) * hd], &x[j * hd..(j + 1) * hd])).abs() < 1e-5); }
+            for a in 0..n {
+                assert!(
+                    (p[j * n + a]
+                        - 0.5 * dot_h(&w[a * hd..(a + 1) * hd], &x[j * hd..(j + 1) * hd]))
+                    .abs()
+                        < 1e-5
+                );
+            }
             let mut want = vec![0.25f32; hd];
-            for a in 0..n { axpy_h(&mut want, p[j * n + a], &w[a * hd..(a + 1) * hd]); }
-            for i in 0..hd { assert!((o[j * hd + i] - want[i]).abs() < 1e-4); }
+            for a in 0..n {
+                axpy_h(&mut want, p[j * n + a], &w[a * hd..(a + 1) * hd]);
+            }
+            for i in 0..hd {
+                assert!((o[j * hd + i] - want[i]).abs() < 1e-4);
+            }
             // A row alone: the same bits as in the pass of three.
             let (mut p1, mut o1) = (vec![0f32; n], vec![0.25f32; hd]);
             dots_h(&mut p1, 0.5, &w, &x[j * hd..(j + 1) * hd], n);
@@ -1486,7 +2238,10 @@ mod tests {
             assert!((tanh(x) - x.tanh()).abs() < 3e-7, "tanh({x})");
             x += 0.0137;
         }
-        assert_eq!((tanh(-50.0), tanh(50.0), exp(-1e9)), (-1.0, 1.0, exp(-87.0)));
+        assert_eq!(
+            (tanh(-50.0), tanh(50.0), exp(-1e9)),
+            (-1.0, 1.0, exp(-87.0))
+        );
     }
 
     #[test]
@@ -1495,11 +2250,26 @@ mod tests {
         let w = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0];
         let mut hist = vec![];
         let s = 0.5; // 1/sqrt(n_conv + 1)
-        assert_eq!(convolve(&[1.0, 5.0], &w, None, &mut hist, 3), vec![(1.0 + 100.0) * s, 5.0 * s]);
-        assert_eq!(convolve(&[2.0, 5.0], &w, None, &mut hist, 3), vec![(2.0 + 10.0 + 200.0) * s, 5.0 * s]);
-        assert_eq!(convolve(&[3.0, 5.0], &w, None, &mut hist, 3), vec![(3.0 + 1.0 + 20.0 + 300.0) * s, 5.0 * s]);
+        assert_eq!(
+            convolve(&[1.0, 5.0], &w, None, &mut hist, 3),
+            vec![(1.0 + 100.0) * s, 5.0 * s]
+        );
+        assert_eq!(
+            convolve(&[2.0, 5.0], &w, None, &mut hist, 3),
+            vec![(2.0 + 10.0 + 200.0) * s, 5.0 * s]
+        );
+        assert_eq!(
+            convolve(&[3.0, 5.0], &w, None, &mut hist, 3),
+            vec![(3.0 + 1.0 + 20.0 + 300.0) * s, 5.0 * s]
+        );
         // Taps: one head over both channels; lag 0 is the current input, lag 2 the oldest.
-        let got = convolve(&[4.0, 5.0], &[0.0; 6], Some(&[1.0, 0.0, 10.0]), &mut hist, 3);
+        let got = convolve(
+            &[4.0, 5.0],
+            &[0.0; 6],
+            Some(&[1.0, 0.0, 10.0]),
+            &mut hist,
+            3,
+        );
         let s = 1.0 / 7f32.sqrt();
         assert_eq!(got, vec![(4.0 + 4.0 + 20.0) * s, (5.0 + 5.0 + 50.0) * s]);
     }
@@ -1516,6 +2286,9 @@ mod tests {
     fn mix_of_equal_scores_is_the_mean_of_the_normed_states() {
         let got = mix(&[vec![2.0, 0.0]], &[0.0, 3.0], &[0.0, 0.0]);
         let r = 2f32.sqrt() / 2.0;
-        assert!((got[0] - r).abs() < 1e-4 && (got[1] - r).abs() < 1e-4, "{got:?}");
+        assert!(
+            (got[0] - r).abs() < 1e-4 && (got[1] - r).abs() < 1e-4,
+            "{got:?}"
+        );
     }
 }

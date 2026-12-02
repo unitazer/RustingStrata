@@ -119,22 +119,48 @@ impl BoundaryBatch {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(self.version == BOUNDARY_VERSION, "unsupported boundary version {}", self.version);
-        ensure!(self.layer_end >= self.layer_start, "invalid layer range {}..{}", self.layer_start, self.layer_end);
+        ensure!(
+            self.version == BOUNDARY_VERSION,
+            "unsupported boundary version {}",
+            self.version
+        );
+        ensure!(
+            self.layer_end >= self.layer_start,
+            "invalid layer range {}..{}",
+            self.layer_start,
+            self.layer_end
+        );
         ensure!(self.nt > 0, "boundary nt must be > 0");
         ensure!(self.n_embd > 0, "boundary n_embd must be > 0");
         if self.flags.has_mrope {
-            ensure!(self.mrope_pos.len() == 8, "mrope_pos must contain 8 i32s, got {}", self.mrope_pos.len());
+            ensure!(
+                self.mrope_pos.len() == 8,
+                "mrope_pos must contain 8 i32s, got {}",
+                self.mrope_pos.len()
+            );
         }
         if let Some(emb) = &self.emb {
-            ensure!(self.flags.has_emb, "emb present but has_emb flag is not set");
+            ensure!(
+                self.flags.has_emb,
+                "emb present but has_emb flag is not set"
+            );
             ensure!(!emb.is_empty(), "emb must not be empty when present");
-            ensure!(emb.len() % self.nt as usize == 0, "emb length {} not divisible by nt {}", emb.len(), self.nt);
+            ensure!(
+                emb.len() % self.nt as usize == 0,
+                "emb length {} not divisible by nt {}",
+                emb.len(),
+                self.nt
+            );
         } else {
             ensure!(!self.flags.has_emb, "has_emb flag set but emb is missing");
         }
         let expected_min = self.nt as usize;
-        ensure!(self.x.len() >= expected_min, "x payload too small: {} for nt {}", self.x.len(), self.nt);
+        ensure!(
+            self.x.len() >= expected_min,
+            "x payload too small: {} for nt {}",
+            self.x.len(),
+            self.nt
+        );
         Ok(())
     }
 
@@ -149,7 +175,10 @@ impl BoundaryBatch {
     }
 
     pub fn layer_range(&self) -> LayerRange {
-        LayerRange { start: self.layer_start, end: self.layer_end }
+        LayerRange {
+            start: self.layer_start,
+            end: self.layer_end,
+        }
     }
 }
 
@@ -157,7 +186,12 @@ fn f32_slice_as_bytes(v: &[f32]) -> &[u8] {
     // Safety: f32 has no padding and native-endian bytes are the intended wire
     // format for local/raw activation transport. Callers that need a specific
     // endianness must convert explicitly.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * std::mem::size_of::<f32>()) }
+    unsafe {
+        std::slice::from_raw_parts(
+            v.as_ptr().cast::<u8>(),
+            v.len() * std::mem::size_of::<f32>(),
+        )
+    }
 }
 
 /// Per-request execution state owned by an executor.
@@ -259,19 +293,27 @@ pub trait StageExecutor: Send {
     fn stats(&self) -> ExecutorStats;
 
     /// Greedy draft tokens proposed after last terminal decode (MTP/spec). Default: none.
-    fn take_draft_tokens(&mut self) -> Vec<u32> { Vec::new() }
+    fn take_draft_tokens(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
 
     /// Set number of draft tokens to propose on terminal decode. Default: ignore.
     fn set_mtp_draft_n(&mut self, _n: usize) {}
 
     /// Whether this executor supports speculative rollback. Default: false.
-    fn supports_rollback(&self) -> bool { false }
+    fn supports_rollback(&self) -> bool {
+        false
+    }
 
     /// Save rollback point for speculative verification. Default: unsupported.
-    fn save_rollback(&mut self) -> anyhow::Result<()> { bail!("rollback not supported for this executor") }
+    fn save_rollback(&mut self) -> anyhow::Result<()> {
+        bail!("rollback not supported for this executor")
+    }
 
     /// Restore rollback point after speculative mismatch. Default: unsupported.
-    fn restore_rollback(&mut self) -> anyhow::Result<()> { bail!("rollback not supported for this executor") }
+    fn restore_rollback(&mut self) -> anyhow::Result<()> {
+        bail!("rollback not supported for this executor")
+    }
 
     /// Discard rollback point after speculative accept. Default: no-op.
     fn clear_rollback(&mut self) {}
@@ -322,7 +364,13 @@ mod tests {
 
     #[test]
     fn state_snapshot_default_is_extensible() {
-        let s = StateSnapshot { request_id: 9, layer_start: 0, layer_end: 4, pos: 12, ..Default::default() };
+        let s = StateSnapshot {
+            request_id: 9,
+            layer_start: 0,
+            layer_end: 4,
+            pos: 12,
+            ..Default::default()
+        };
         let json = serde_json::to_string(&s).expect("serialize");
         let back: StateSnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.request_id, 9);

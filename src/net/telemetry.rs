@@ -11,7 +11,11 @@ pub struct Ewma {
 
 impl Ewma {
     pub fn new(alpha: f64) -> Self {
-        let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         Self { alpha, value: None }
     }
 
@@ -153,7 +157,11 @@ impl LatencyTracker {
         }
         let mut v: Vec<f64> = self.recent.iter().copied().collect();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 };
+        let p = if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let idx = ((v.len() - 1) as f64 * p).round() as usize;
         v.get(idx).copied()
     }
@@ -265,7 +273,9 @@ pub struct RttTracker {
 
 impl RttTracker {
     pub fn new(alpha: f64, recent_cap: usize) -> Self {
-        Self { latency: LatencyTracker::new(alpha, recent_cap) }
+        Self {
+            latency: LatencyTracker::new(alpha, recent_cap),
+        }
     }
 
     pub fn record_rtt(&mut self, rtt: Duration) {
@@ -291,6 +301,274 @@ impl RttTracker {
     pub fn snapshot(&self) -> LatencySnapshot {
         self.latency.snapshot()
     }
+}
+
+/// Pipeline stage phase for stage-timing telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagePhase {
+    Prefill,
+    Decode,
+}
+
+impl StagePhase {
+    pub const ALL: [StagePhase; 2] = [StagePhase::Prefill, StagePhase::Decode];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StagePhase::Prefill => "prefill",
+            StagePhase::Decode => "decode",
+        }
+    }
+}
+
+/// Coarse KV/context bucket for stage-timing normalization.
+/// Buckets are MVP-tunable constants; boundaries are in KV tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBucketId {
+    C0_4k,
+    C4k_16k,
+    C16k_32k,
+    C32kPlus,
+}
+
+impl ContextBucketId {
+    pub const ALL: [ContextBucketId; 4] = [
+        ContextBucketId::C0_4k,
+        ContextBucketId::C4k_16k,
+        ContextBucketId::C16k_32k,
+        ContextBucketId::C32kPlus,
+    ];
+
+    pub fn from_kv(kv_length: u32) -> Self {
+        match kv_length {
+            0..=4095 => ContextBucketId::C0_4k,
+            4096..=16383 => ContextBucketId::C4k_16k,
+            16384..=32767 => ContextBucketId::C16k_32k,
+            _ => ContextBucketId::C32kPlus,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ContextBucketId::C0_4k => "0-4k",
+            ContextBucketId::C4k_16k => "4k-16k",
+            ContextBucketId::C16k_32k => "16k-32k",
+            ContextBucketId::C32kPlus => "32k+",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            ContextBucketId::C0_4k => 0,
+            ContextBucketId::C4k_16k => 1,
+            ContextBucketId::C16k_32k => 2,
+            ContextBucketId::C32kPlus => 3,
+        }
+    }
+}
+
+fn clamp_stage_ms(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Raw stage-timing sample. Components are in milliseconds.
+/// `effective_stage_ms = input_wait + compute + memory_stall + output_send`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageTimingSample {
+    pub phase: Option<StagePhase>,
+    pub context_bucket: Option<ContextBucketId>,
+    pub input_wait_ms: f64,
+    pub compute_ms: f64,
+    pub memory_stall_ms: f64,
+    pub output_send_ms: f64,
+    pub queue_wait_ms: f64,
+    pub tokens_processed: u32,
+    pub owned_layers: u32,
+    pub kv_length: u32,
+    pub activation_bytes_in: u64,
+    pub activation_bytes_out: u64,
+}
+
+impl Default for StageTimingSample {
+    fn default() -> Self {
+        Self {
+            phase: None,
+            context_bucket: None,
+            input_wait_ms: 0.0,
+            compute_ms: 0.0,
+            memory_stall_ms: 0.0,
+            output_send_ms: 0.0,
+            queue_wait_ms: 0.0,
+            tokens_processed: 0,
+            owned_layers: 0,
+            kv_length: 0,
+            activation_bytes_in: 0,
+            activation_bytes_out: 0,
+        }
+    }
+}
+
+impl StageTimingSample {
+    pub fn effective_stage_ms(&self) -> f64 {
+        clamp_stage_ms(self.input_wait_ms)
+            + clamp_stage_ms(self.compute_ms)
+            + clamp_stage_ms(self.memory_stall_ms)
+            + clamp_stage_ms(self.output_send_ms)
+    }
+
+    /// Normalized stage cost per owned layer. Returns None when normalization
+    /// is invalid (no owned layers, no tokens, or non-finite result).
+    pub fn ms_per_layer(&self) -> Option<f64> {
+        if self.owned_layers == 0 || self.tokens_processed == 0 {
+            return None;
+        }
+        let ms = self.effective_stage_ms();
+        let per_layer = ms / self.owned_layers as f64;
+        (per_layer.is_finite() && per_layer >= 0.0).then_some(per_layer)
+    }
+
+    /// Resolve phase+bucket, using KV length when bucket is not explicit.
+    pub fn phase_bucket(&self) -> Option<(StagePhase, ContextBucketId)> {
+        let phase = self.phase?;
+        let bucket = self
+            .context_bucket
+            .unwrap_or_else(|| ContextBucketId::from_kv(self.kv_length));
+        Some((phase, bucket))
+    }
+
+    fn is_valid_for_ewma(&self) -> bool {
+        self.phase_bucket().is_some() && self.ms_per_layer().is_some()
+    }
+}
+
+/// EWMA snapshot for one (phase, context bucket).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StageTimingEwmaSnapshot {
+    pub phase: Option<StagePhase>,
+    pub bucket: Option<ContextBucketId>,
+    pub ewma_ms_per_layer: Option<f64>,
+    pub ewma_effective_stage_ms: Option<f64>,
+    pub sample_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StageTimingBucketEwma {
+    ms_per_layer: Ewma,
+    effective_stage_ms: Ewma,
+    sample_count: u64,
+}
+
+impl StageTimingBucketEwma {
+    fn new(alpha: f64) -> Self {
+        Self {
+            ms_per_layer: Ewma::new(alpha),
+            effective_stage_ms: Ewma::new(alpha),
+            sample_count: 0,
+        }
+    }
+
+    fn record(&mut self, sample: &StageTimingSample) {
+        let Some(ms_per_layer) = sample.ms_per_layer() else {
+            return;
+        };
+        let effective = sample.effective_stage_ms();
+        if !effective.is_finite() || effective < 0.0 {
+            return;
+        }
+        self.ms_per_layer.update(ms_per_layer);
+        self.effective_stage_ms.update(effective);
+        self.sample_count = self.sample_count.saturating_add(1);
+    }
+
+    fn snapshot(&self, phase: StagePhase, bucket: ContextBucketId) -> StageTimingEwmaSnapshot {
+        StageTimingEwmaSnapshot {
+            phase: Some(phase),
+            bucket: Some(bucket),
+            ewma_ms_per_layer: self.ms_per_layer.value(),
+            ewma_effective_stage_ms: self.effective_stage_ms.value(),
+            sample_count: self.sample_count,
+        }
+    }
+}
+
+/// Tracks per-(phase,bucket) stage timing EWMA. Invalid samples are skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageTimingTracker {
+    alpha: f64,
+    buckets: Vec<StageTimingBucketEwma>,
+}
+
+impl StageTimingTracker {
+    pub fn new(alpha: f64) -> Self {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let buckets = (0..(StagePhase::ALL.len() * ContextBucketId::ALL.len()))
+            .map(|_| StageTimingBucketEwma::new(alpha))
+            .collect();
+        Self { alpha, buckets }
+    }
+
+    fn bucket_index(phase: StagePhase, bucket: ContextBucketId) -> usize {
+        let phase_idx = match phase {
+            StagePhase::Prefill => 0,
+            StagePhase::Decode => 1,
+        };
+        phase_idx * ContextBucketId::ALL.len() + bucket.index()
+    }
+
+    pub fn record(&mut self, sample: &StageTimingSample) {
+        if !sample.is_valid_for_ewma() {
+            return;
+        }
+        let Some((phase, bucket)) = sample.phase_bucket() else {
+            return;
+        };
+        let idx = Self::bucket_index(phase, bucket);
+        if let Some(entry) = self.buckets.get_mut(idx) {
+            entry.record(sample);
+        }
+    }
+
+    pub fn get(
+        &self,
+        phase: StagePhase,
+        bucket: ContextBucketId,
+    ) -> Option<StageTimingEwmaSnapshot> {
+        let idx = Self::bucket_index(phase, bucket);
+        self.buckets.get(idx).map(|b| b.snapshot(phase, bucket))
+    }
+
+    pub fn snapshot(&self) -> StageTimingSnapshot {
+        let mut entries = Vec::with_capacity(self.buckets.len());
+        for phase in StagePhase::ALL {
+            for bucket in ContextBucketId::ALL {
+                if let Some(entry) = self.get(phase, bucket) {
+                    if entry.sample_count > 0 {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        StageTimingSnapshot {
+            alpha: self.alpha,
+            entries,
+        }
+    }
+}
+
+/// Serializable snapshot of stage timing EWMA state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StageTimingSnapshot {
+    pub alpha: f64,
+    pub entries: Vec<StageTimingEwmaSnapshot>,
 }
 
 /// Per-link stats snapshot, suitable for scheduler/control-plane reporting.
@@ -476,7 +754,9 @@ fn sample_self_stat() -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
     let majflt = fields.get(9).and_then(|v| v.parse::<u64>().ok());
     let rss_pages = fields.get(21).and_then(|v| v.parse::<i64>().ok());
     let page_size = page_size_bytes();
-    let rss_bytes = rss_pages.and_then(|p| u64::try_from(p).ok()).map(|p| p.saturating_mul(page_size));
+    let rss_bytes = rss_pages
+        .and_then(|p| u64::try_from(p).ok())
+        .map(|p| p.saturating_mul(page_size));
     Some((rss_bytes, minflt, majflt))
 }
 
@@ -573,5 +853,157 @@ mod tests {
         assert_eq!(s.source, MemoryPressureSource::Fallback);
         assert!(s.total_bytes.is_none());
         assert!(!s.is_pressured(0.5));
+    }
+
+    #[test]
+    fn context_bucket_maps_kv_ranges() {
+        assert_eq!(ContextBucketId::from_kv(0), ContextBucketId::C0_4k);
+        assert_eq!(ContextBucketId::from_kv(4095), ContextBucketId::C0_4k);
+        assert_eq!(ContextBucketId::from_kv(4096), ContextBucketId::C4k_16k);
+        assert_eq!(ContextBucketId::from_kv(16383), ContextBucketId::C4k_16k);
+        assert_eq!(ContextBucketId::from_kv(16384), ContextBucketId::C16k_32k);
+        assert_eq!(ContextBucketId::from_kv(32767), ContextBucketId::C16k_32k);
+        assert_eq!(ContextBucketId::from_kv(32768), ContextBucketId::C32kPlus);
+        assert_eq!(ContextBucketId::C16k_32k.label(), "16k-32k");
+    }
+
+    #[test]
+    fn stage_timing_sample_effective_and_normalization() {
+        let sample = StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            context_bucket: Some(ContextBucketId::C0_4k),
+            input_wait_ms: 1.0,
+            compute_ms: 2.0,
+            memory_stall_ms: 0.5,
+            output_send_ms: 0.25,
+            queue_wait_ms: 9.0, // excluded from effective stage time
+            tokens_processed: 2,
+            owned_layers: 4,
+            kv_length: 128,
+            ..Default::default()
+        };
+        assert!((sample.effective_stage_ms() - 3.75).abs() < 1e-9);
+        assert!((sample.ms_per_layer().unwrap() - 0.9375).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stage_timing_sample_clamps_invalid_components() {
+        let sample = StageTimingSample {
+            phase: Some(StagePhase::Prefill),
+            input_wait_ms: -1.0,
+            compute_ms: f64::NAN,
+            memory_stall_ms: f64::INFINITY,
+            output_send_ms: 2.0,
+            tokens_processed: 1,
+            owned_layers: 2,
+            kv_length: 5000,
+            ..Default::default()
+        };
+        assert!((sample.effective_stage_ms() - 2.0).abs() < 1e-9);
+        assert!((sample.ms_per_layer().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(
+            sample.phase_bucket(),
+            Some((StagePhase::Prefill, ContextBucketId::C4k_16k))
+        );
+    }
+
+    #[test]
+    fn stage_timing_sample_invalid_normalization_returns_none() {
+        let no_layers = StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            compute_ms: 1.0,
+            tokens_processed: 1,
+            owned_layers: 0,
+            ..Default::default()
+        };
+        assert_eq!(no_layers.ms_per_layer(), None);
+        let no_tokens = StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            compute_ms: 1.0,
+            tokens_processed: 0,
+            owned_layers: 2,
+            ..Default::default()
+        };
+        assert_eq!(no_tokens.ms_per_layer(), None);
+    }
+
+    #[test]
+    fn stage_timing_tracker_updates_per_phase_bucket() {
+        let mut tracker = StageTimingTracker::new(1.0);
+        tracker.record(&StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            context_bucket: Some(ContextBucketId::C0_4k),
+            compute_ms: 10.0,
+            tokens_processed: 1,
+            owned_layers: 2,
+            ..Default::default()
+        });
+        tracker.record(&StageTimingSample {
+            phase: Some(StagePhase::Prefill),
+            context_bucket: Some(ContextBucketId::C4k_16k),
+            compute_ms: 20.0,
+            tokens_processed: 1,
+            owned_layers: 4,
+            ..Default::default()
+        });
+        let decode = tracker
+            .get(StagePhase::Decode, ContextBucketId::C0_4k)
+            .unwrap();
+        assert_eq!(decode.sample_count, 1);
+        assert!((decode.ewma_ms_per_layer.unwrap() - 5.0).abs() < 1e-9);
+        let prefill = tracker
+            .get(StagePhase::Prefill, ContextBucketId::C4k_16k)
+            .unwrap();
+        assert_eq!(prefill.sample_count, 1);
+        assert!((prefill.ewma_ms_per_layer.unwrap() - 5.0).abs() < 1e-9);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.entries.len(), 2);
+    }
+
+    #[test]
+    fn stage_timing_tracker_skips_invalid_samples() {
+        let mut tracker = StageTimingTracker::new(0.5);
+        // Missing phase -> skipped.
+        tracker.record(&StageTimingSample {
+            phase: None,
+            compute_ms: 1.0,
+            tokens_processed: 1,
+            owned_layers: 1,
+            ..Default::default()
+        });
+        // Invalid normalization (no tokens) -> skipped.
+        tracker.record(&StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            compute_ms: 1.0,
+            tokens_processed: 0,
+            owned_layers: 1,
+            ..Default::default()
+        });
+        // Invalid normalization (no owned layers) -> skipped.
+        tracker.record(&StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            compute_ms: 1.0,
+            tokens_processed: 1,
+            owned_layers: 0,
+            ..Default::default()
+        });
+        assert!(tracker.snapshot().entries.is_empty());
+
+        // Non-finite components are clamped to 0; sample remains valid.
+        tracker.record(&StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            compute_ms: f64::NAN,
+            input_wait_ms: f64::NAN,
+            memory_stall_ms: f64::NAN,
+            output_send_ms: f64::NAN,
+            tokens_processed: 1,
+            owned_layers: 1,
+            ..Default::default()
+        });
+        let snap = tracker
+            .get(StagePhase::Decode, ContextBucketId::C0_4k)
+            .unwrap();
+        assert_eq!(snap.sample_count, 1);
+        assert_eq!(snap.ewma_ms_per_layer, Some(0.0));
     }
 }

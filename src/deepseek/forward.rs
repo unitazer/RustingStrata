@@ -67,43 +67,108 @@ pub struct DsModel<'a> {
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
-    if limit > 1e-6 { swiglu_clamp(gate, up, limit) } else { gate / (1.0 + (-gate).exp()) * up }
+    if limit > 1e-6 {
+        swiglu_clamp(gate, up, limit)
+    } else {
+        gate / (1.0 + (-gate).exp()) * up
+    }
 }
 
 impl<'a> DsModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = DsConfig::from_gguf(g)?;
         let rope_for = |k: AttnKind| match k {
-            AttnKind::Window => Rope::new(cfg.rope_base, 1.0, 0.0, cfg.n_rot, 0, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
-            _ => Rope::new(cfg.compress_rope_base, 1.0 / cfg.yarn_factor, 1.0, cfg.n_rot, cfg.yarn_orig_ctx as u32, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
+            AttnKind::Window => Rope::new(
+                cfg.rope_base,
+                1.0,
+                0.0,
+                cfg.n_rot,
+                0,
+                cfg.yarn_beta_fast,
+                cfg.yarn_beta_slow,
+            ),
+            _ => Rope::new(
+                cfg.compress_rope_base,
+                1.0 / cfg.yarn_factor,
+                1.0,
+                cfg.n_rot,
+                cfg.yarn_orig_ctx as u32,
+                cfg.yarn_beta_fast,
+                cfg.yarn_beta_slow,
+            ),
         };
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
-            let hcw = |s: &str| -> Result<Hcw> { Ok(Hcw { f: m(&format!("hc_{s}_fn.weight"))?, base: v(&format!("hc_{s}_base.weight"))?, scale: v(&format!("hc_{s}_scale.weight"))? }) };
+            let hcw = |s: &str| -> Result<Hcw> {
+                Ok(Hcw {
+                    f: m(&format!("hc_{s}_fn.weight"))?,
+                    base: v(&format!("hc_{s}_base.weight"))?,
+                    scale: v(&format!("hc_{s}_scale.weight"))?,
+                })
+            };
             let comp = if cfg.kv_src[il] == il as i32 {
                 Some(CompW {
                     kv: m("attn_compressor_kv.weight")?,
-                    gate: if cfg.attn[il] == AttnKind::Csa { Some(m("attn_compressor_gate.weight")?) } else { None },
+                    gate: if cfg.attn[il] == AttnKind::Csa {
+                        Some(m("attn_compressor_gate.weight")?)
+                    } else {
+                        None
+                    },
                     norm: v("attn_compressor_norm.weight")?,
                 })
-            } else { None };
-            let engram = if cfg.engram_index(il).is_some() { Some((m("engram_kv.weight")?, v("engram_gate.weight")?)) } else { None };
+            } else {
+                None
+            };
+            let engram = if cfg.engram_index(il).is_some() {
+                Some((m("engram_kv.weight")?, v("engram_gate.weight")?))
+            } else {
+                None
+            };
             layers.push(Layer {
-                attn_norm: v("attn_norm.weight")?, sinks: v("attn_sinks.weight")?, q_a_norm: v("attn_q_a_norm.weight")?, kv_a_norm: v("attn_kv_a_norm.weight")?,
-                wq_a: m("attn_q_a.weight")?, wq_b: m("attn_q_b.weight")?, wkv: m("attn_kv.weight")?, wo_a: Mat::load_groups(g, &format!("blk.{il}.attn_output_a.weight"), cfg.o_groups)?, wo_b: m("attn_output_b.weight")?,
-                hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, ffn_norm: v("ffn_norm.weight")?, gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
-                gexps: m("ffn_gate_exps.weight")?, uexps: m("ffn_up_exps.weight")?, dexps: m("ffn_down_exps.weight")?,
-                gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
-                comp, engram, rope: rope_for(cfg.attn[il]),
+                attn_norm: v("attn_norm.weight")?,
+                sinks: v("attn_sinks.weight")?,
+                q_a_norm: v("attn_q_a_norm.weight")?,
+                kv_a_norm: v("attn_kv_a_norm.weight")?,
+                wq_a: m("attn_q_a.weight")?,
+                wq_b: m("attn_q_b.weight")?,
+                wkv: m("attn_kv.weight")?,
+                wo_a: Mat::load_groups(g, &format!("blk.{il}.attn_output_a.weight"), cfg.o_groups)?,
+                wo_b: m("attn_output_b.weight")?,
+                hc_attn: hcw("attn")?,
+                hc_ffn: hcw("ffn")?,
+                ffn_norm: v("ffn_norm.weight")?,
+                gate_inp: m("ffn_gate_inp.weight")?,
+                bias: v("exp_probs_b.bias")?,
+                gexps: m("ffn_gate_exps.weight")?,
+                uexps: m("ffn_up_exps.weight")?,
+                dexps: m("ffn_down_exps.weight")?,
+                gsh: m("ffn_gate_shexp.weight")?,
+                ush: m("ffn_up_shexp.weight")?,
+                dsh: m("ffn_down_shexp.weight")?,
+                comp,
+                engram,
+                rope: rope_for(cfg.attn[il]),
             });
         }
-        let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        let engram_tab = if cfg.engram.is_some() {
+            Some(Mat::load(g, "per_layer_token_embd.weight")?)
+        } else {
+            None
+        };
         let n = cfg.n_layer;
         Ok(DsModel {
-            tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), pre_prev: [1.0, 0.0, 0.0, 0.0], toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            tok_embd: Mat::load(g, "token_embd.weight")?,
+            out_norm: vec_f32(g, "output_norm.weight")?,
+            out_w: Mat::load(g, "output.weight")?,
+            engram_tab,
+            layers,
+            cache: (0..n).map(|_| Cache::default()).collect(),
+            pre_prev: [1.0, 0.0, 0.0, 0.0],
+            toks: vec![],
+            trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            cfg,
         })
     }
 
@@ -117,14 +182,33 @@ impl<'a> DsModel<'a> {
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
         if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
             use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
+            let fname = if il < 0 {
+                format!("{dir}/{name}.f32")
+            } else {
+                format!("{dir}/{name}-{il}.f32")
+            };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(fname)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
         }
         if self.trace {
             let n = v.len();
             let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
+            eprintln!(
+                "TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}",
+                f(0),
+                f(1),
+                f(2),
+                f(n - 3),
+                f(n - 2),
+                f(n - 1),
+                v.iter().sum::<f32>()
+            );
         }
     }
 
@@ -153,7 +237,10 @@ impl<'a> DsModel<'a> {
             for h in 0..nh {
                 let col = (o - 1) * nh + h;
                 let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
-                tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
+                tab.row_into(
+                    id as usize,
+                    &mut rows[col * en.head_dim..(col + 1) * en.head_dim],
+                );
             }
         }
         let n = self.cfg.n_embd;
@@ -163,7 +250,10 @@ impl<'a> DsModel<'a> {
         for s in 0..4 {
             rms_norm(&x[s * n..(s + 1) * n], self.cfg.eps, &mut xn);
             rms_norm(&kv[s * n..(s + 1) * n], self.cfg.eps, &mut kn);
-            let dot = (0..n).map(|j| xn[j] * kn[j] * gatew[s * n + j]).sum::<f32>() / (n as f32).sqrt();
+            let dot = (0..n)
+                .map(|j| xn[j] * kn[j] * gatew[s * n + j])
+                .sum::<f32>()
+                / (n as f32).sqrt();
             let g = 1.0 / (1.0 + (-(dot.signum() * dot.abs().max(1e-6).sqrt())).exp());
             for j in 0..n {
                 x[s * n + j] += kv[4 * n + j] * g;
@@ -176,7 +266,13 @@ impl<'a> DsModel<'a> {
         rms_norm(x, self.cfg.eps, &mut xn);
         let mut mixes = vec![0f32; 24];
         h.f.matvec(&xn, &mut mixes);
-        hc_coeffs(&mixes, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)
+        hc_coeffs(
+            &mixes,
+            &h.scale,
+            &h.base,
+            self.cfg.hc_eps,
+            self.cfg.hc_iters,
+        )
     }
 
     fn attention(&mut self, il: usize, pos: usize, cur: &[f32]) -> Vec<f32> {
@@ -185,7 +281,10 @@ impl<'a> DsModel<'a> {
         let l = &self.layers[il];
         // wq_a, wkv and the compressor's kv/gate all read `cur`: one GPU round trip.
         let mut first = vec![l.wq_a, l.wkv];
-        if let Some(cw) = &l.comp { first.push(cw.kv); first.extend(cw.gate); }
+        if let Some(cw) = &l.comp {
+            first.push(cw.kv);
+            first.extend(cw.gate);
+        }
         let y0 = matvec_many(&first, cur, 0);
         let (qa, kv0_pre) = (y0[..cfg.q_lora].to_vec(), &y0[cfg.q_lora..]);
         let mut qr = vec![0f32; cfg.q_lora];
@@ -205,17 +304,29 @@ impl<'a> DsModel<'a> {
 
         // compressor on source layers
         let src = cfg.kv_src[il].max(0) as usize;
-        let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let ratio = match cfg.attn[il] {
+            AttnKind::Window => 0,
+            AttnKind::Csa => 2,
+            AttnKind::Hca => 1,
+        };
         if let Some(cw) = &self.layers[il].comp {
             let v = kv0_pre[hd..2 * hd].to_vec();
-            let s = if cw.gate.is_some() { kv0_pre[2 * hd..3 * hd].to_vec() } else { vec![0f32; hd] };
+            let s = if cw.gate.is_some() {
+                kv0_pre[2 * hd..3 * hd].to_vec()
+            } else {
+                vec![0f32; hd]
+            };
             let c = &mut self.cache[il];
             c.pend_v.push(v);
             c.pend_s.push(s);
             if c.pend_v.len() == ratio {
                 let mut comp = vec![0f32; hd];
                 for j in 0..hd {
-                    let mx = c.pend_s.iter().map(|s| s[j]).fold(f32::NEG_INFINITY, f32::max);
+                    let mx = c
+                        .pend_s
+                        .iter()
+                        .map(|s| s[j])
+                        .fold(f32::NEG_INFINITY, f32::max);
                     let ws: Vec<f32> = c.pend_s.iter().map(|s| (s[j] - mx).exp()).collect();
                     let z: f32 = ws.iter().sum();
                     comp[j] = ws.iter().zip(&c.pend_v).map(|(w, v)| w / z * v[j]).sum();
@@ -235,28 +346,46 @@ impl<'a> DsModel<'a> {
         let l = &self.layers[il];
         let raw = &self.cache[il].raw;
         let w0 = (pos + 1).saturating_sub(cfg.window);
-        let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(self.cache[src].comp.len()) };
+        let ncomp = if ratio == 0 {
+            0
+        } else {
+            ((pos + 1) / ratio).min(self.cache[src].comp.len())
+        };
         let comp = &self.cache[src].comp;
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
-        let keys: Vec<&[f32]> = raw[w0..=pos].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
+        let keys: Vec<&[f32]> = raw[w0..=pos]
+            .iter()
+            .map(|k| &k[..])
+            .chain(comp[..ncomp].iter().map(|k| &k[..hd]))
+            .collect();
         // heads are independent: same math per head, spread over the cores
         use rayon::prelude::*;
         out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
             let qh = &q[h * hd..(h + 1) * hd];
-            let mut sc: Vec<f32> = keys.iter().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+            let mut sc: Vec<f32> = keys
+                .iter()
+                .map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
             let mut z = (l.sinks[h] - mx).exp();
-            for s in sc.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                z += *s;
+            }
             for (s, k) in sc.iter().zip(&keys) {
-                for j in 0..hd { o[j] += s / z * k[j]; }
+                for j in 0..hd {
+                    o[j] += s / z * k[j];
+                }
             }
             l.rope.apply(o, pos, true);
         });
         let _ = nr;
         self.tr("attn_derope", il as i32, &out);
         let gsz = nh * hd / cfg.o_groups;
-        let subs: Vec<_> = (0..cfg.o_groups).map(|g| l.wo_a.group(g, cfg.o_groups)).collect();
+        let subs: Vec<_> = (0..cfg.o_groups)
+            .map(|g| l.wo_a.group(g, cfg.o_groups))
+            .collect();
         let oa = matvec_many(&subs, &out, gsz);
         self.tr("attn_wo_a", il as i32, &oa);
         let mut res = vec![0f32; cfg.n_embd];
@@ -271,16 +400,35 @@ impl<'a> DsModel<'a> {
         let mut logits = vec![0f32; cfg.n_expert];
         l.gate_inp.matvec(cur, &mut logits);
         self.tr("ffn_moe_logits", il as i32, &logits);
-        let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+        let mut sel = route(
+            &logits,
+            &l.bias,
+            cfg.n_used,
+            cfg.weights_norm,
+            cfg.weights_scale,
+        );
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
         if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
             let pos = self.cache[0].raw.len().saturating_sub(1);
-            if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32"))) {
+            if let Ok(b) =
+                std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32")))
+            {
                 if (pos + 1) * 24 <= b.len() {
-                    let ids: Vec<usize> = (0..6).map(|k| u32::from_le_bytes(b[(pos * 6 + k) * 4..][..4].try_into().unwrap()) as usize).collect();
-                    let p = |i: usize| { let l = logits[i]; (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt() };
+                    let ids: Vec<usize> = (0..6)
+                        .map(|k| {
+                            u32::from_le_bytes(b[(pos * 6 + k) * 4..][..4].try_into().unwrap())
+                                as usize
+                        })
+                        .collect();
+                    let p = |i: usize| {
+                        let l = logits[i];
+                        (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt()
+                    };
                     let sum: f32 = ids.iter().map(|&i| p(i)).sum();
-                    sel = ids.into_iter().map(|i| (i, p(i) / (sum + 1e-20) * cfg.weights_scale)).collect();
+                    sel = ids
+                        .into_iter()
+                        .map(|i| (i, p(i) / (sum + 1e-20) * cfg.weights_scale))
+                        .collect();
                 }
             }
         }
@@ -288,57 +436,108 @@ impl<'a> DsModel<'a> {
         self.tr("ffn_moe_topk", il as i32, &ids);
         let n = cfg.n_embd;
         let mut out = vec![0f32; n];
-        let (mut g, mut u, mut d) = (vec![0f32; cfg.n_ff_exp], vec![0f32; cfg.n_ff_exp], vec![0f32; n]);
+        let (mut g, mut u, mut d) = (
+            vec![0f32; cfg.n_ff_exp],
+            vec![0f32; cfg.n_ff_exp],
+            vec![0f32; n],
+        );
         if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             for &(e, _) in &sel {
-                for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, cfg.n_expert); }
+                for m in [&l.gexps, &l.uexps, &l.dexps] {
+                    m.prefetch_expert(e, cfg.n_expert);
+                }
             }
         }
         let t1 = std::time::Instant::now();
         // Every selected expert has a GPU slot (resident or staged): 2 GPU round trips per layer instead of 3 per expert.
-        let gu: Vec<_> = sel.iter().map(|s| l.gexps.expert(s.0, cfg.n_expert)).chain(sel.iter().map(|s| l.uexps.expert(s.0, cfg.n_expert))).collect();
+        let gu: Vec<_> = sel
+            .iter()
+            .map(|s| l.gexps.expert(s.0, cfg.n_expert))
+            .chain(sel.iter().map(|s| l.uexps.expert(s.0, cfg.n_expert)))
+            .collect();
         let nf = cfg.n_ff_exp;
-        let fast = gu.iter().all(|m| m.gpu.is_some()).then(|| {
-            let gu_y = matvec_many_opt(&gu, cur, 0)?;
-            let k = sel.len();
-            let a: Vec<f32> = (0..k * nf).map(|i| act(gu_y[i], gu_y[k * nf + i], cfg.clamp_exp[il])).collect();
-            let dm: Vec<_> = sel.iter().map(|s| l.dexps.expert(s.0, cfg.n_expert)).collect();
-            matvec_many_opt(&dm, &a, nf)
-        }).flatten();
+        let fast = gu
+            .iter()
+            .all(|m| m.gpu.is_some())
+            .then(|| {
+                let gu_y = matvec_many_opt(&gu, cur, 0)?;
+                let k = sel.len();
+                let a: Vec<f32> = (0..k * nf)
+                    .map(|i| act(gu_y[i], gu_y[k * nf + i], cfg.clamp_exp[il]))
+                    .collect();
+                let dm: Vec<_> = sel
+                    .iter()
+                    .map(|s| l.dexps.expert(s.0, cfg.n_expert))
+                    .collect();
+                matvec_many_opt(&dm, &a, nf)
+            })
+            .flatten();
         if let Some(dy) = &fast {
-            PROF[3].fetch_add(1000 * gu.iter().filter(|m| m.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
-            for (i, &(_, w)) in sel.iter().enumerate() { for j in 0..n { out[j] += w * dy[i * n + j]; } }
+            PROF[3].fetch_add(
+                1000 * gu
+                    .iter()
+                    .filter(|m| m.gpu.is_some_and(|i| i != u32::MAX))
+                    .count() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            for (i, &(_, w)) in sel.iter().enumerate() {
+                for j in 0..n {
+                    out[j] += w * dy[i * n + j];
+                }
+            }
         }
         for (e, w) in sel.into_iter().filter(|_| fast.is_none()) {
             let ge = l.gexps.expert(e, cfg.n_expert);
-            PROF[3].fetch_add((ge.gpu.is_some_and(|i| i != u32::MAX)) as u64 * 1000, std::sync::atomic::Ordering::Relaxed);
+            PROF[3].fetch_add(
+                (ge.gpu.is_some_and(|i| i != u32::MAX)) as u64 * 1000,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             ge.matvec(cur, &mut g);
             l.uexps.expert(e, cfg.n_expert).matvec(cur, &mut u);
-            for j in 0..g.len() { g[j] = act(g[j], u[j], cfg.clamp_exp[il]); }
+            for j in 0..g.len() {
+                g[j] = act(g[j], u[j], cfg.clamp_exp[il]);
+            }
             l.dexps.expert(e, cfg.n_expert).matvec(&g, &mut d);
-            for j in 0..n { out[j] += w * d[j]; }
+            for j in 0..n {
+                out[j] += w * d[j];
+            }
         }
-        PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[1].fetch_add(
+            t1.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        PROF[0].fetch_add(
+            (t1 - t0).as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.tr("ffn_moe_out", il as i32, &out);
         let fs = cfg.n_ff_exp * cfg.n_shared;
         let (mut g, mut u, mut d) = (vec![0f32; fs], vec![0f32; fs], vec![0f32; n]);
         l.gsh.matvec(cur, &mut g);
         l.ush.matvec(cur, &mut u);
-        for j in 0..fs { g[j] = act(g[j], u[j], cfg.clamp_shexp[il]); }
+        for j in 0..fs {
+            g[j] = act(g[j], u[j], cfg.clamp_shexp[il]);
+        }
         l.dsh.matvec(&g, &mut d);
         self.tr("ffn_shexp", il as i32, &d);
-        for j in 0..n { out[j] += d[j]; }
+        for j in 0..n {
+            out[j] += d[j];
+        }
         out
     }
 
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.step_opt(tok, true) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> {
+        self.step_opt(tok, true)
+    }
 
     /// Feed prompt tokens; only the last one computes logits (the vocab matvec is wasted on the rest).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let mut logits = vec![];
-        for (i, &t) in toks.iter().enumerate() { logits = self.step_opt(t, i + 1 == toks.len()); crate::term::prefilled(1); }
+        for (i, &t) in toks.iter().enumerate() {
+            logits = self.step_opt(t, i + 1 == toks.len());
+            crate::term::prefilled(1);
+        }
         logits
     }
 
@@ -366,7 +565,10 @@ impl<'a> DsModel<'a> {
             self.tr("attn_norm", il as i32, &nrm);
             let ta = std::time::Instant::now();
             let att = self.attention(il, pos, &nrm);
-            PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            PROF[2].fetch_add(
+                ta.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             self.tr("attn_out", il as i32, &att);
             let mut x2 = vec![0f32; 4 * n];
             hc_post(&att, &x, &a, &mut x2);
@@ -387,10 +589,27 @@ impl<'a> DsModel<'a> {
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             let g = |i: usize| PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
-            let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
-            eprintln!("disk_read_MB {} prof ms: route {:.0} experts {:.0} attn {:.0} vram-expert-lookups hit {} miss {} total {:.0}", rb >> 20, g(0), g(1), g(2), super::mat::EX_LOOKUPS[0].swap(0, std::sync::atomic::Ordering::Relaxed), super::mat::EX_LOOKUPS[1].swap(0, std::sync::atomic::Ordering::Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
+            let rb = std::fs::read_to_string("/proc/self/io")
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            eprintln!(
+                "disk_read_MB {} prof ms: route {:.0} experts {:.0} attn {:.0} vram-expert-lookups hit {} miss {} total {:.0}",
+                rb >> 20,
+                g(0),
+                g(1),
+                g(2),
+                super::mat::EX_LOOKUPS[0].swap(0, std::sync::atomic::Ordering::Relaxed),
+                super::mat::EX_LOOKUPS[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+                t_all.elapsed().as_secs_f64() * 1e3
+            );
         }
-        if !want { return vec![]; }
+        if !want {
+            return vec![];
+        }
         hc_collapse(&x, &self.pre_prev, &mut cur);
         self.tr("hc_out", -1, &cur);
         rms_norm_w(&cur, &self.out_norm, self.cfg.eps, &mut nrm);
@@ -402,4 +621,9 @@ impl<'a> DsModel<'a> {
     }
 }
 
-static PROF: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+static PROF: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];

@@ -1,11 +1,19 @@
 mod common;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{
+    gguf::Gguf,
+    gpu_model::GpuModel,
+    model::{Model, State},
+    ops,
+    tokenizer::Tokenizer,
+};
 
 /// GPU forward matches the CPU reference per position, with all routed experts on the CPU and with the default placement.
 #[test]
 fn gpu_forward_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -14,23 +22,50 @@ fn gpu_forward_matches_cpu_reference() {
     let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
     // The bound is set for the default model. The 30B with its Q2_K experts on the CPU lands 12% of the logit range
     // off at the first token (3% with the experts on the GPU); the argmax still agrees.
-    let tol = if common::is_default_model(&p) { 0.05 } else { 0.15 };
+    let tol = if common::is_default_model(&p) {
+        0.05
+    } else {
+        0.15
+    };
 
-    for (margin, (bk, gpu)) in [usize::MAX / 2, 512 << 20].into_iter().flat_map(|mg| common::backends().into_iter().map(move |b| (mg, b))) {
+    for (margin, (bk, gpu)) in [usize::MAX / 2, 512 << 20]
+        .into_iter()
+        .flat_map(|mg| common::backends().into_iter().map(move |b| (mg, b)))
+    {
         eprintln!("backend {bk}, margin {margin}");
         let mut gm = GpuModel::load(&m, gpu, 256, 0, margin, 0).unwrap();
         let t0 = std::time::Instant::now();
         for (i, (&t, w)) in ids.iter().zip(&want).enumerate() {
             let got = gm.step(t).unwrap();
-            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
-            let diff = got.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-            eprintln!("pos {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(w));
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b))
+                - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = got
+                .iter()
+                .zip(w)
+                .fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!(
+                "pos {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                ops::argmax(&got),
+                ops::argmax(w)
+            );
             assert_eq!(ops::argmax(&got), ops::argmax(w), "pos {i}");
             assert!(diff <= tol * range, "pos {i}: {diff} vs range {range}");
         }
-        eprintln!("{} tokens in {:?} (CPU {:?}), expert hits {} misses {}", ids.len(), t0.elapsed(), gm.cpu_time, gm.hits, gm.misses);
+        eprintln!(
+            "{} tokens in {:?} (CPU {:?}), expert hits {} misses {}",
+            ids.len(),
+            t0.elapsed(),
+            gm.cpu_time,
+            gm.hits,
+            gm.misses
+        );
     }
-    assert_eq!(tok.decode(&[ops::argmax(want.last().unwrap()) as u32]).unwrap().trim(), "Paris");
+    assert_eq!(
+        tok.decode(&[ops::argmax(want.last().unwrap()) as u32])
+            .unwrap()
+            .trim(),
+        "Paris"
+    );
 }
 
 /// Chunked prefill (several chunks, tail chunk shorter) matches the CPU f32 reference at the last prompt token and at
@@ -42,7 +77,9 @@ fn prefill_matches_reference() {
     // Place experts in layer order, not from the routing profile that every earlier run rewrites (with it the
     // decode yardstick, and so this test's outcome, depended on what ran before).
     unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -54,12 +91,18 @@ fn prefill_matches_reference() {
     assert!(ids.len() > 64, "{} tokens", ids.len());
     let mut st = State::new(&m.cfg);
     let mut cpu = Vec::new();
-    for &t in &ids { cpu = m.step(&mut st, t); }
+    for &t in &ids {
+        cpu = m.step(&mut st, t);
+    }
     let next = ops::argmax(&cpu) as u32;
     let cpu2 = m.step(&mut st, next);
     let chunk = std::env::var("CHUNK").map_or(48, |v| v.parse().unwrap());
     // The default model's int8 prefill GEMMs stay within 1.5x its decode error; low-bit models add their own noise.
-    let slack = if common::is_default_model(&p) { 1.5 } else { 3.0 };
+    let slack = if common::is_default_model(&p) {
+        1.5
+    } else {
+        3.0
+    };
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(&m, gpu, 512, chunk, 512 << 20, 0).unwrap();
@@ -72,24 +115,40 @@ fn prefill_matches_reference() {
         let pre2 = gm.step(next).unwrap();
         gm.reset().unwrap();
         let mut dec = Vec::new();
-        for &t in &ids { dec = gm.step(t).unwrap(); }
+        for &t in &ids {
+            dec = gm.step(t).unwrap();
+        }
         let dec2 = gm.step(next).unwrap();
-        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
-        for (name, pf, dc, want) in [("last prompt token", &pre, &dec, &cpu), ("next step", &pre2, &dec2, &cpu2)] {
+        let diff =
+            |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        for (name, pf, dc, want) in [
+            ("last prompt token", &pre, &dec, &cpu),
+            ("next step", &pre2, &dec2, &cpu2),
+        ] {
             let (dp, dd) = (diff(pf, want), diff(dc, want));
-            eprintln!("{name}: argmax prefill {} decode {} CPU {}, max |dlogit| prefill {dp:.4} decode {dd:.4}",
-                      ops::argmax(pf), ops::argmax(dc), ops::argmax(want));
+            eprintln!(
+                "{name}: argmax prefill {} decode {} CPU {}, max |dlogit| prefill {dp:.4} decode {dd:.4}",
+                ops::argmax(pf),
+                ops::argmax(dc),
+                ops::argmax(want)
+            );
             // A different argmax is allowed only where the CPU scores the GPU's choice within its own error of
             // the CPU's: low-bit models leave near-ties (seen on IQ1 Flint's next-step logits).
             let best = ops::argmax(want);
             for (g, d) in [(pf, dp), (dc, dd)] {
                 if ops::argmax(g) != best {
-                    assert!(want[ops::argmax(g)] >= want[best] - 2.0 * d,
-                            "{name}: argmax {} vs CPU {best} too far in CPU logits", ops::argmax(g));
+                    assert!(
+                        want[ops::argmax(g)] >= want[best] - 2.0 * d,
+                        "{name}: argmax {} vs CPU {best} too far in CPU logits",
+                        ops::argmax(g)
+                    );
                 }
             }
             // int8 MMQ prefill GEMMs (3754e65) quantize activations, decode does not: allow 1.5x (seen 1.17x).
-            assert!(dp <= (slack * dd).max(0.5), "{name}: prefill error {dp} above {slack}x decode error {dd}");
+            assert!(
+                dp <= (slack * dd).max(0.5),
+                "{name}: prefill error {dp} above {slack}x decode error {dd}"
+            );
         }
     }
 }
@@ -102,10 +161,15 @@ fn prefill_matches_reference() {
 #[test]
 fn mtp_draft_matches_reference() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    if m.cfg.n_nextn == 0 {
+        eprintln!("SKIP: no nextn layer");
+        return;
+    }
     draft_matches_reference(&m, &Tokenizer::from_gguf(&g).unwrap());
 }
 
@@ -120,13 +184,25 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
         for i in 0..ids.len() + 4 {
             let logits = m.step(&mut st, ids[i]);
             gm.step(ids[i]).unwrap();
-            if i + 1 == ids.len() { ids.push(ops::argmax(&logits) as u32); }
+            if i + 1 == ids.len() {
+                ids.push(ops::argmax(&logits) as u32);
+            }
             let want = m.mtp_step(&mut mtp, &gm.hidden().unwrap(), ids[i + 1]).0;
             let got = gm.mtp_draft(ids[i + 1], 0).unwrap();
-            let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
-            let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-            eprintln!("pos {i}: draft {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(&want));
-            if ops::argmax(&got) != ops::argmax(&want) || diff > 0.05 * range { bad += 1; }
+            let range = want.iter().fold(f32::MIN, |a, &b| a.max(b))
+                - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = got
+                .iter()
+                .zip(&want)
+                .fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!(
+                "pos {i}: draft {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                ops::argmax(&got),
+                ops::argmax(&want)
+            );
+            if ops::argmax(&got) != ops::argmax(&want) || diff > 0.05 * range {
+                bad += 1;
+            }
         }
         assert!(bad <= 1, "{bad} positions differ");
     }
@@ -137,36 +213,55 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
 #[test]
 fn verify_matches_steps() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
-        let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
+        let ids = tok
+            .encode("The capital of France is Paris, and the capital of Spain is")
+            .unwrap();
         let (pre, rest) = ids.split_at(ids.len() - 4);
-        for &t in pre { gm.step(t).unwrap(); }
+        for &t in pre {
+            gm.step(t).unwrap();
+        }
         gm.save_state().unwrap();
         let mut seq = vec![];
-        for &t in rest { seq.push(gm.step(t).unwrap()); }
+        for &t in rest {
+            seq.push(gm.step(t).unwrap());
+        }
         gm.restore_state().unwrap();
         assert_eq!(gm.step(rest[0]).unwrap(), seq[0], "replay after restore");
         for nt in [4, 2] {
             gm.restore_state().unwrap();
             let got = gm.verify(&rest[..nt]).unwrap();
             for (t, (g, w)) in got.iter().zip(&seq).enumerate() {
-                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b))
+                    - w.iter().fold(f32::MAX, |a, &b| a.min(b));
                 let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-                eprintln!("nt {nt} token {t}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(g), ops::argmax(w));
+                eprintln!(
+                    "nt {nt} token {t}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                    ops::argmax(g),
+                    ops::argmax(w)
+                );
                 assert_eq!(ops::argmax(g), ops::argmax(w), "nt {nt} token {t}");
-                assert!(diff <= 0.01 * range, "nt {nt} token {t}: {diff} vs range {range}");
+                assert!(
+                    diff <= 0.01 * range,
+                    "nt {nt} token {t}: {diff} vs range {range}"
+                );
             }
             assert_eq!(gm.pos, pre.len() + nt);
             // State after verify continues like the stepped one.
             let next = gm.step(rest.get(nt).copied().unwrap_or(rest[0])).unwrap();
             if nt < rest.len() {
-                let diff = next.iter().zip(&seq[nt]).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+                let diff = next
+                    .iter()
+                    .zip(&seq[nt])
+                    .fold(0f32, |a, (x, y)| a.max((x - y).abs()));
                 eprintln!("nt {nt} next step max |dlogit| {diff:.4}");
                 assert_eq!(ops::argmax(&next), ops::argmax(&seq[nt]));
             }
@@ -179,10 +274,15 @@ fn verify_matches_steps() {
 #[test]
 fn mtp_spec_matches_greedy() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    if m.cfg.n_nextn == 0 {
+        eprintln!("SKIP: no nextn layer");
+        return;
+    }
     spec_matches_greedy(&m, &Tokenizer::from_gguf(&g).unwrap());
 }
 
@@ -193,8 +293,13 @@ fn mtp_spec_matches_greedy() {
 fn qwen4exp_mtp_matches() {
     let _gpu = common::gpu_lock();
     let d = std::path::Path::new("/mnt/ollama/qwen4exp");
-    let (p, a) = (d.join("Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"), d.join("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"));
-    if !p.exists() || !a.exists() { return }
+    let (p, a) = (
+        d.join("Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"),
+        d.join("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
+    );
+    if !p.exists() || !a.exists() {
+        return;
+    }
     let (g, ag) = (Gguf::open(&p).unwrap(), Gguf::open(&a).unwrap());
     let mut m = Model::load_with_aux(&g, Some(&ag), &[]).unwrap();
     m.cfg.idx_top_k = 8;
@@ -205,10 +310,17 @@ fn qwen4exp_mtp_matches() {
 
 fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
     // One device, then the layers split in two parts (on the same GPU): the draft head is on the last part.
-    for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
+    for (split, (bk, gpu)) in [false, true]
+        .into_iter()
+        .flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b)))
+    {
         eprintln!("backend {bk}, split {split}");
         let mut gm = if split {
-            let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+            let second = common::backends()
+                .into_iter()
+                .find(|b| b.0 == bk)
+                .unwrap()
+                .1;
             // Both parts are on one GPU here: the first must not fill it with experts.
             // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
             unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
@@ -248,7 +360,9 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
                 let (spec, (made, ok)) = run(k, short);
                 eprintln!("short {short} k {k}: drafts accepted {ok}/{made}");
                 assert_eq!(spec, plain, "short {short} k {k}");
-                if k == 1 && short > 1 { assert!(2 * ok >= made, "acceptance {ok}/{made}"); }
+                if k == 1 && short > 1 {
+                    assert!(2 * ok >= made, "acceptance {ok}/{made}");
+                }
             }
         }
     }
@@ -260,10 +374,15 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
 fn hybrid_spec_matches_greedy() {
     use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    if m.cfg.n_nextn == 0 {
+        eprintln!("SKIP: no nextn layer");
+        return;
+    }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
@@ -282,23 +401,28 @@ fn hybrid_spec_matches_greedy() {
         }
         plain.truncate(n);
 
-        gm.ngram = Some(NgramDrafter::new(
-            NgramConfig {
-                types: vec![SpecType::NgramSimple],
-                draft_max: 8,
-                size_n: 4,
-                size_m: 16,
-                n_vocab: m.cfg.n_vocab,
-                ..NgramConfig::default()
-            },
-            Some(&tok),
-        ).unwrap());
+        gm.ngram = Some(
+            NgramDrafter::new(
+                NgramConfig {
+                    types: vec![SpecType::NgramSimple],
+                    draft_max: 8,
+                    size_n: 4,
+                    size_m: 16,
+                    n_vocab: m.cfg.n_vocab,
+                    ..NgramConfig::default()
+                },
+                Some(&tok),
+            )
+            .unwrap(),
+        );
         gm.drafts = (0, 0);
         gm.reset().unwrap();
         let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
         let (mut hybrid, mut row) = (vec![], 0);
         while hybrid.len() < n {
-            let (toks, nx, r) = gm.hybrid_spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+            let (toks, nx, r) = gm
+                .hybrid_spec_step(t, row, &mut ops::Sampler::greedy())
+                .unwrap();
             (t, row) = (nx, r);
             hybrid.extend(toks);
         }
@@ -311,18 +435,27 @@ fn hybrid_spec_matches_greedy() {
 #[test]
 fn rollback_matches_step() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    if m.cfg.n_nextn == 0 {
+        eprintln!("SKIP: no nextn layer");
+        return;
+    }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 1).unwrap();
         gm.adapt_every = 0;
-        let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
+        let ids = tok
+            .encode("The capital of France is Paris, and the capital of Spain is")
+            .unwrap();
         let (pre, rest) = ids.split_at(ids.len() - 3);
-        for &t in pre { gm.step(t).unwrap(); }
+        for &t in pre {
+            gm.step(t).unwrap();
+        }
         gm.save_state().unwrap();
         gm.step(rest[0]).unwrap();
         let want = gm.step(rest[2]).unwrap();
@@ -340,7 +473,9 @@ fn rollback_matches_step() {
 #[test]
 fn prefill_cached_reuses_history() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -350,7 +485,9 @@ fn prefill_cached_reuses_history() {
         gm.adapt_every = 0;
         gm.cache_ram = 0;
         let enc = |s: &str| tok.encode(s).unwrap();
-        let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+        let h1 = enc(
+            "<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n",
+        );
         let h2 = [h1.clone(), enc("<|im_start|>assistant\nRivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n")].concat();
         let tail = enc("<|im_start|>assistant\n");
         let fresh = |gm: &mut GpuModel, parts: &[&[u32]]| {
@@ -362,7 +499,9 @@ fn prefill_cached_reuses_history() {
         let want1 = fresh(&mut gm, &[&h1, &tail]);
         let (got1, r1) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         assert_eq!((r1, &got1), (0, &want1));
-        for t in [11u32, 22, 33] { gm.step(t).unwrap(); } // a reply that the next prompt does not contain
+        for t in [11u32, 22, 33] {
+            gm.step(t).unwrap();
+        } // a reply that the next prompt does not contain
 
         let p2 = [&h2[..], &tail].concat();
         let (got2, r2) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
@@ -377,7 +516,9 @@ fn prefill_cached_reuses_history() {
 
         // With a system prompt: a request whose history rewrites the earlier one (a compacted conversation) restarts
         // from the state after the system prompt, also after decode steps and a history hit in between.
-        let sys = enc("<|im_start|>system\nYou are a geography tutor. Answer in two sentences.<|im_end|>\n");
+        let sys = enc(
+            "<|im_start|>system\nYou are a geography tutor. Answer in two sentences.<|im_end|>\n",
+        );
         let s1 = [&sys[..], &h1].concat();
         let s2 = [&sys[..], &enc("<|im_start|>user\nSummary: we talked about rivers.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n")].concat();
         let q1 = [&s1[..], &tail].concat();
@@ -386,9 +527,15 @@ fn prefill_cached_reuses_history() {
         let want2 = fresh(&mut gm, &[&sys, &s2[sys.len()..], &tail]);
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (0, &want1));
-        for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
+        for t in [11u32, 22, 33] {
+            gm.step(t).unwrap();
+        }
         let (got, r) = gm.prefill_cached(&q2, sys.len(), s2.len()).unwrap();
-        assert_eq!((r, &got), (sys.len(), &want2), "restart after the system prompt");
+        assert_eq!(
+            (r, &got),
+            (sys.len(), &want2),
+            "restart after the system prompt"
+        );
         let (got, r) = gm.prefill_cached(&q2, sys.len(), s2.len()).unwrap();
         assert_eq!((r, &got), (s2.len(), &want2), "history hit");
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
@@ -403,14 +550,18 @@ fn prefill_cached_reuses_history() {
         gm.cache_ram = 64 << 20;
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (sys.len(), &want1));
-        for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
+        for t in [11u32, 22, 33] {
+            gm.step(t).unwrap();
+        }
         let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         assert_eq!((r, &got), (0, &want3), "side request");
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!((r, &got), (h1.len(), &want_h2), "side request continued");
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (s1.len(), &want1), "parked conversation");
-        for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
+        for t in [11u32, 22, 33] {
+            gm.step(t).unwrap();
+        }
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!((r, &got), (h2.len(), &want_h2), "parked side request");
 
@@ -431,12 +582,18 @@ fn prefill_cached_reuses_history() {
 #[test]
 fn qwen4exp_gpu_matches_cpu() {
     let _gpu = common::gpu_lock();
-    let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf");
-    if !p.exists() { return }
+    let p = std::path::Path::new(
+        "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
+    );
+    if !p.exists() {
+        return;
+    }
     let g = Gguf::open(p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
+    let ids = tok
+        .encode("The capital of France is Paris. The capital of")
+        .unwrap();
     let mut st = State::new(&m.cfg);
     let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
     for (bk, gpu) in common::backends() {
@@ -449,12 +606,24 @@ fn qwen4exp_gpu_matches_cpu() {
         gm.reset().unwrap();
         gm.short = 0;
         got.push(gm.prefill(&ids).unwrap());
-        for (i, (g, w)) in got.iter().zip(want.iter().chain(&want[..n]).chain(want.last())).enumerate() {
-            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+        for (i, (g, w)) in got
+            .iter()
+            .zip(want.iter().chain(&want[..n]).chain(want.last()))
+            .enumerate()
+        {
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b))
+                - w.iter().fold(f32::MAX, |a, &b| a.min(b));
             let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-            eprintln!("{bk} row {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(g), ops::argmax(w));
+            eprintln!(
+                "{bk} row {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                ops::argmax(g),
+                ops::argmax(w)
+            );
             // A different argmax only on a near tie (the first token's logits are flat).
-            assert!(w[ops::argmax(g)] >= w[ops::argmax(w)] - 2.0 * diff, "row {i}");
+            assert!(
+                w[ops::argmax(g)] >= w[ops::argmax(w)] - 2.0 * diff,
+                "row {i}"
+            );
             assert!(diff <= 0.1 * range, "row {i}: {diff} vs range {range}");
         }
     }
@@ -472,14 +641,23 @@ fn split_matches_single() {
     ];
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
     unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
-    for p in models.into_iter().flatten().filter(|p: &std::path::PathBuf| p.exists()) {
+    for p in models
+        .into_iter()
+        .flatten()
+        .filter(|p: &std::path::PathBuf| p.exists())
+    {
         let g = Gguf::open(&p).unwrap();
         let m = Model::load(&g).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
-        let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
+        let ids = tok
+            .encode("The capital of France is Paris, and the capital of Spain is")
+            .unwrap();
         for bk in ["cuda", "vulkan"] {
             let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-                Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+                Some(match bk {
+                    "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?),
+                    _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?),
+                })
             };
             let Some(one) = open() else { continue };
             let run = |gm: &mut GpuModel| -> Vec<Vec<f32>> {
@@ -497,7 +675,9 @@ fn split_matches_single() {
                 let h = ids.len() - 2;
                 for _ in 0..2 {
                     out.push(gm.prefill_cached(&ids, 3, h).unwrap().0);
-                    for t in [11u32, 22] { out.push(gm.step(t).unwrap()); }
+                    for t in [11u32, 22] {
+                        out.push(gm.step(t).unwrap());
+                    }
                 }
                 // Parked states: prompt A, an unrelated prompt B, then A again must come back from host memory.
                 gm.reset().unwrap();
@@ -507,21 +687,41 @@ fn split_matches_single() {
                 for q in [&ids, &b, &ids] {
                     let (l, reused) = gm.prefill_cached(q, 0, q.len() - 2).unwrap();
                     out.push(l);
-                    for t in [11u32, 22] { out.push(gm.step(t).unwrap()); }
+                    for t in [11u32, 22] {
+                        out.push(gm.step(t).unwrap());
+                    }
                     eprintln!("parked run: reused {reused}");
                     last = reused;
                 }
-                assert_eq!(last, ids.len() - 2, "prompt A did not come back from the parked state");
+                assert_eq!(
+                    last,
+                    ids.len() - 2,
+                    "prompt A did not come back from the parked state"
+                );
                 gm.cache_ram = 0;
                 out
             };
             let want = run(&mut GpuModel::load(&m, one, 256, 4, 512 << 20, 0).unwrap());
-            let mut gm = GpuModel::load_split(&m, vec![open().unwrap(), open().unwrap()], 256, 4, 512 << 20, 0, 1).unwrap();
+            let mut gm = GpuModel::load_split(
+                &m,
+                vec![open().unwrap(), open().unwrap()],
+                256,
+                4,
+                512 << 20,
+                0,
+                1,
+            )
+            .unwrap();
             assert_eq!(gm.parts().count(), 2);
             let got = run(&mut gm);
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-                eprintln!("{} {bk} row {i}: argmax {} vs {}, max |dlogit| {diff}", p.display(), ops::argmax(g), ops::argmax(w));
+                eprintln!(
+                    "{} {bk} row {i}: argmax {} vs {}, max |dlogit| {diff}",
+                    p.display(),
+                    ops::argmax(g),
+                    ops::argmax(w)
+                );
                 assert_eq!(g, w, "row {i}");
             }
         }
@@ -536,8 +736,12 @@ fn split_matches_single() {
 #[test]
 fn qwen4exp_qsa_gpu_matches_cpu() {
     let _gpu = common::gpu_lock();
-    let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf");
-    if !p.exists() { return }
+    let p = std::path::Path::new(
+        "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
+    );
+    if !p.exists() {
+        return;
+    }
     let g = Gguf::open(p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
@@ -560,10 +764,14 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
             let mut err = 0f32;
             for (i, (g, &r)) in got.iter().zip(&rows).enumerate() {
                 let w = &want[r];
-                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b))
+                    - w.iter().fold(f32::MAX, |a, &b| a.min(b));
                 let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-                eprintln!("{bk} chunk {chunk} row {i} (pos {r}): argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
-                          ops::argmax(g), ops::argmax(w));
+                eprintln!(
+                    "{bk} chunk {chunk} row {i} (pos {r}): argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                    ops::argmax(g),
+                    ops::argmax(w)
+                );
                 assert!(diff <= 0.2 * range, "row {i}: {diff} vs range {range}");
                 err += diff / range / got.len() as f32;
             }
@@ -578,30 +786,52 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
 #[test]
 fn slots_match_single() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there"]
-        .iter().map(|s| tok.encode(s).unwrap()).collect();
+    let prompts: Vec<Vec<u32>> = [
+        "The capital of France is",
+        "def fib(n):\n    return",
+        "Once upon a time, in a small village by the sea, there",
+    ]
+    .iter()
+    .map(|s| tok.encode(s).unwrap())
+    .collect();
     // Which slots decode at each step; the last one decodes slot 1 alone through `step`.
     let plan: [&[usize]; 6] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2], &[1]];
     let open = |bk: &str| -> Option<Box<dyn rusting_strata::backend::Backend>> {
         match bk {
-            "cuda" => rusting_strata::cuda::Gpu::new(0).ok().map(|g| Box::new(g) as _),
-            _ => rusting_strata::vulkan::Vk::new(0).ok().map(|g| Box::new(g) as _),
+            "cuda" => rusting_strata::cuda::Gpu::new(0)
+                .ok()
+                .map(|g| Box::new(g) as _),
+            _ => rusting_strata::vulkan::Vk::new(0)
+                .ok()
+                .map(|g| Box::new(g) as _),
         }
     };
     // All experts on the CPU, then the default placement, then the layers split in two parts (on the same GPU).
-    for (cpu, bk, split) in [(true, false), (false, false), (false, true)].into_iter().flat_map(|(c, sp)| ["cuda", "vulkan"].map(move |b| (c, b, sp))) {
+    for (cpu, bk, split) in [(true, false), (false, false), (false, true)]
+        .into_iter()
+        .flat_map(|(c, sp)| ["cuda", "vulkan"].map(move |b| (c, b, sp)))
+    {
         // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
-        if cpu { unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") } } else { unsafe { std::env::remove_var("STRATA_EXPERT_MB") } }
+        if cpu {
+            unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") }
+        } else {
+            unsafe { std::env::remove_var("STRATA_EXPERT_MB") }
+        }
         let Some(gpu) = open(bk) else { continue };
         let mut gm = if split {
             // Two parts on one card: a big file (BF16) leaves the second part too little VRAM for the slots.
             match GpuModel::load_split(&m, vec![gpu, open(bk).unwrap()], 256, 4, 512 << 20, 0, 3) {
                 Ok(g) => g,
-                Err(e) => { eprintln!("slots_match_single {bk} split: skipped ({e})"); continue; }
+                Err(e) => {
+                    eprintln!("slots_match_single {bk} split: skipped ({e})");
+                    continue;
+                }
             }
         } else {
             GpuModel::load_slots(&m, gpu, 256, 4, 512 << 20, 3).unwrap()
@@ -629,18 +859,34 @@ fn slots_match_single() {
             got[s].push(gm.prefill(ids).unwrap());
         }
         for (i, rows) in plan.iter().enumerate() {
-            let rt: Vec<(usize, u32)> = rows.iter().map(|&s| (s, toks[s][got[s].len() - 1])).collect();
+            let rt: Vec<(usize, u32)> = rows
+                .iter()
+                .map(|&s| (s, toks[s][got[s].len() - 1]))
+                .collect();
             if i == plan.len() - 1 {
                 gm.use_slot(rows[0]);
                 got[rows[0]].push(gm.step(rt[0].1).unwrap());
             } else {
                 // Every other row asks for its logits; all rows return their argmax.
-                let rl: Vec<(usize, u32, bool)> = rt.iter().enumerate().map(|(i, &(s, t))| (s, t, i % 2 == 0)).collect();
+                let rl: Vec<(usize, u32, bool)> = rt
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(s, t))| (s, t, i % 2 == 0))
+                    .collect();
                 let out = gm.step_rows(&rl).unwrap();
                 for (&(s, _, wl), (t, l)) in rl.iter().zip(out) {
                     let w = &want[s][got[s].len()];
-                    assert_eq!(t, ops::argmax(w) as u32, "{bk} cpu experts {cpu} split {split} slot {s}: greedy token");
-                    got[s].push(if wl { l } else { assert!(l.is_empty()); w.clone() });
+                    assert_eq!(
+                        t,
+                        ops::argmax(w) as u32,
+                        "{bk} cpu experts {cpu} split {split} slot {s}: greedy token"
+                    );
+                    got[s].push(if wl {
+                        l
+                    } else {
+                        assert!(l.is_empty());
+                        w.clone()
+                    });
                 }
             }
         }
@@ -659,8 +905,12 @@ fn slots_match_single() {
                 l0.push(l);
                 Ok(())
             };
-            let l1 = if inter { gm.prefill_with(&prompts[2], &mut dec).unwrap() } else {
-                for _ in 0..prompts[2].len().div_ceil(4) - 1 { dec(gm).unwrap(); }
+            let l1 = if inter {
+                gm.prefill_with(&prompts[2], &mut dec).unwrap()
+            } else {
+                for _ in 0..prompts[2].len().div_ceil(4) - 1 {
+                    dec(gm).unwrap();
+                }
                 gm.prefill(&prompts[2]).unwrap()
             };
             (l0, l1)
@@ -668,7 +918,10 @@ fn slots_match_single() {
         let (want0, want1) = run(&mut gm, false);
         let (got0, got1) = run(&mut gm, true);
         assert!(want0.len() >= 2, "{bk}: prompt fits one chunk");
-        assert!(got0 == want0 && got1 == want1, "{bk} cpu experts {cpu} split {split}: decode between prefill chunks");
+        assert!(
+            got0 == want0 && got1 == want1,
+            "{bk} cpu experts {cpu} split {split}: decode between prefill chunks"
+        );
         gm.short = 32;
         // A conversation parked in slot 0 continues in slot 2, which never saved a state (split models do not park).
         if !split {
@@ -688,8 +941,15 @@ fn slots_match_single() {
             assert_eq!(got[s].len(), want[s].len());
             for (i, (g, w)) in got[s].iter().zip(&want[s]).enumerate() {
                 let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-                eprintln!("{bk} cpu experts {cpu} split {split} slot {s} row {i}: argmax {} vs {}, max |dlogit| {diff}", ops::argmax(g), ops::argmax(w));
-                assert_eq!(g, w, "{bk} cpu experts {cpu} split {split} slot {s} row {i}");
+                eprintln!(
+                    "{bk} cpu experts {cpu} split {split} slot {s} row {i}: argmax {} vs {}, max |dlogit| {diff}",
+                    ops::argmax(g),
+                    ops::argmax(w)
+                );
+                assert_eq!(
+                    g, w,
+                    "{bk} cpu experts {cpu} split {split} slot {s} row {i}"
+                );
             }
         }
     }
@@ -701,8 +961,12 @@ fn slots_match_single() {
 #[test]
 fn gpu_image_prefill_matches_cpu() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
-    let Some(mm) = common::mmproj_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
+    let Some(mm) = common::mmproj_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -730,9 +994,17 @@ fn gpu_image_prefill_matches_cpu() {
         gm.adapt_every = 0;
         let got = gm.prefill_image(&p, &[feats.clone()]).unwrap();
         assert_eq!(gm.pos, p.ids.len(), "backend {bk}: KV rows");
-        let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
-        let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-        eprintln!("backend {bk}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(&want));
+        let range = want.iter().fold(f32::MIN, |a, &b| a.max(b))
+            - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let diff = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!(
+            "backend {bk}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+            ops::argmax(&got),
+            ops::argmax(&want)
+        );
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "backend {bk}");
         // qwen4exp (hyper-connections, PLE) drifts further from the CPU; qwen4exp_gpu_matches_cpu allows 10% too.
         let tol = if m.cfg.hc_n > 0 { 0.1 } else { 0.05 };
@@ -742,22 +1014,37 @@ fn gpu_image_prefill_matches_cpu() {
         let mut text = String::new();
         for _ in 0..64 {
             text.push_str(&tok.decode(&[next]).unwrap());
-            if text.to_ascii_lowercase().contains("red") { break; }
+            if text.to_ascii_lowercase().contains("red") {
+                break;
+            }
             // The image prompt dropped the draft head: drafted decode must fall back to plain steps.
-            next = gm.spec_step(next, 0, &mut ops::Sampler::greedy()).unwrap().1;
+            next = gm
+                .spec_step(next, 0, &mut ops::Sampler::greedy())
+                .unwrap()
+                .1;
         }
         eprintln!("backend {bk}: generated {text:?}");
-        assert!(text.to_ascii_lowercase().contains("red"), "backend {bk}: {text:?}");
+        assert!(
+            text.to_ascii_lowercase().contains("red"),
+            "backend {bk}: {text:?}"
+        );
     }
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) }
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max)
+}
 
 /// CPU reference logits of `ids` at its last token, then after each of `toks`.
 fn cpu_logits(m: &Model, ids: &[u32], toks: &[u32]) -> Vec<Vec<f32>> {
     let mut st = State::new(&m.cfg);
     let mut l = vec![ids.iter().map(|&t| m.step(&mut st, t)).last().unwrap()];
-    for &t in toks { l.push(m.step(&mut st, t)); }
+    for &t in toks {
+        l.push(m.step(&mut st, t));
+    }
     l
 }
 
@@ -769,9 +1056,17 @@ fn check_gaps(what: &str, moe: bool, gaps: &[(f32, f32, f32)]) -> f32 {
     let mean = |f: fn(&(f32, f32, f32)) -> f32| gaps.iter().map(f).sum::<f32>() / gaps.len() as f32;
     let worst = gaps.iter().map(|g| g.2).fold(0f32, f32::max);
     let (b, s) = (mean(|g| g.0), mean(|g| g.1));
-    eprintln!("{what}: largest logit difference {worst}, mean distance to the CPU {b} (single {s})");
-    if moe { assert!(b <= 1.5 * s + 0.1, "{what}: batched rows {b} from the CPU on average, single decode {s}"); }
-    else { assert!(worst < 0.5, "{what}: logits differ by {worst}"); }
+    eprintln!(
+        "{what}: largest logit difference {worst}, mean distance to the CPU {b} (single {s})"
+    );
+    if moe {
+        assert!(
+            b <= 1.5 * s + 0.1,
+            "{what}: batched rows {b} from the CPU on average, single decode {s}"
+        );
+    } else {
+        assert!(worst < 0.5, "{what}: logits differ by {worst}");
+    }
     worst
 }
 
@@ -781,54 +1076,93 @@ fn check_gaps(what: &str, moe: bool, gaps: &[(f32, f32, f32)]) -> f32 {
 #[test]
 fn batch_matches_single() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
-                                  "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
+    let prompts: Vec<Vec<u32>> = [
+        "The capital of France is",
+        "def fib(n):\n    return",
+        "Once upon a time, in a small village by the sea, there",
+        "2 + 2 =",
+        "The quick brown fox",
+        "import numpy as np\n",
+    ]
+    .iter()
+    .map(|s| tok.encode(s).unwrap())
+    .collect();
     // 64 slots: a step of 64 rows takes gemmd's full-tile path, the last step (63 rows) its other wide one.
     let prompts: Vec<Vec<u32>> = prompts.iter().cycle().take(64).cloned().collect();
     for (bk, gpu) in common::backends() {
-    let mut gm = GpuModel::load_slots(&m, gpu, 256, 64, 512 << 20, prompts.len()).unwrap();
-    if gm.batch_cap() == 0 { eprintln!("batch_matches_single {bk}: no step_batch for this model, skipped"); continue; }
-    let prompts = prompts[..gm.slots()].to_vec();  // fewer when the state of all does not fit in VRAM
-    const STEPS: usize = 6;
-    let mut want: Vec<Vec<Vec<f32>>> = vec![];
-    for ids in &prompts {
-        gm.reset().unwrap();
-        let mut l = vec![gm.prefill(ids).unwrap()];
-        for _ in 0..STEPS { let t = ops::argmax(l.last().unwrap()) as u32; l.push(gm.step(t).unwrap()); }
-        want.push(l);
-    }
-    // The CPU reference of each distinct prompt, teacher-forced with the single run's tokens.
-    let cpu: Vec<Vec<Vec<f32>>> = (0..6).map(|p| {
-        let toks: Vec<u32> = want[p][..STEPS].iter().map(|l| ops::argmax(l) as u32).collect();
-        cpu_logits(&m, &prompts[p], &toks)
-    }).collect();
-    for (s, ids) in prompts.iter().enumerate() {
-        gm.use_slot(s);
-        gm.reset().unwrap();
-        gm.prefill(ids).unwrap();
-    }
-    let (mut gaps, mut flips) = (vec![], vec![]);
-    for i in 0..STEPS {
-        // The last step leaves slot 2 out: rows need not be all the slots.
-        let rows: Vec<(usize, u32, bool)> = (0..prompts.len()).filter(|&s| i + 1 < STEPS || s != 2)
-            .map(|s| (s, ops::argmax(&want[s][i]) as u32, s % 2 == 0)).collect();
-        let got = gm.step_batch(&rows).unwrap();
-        for (&(s, _, logits), (t, l)) in rows.iter().zip(&got) {
-            let w = &want[s][i + 1];
-            let top = ops::argmax(w);
-            let second = w.iter().enumerate().filter(|&(j, _)| j != top).map(|(_, &v)| v).fold(f32::MIN, f32::max);
-            if *t as usize != top { flips.push((s, i, w[top] - second)); }
-            assert_eq!(l.is_empty(), !logits);
-            if logits { let c = &cpu[s % 6][i + 1]; gaps.push((max_diff(l, c), max_diff(w, c), max_diff(l, w))); }
+        let mut gm = GpuModel::load_slots(&m, gpu, 256, 64, 512 << 20, prompts.len()).unwrap();
+        if gm.batch_cap() == 0 {
+            eprintln!("batch_matches_single {bk}: no step_batch for this model, skipped");
+            continue;
         }
-    }
-    let worst = check_gaps(&format!("batch_matches_single {bk}"), gm.is_moe(), &gaps);
-    // Logits that far apart can swap two tokens closer than twice that.
-    for (s, i, margin) in flips { assert!(margin < 2.0 * worst.max(0.25), "{bk} slot {s} step {i}: other token at margin {margin}"); }
+        let prompts = prompts[..gm.slots()].to_vec(); // fewer when the state of all does not fit in VRAM
+        const STEPS: usize = 6;
+        let mut want: Vec<Vec<Vec<f32>>> = vec![];
+        for ids in &prompts {
+            gm.reset().unwrap();
+            let mut l = vec![gm.prefill(ids).unwrap()];
+            for _ in 0..STEPS {
+                let t = ops::argmax(l.last().unwrap()) as u32;
+                l.push(gm.step(t).unwrap());
+            }
+            want.push(l);
+        }
+        // The CPU reference of each distinct prompt, teacher-forced with the single run's tokens.
+        let cpu: Vec<Vec<Vec<f32>>> = (0..6)
+            .map(|p| {
+                let toks: Vec<u32> = want[p][..STEPS]
+                    .iter()
+                    .map(|l| ops::argmax(l) as u32)
+                    .collect();
+                cpu_logits(&m, &prompts[p], &toks)
+            })
+            .collect();
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            gm.prefill(ids).unwrap();
+        }
+        let (mut gaps, mut flips) = (vec![], vec![]);
+        for i in 0..STEPS {
+            // The last step leaves slot 2 out: rows need not be all the slots.
+            let rows: Vec<(usize, u32, bool)> = (0..prompts.len())
+                .filter(|&s| i + 1 < STEPS || s != 2)
+                .map(|s| (s, ops::argmax(&want[s][i]) as u32, s % 2 == 0))
+                .collect();
+            let got = gm.step_batch(&rows).unwrap();
+            for (&(s, _, logits), (t, l)) in rows.iter().zip(&got) {
+                let w = &want[s][i + 1];
+                let top = ops::argmax(w);
+                let second = w
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != top)
+                    .map(|(_, &v)| v)
+                    .fold(f32::MIN, f32::max);
+                if *t as usize != top {
+                    flips.push((s, i, w[top] - second));
+                }
+                assert_eq!(l.is_empty(), !logits);
+                if logits {
+                    let c = &cpu[s % 6][i + 1];
+                    gaps.push((max_diff(l, c), max_diff(w, c), max_diff(l, w)));
+                }
+            }
+        }
+        let worst = check_gaps(&format!("batch_matches_single {bk}"), gm.is_moe(), &gaps);
+        // Logits that far apart can swap two tokens closer than twice that.
+        for (s, i, margin) in flips {
+            assert!(
+                margin < 2.0 * worst.max(0.25),
+                "{bk} slot {s} step {i}: other token at margin {margin}"
+            );
+        }
     }
 }
 
@@ -838,26 +1172,51 @@ fn batch_matches_single() {
 #[ignore]
 fn batch_speed() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     for (bk, gpu) in common::backends() {
         let mut gm = GpuModel::load_slots(&m, gpu, 4096, 128, 512 << 20, 128).unwrap();
-        if gm.batch_cap() == 0 { continue; }
-        for s in 0..gm.slots() { gm.use_slot(s); gm.reset().unwrap(); gm.prefill(&[1, 2, 3, 4]).unwrap(); }
+        if gm.batch_cap() == 0 {
+            continue;
+        }
+        for s in 0..gm.slots() {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            gm.prefill(&[1, 2, 3, 4]).unwrap();
+        }
         let most = gm.batch_cap().min(gm.slots());
-        for n in std::env::var("STRATA_BATCH_N").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 48, 64, 128]).into_iter().filter(|&n| n <= most) {
+        for n in std::env::var("STRATA_BATCH_N")
+            .map(|v| {
+                v.split(',')
+                    .map(|x| x.parse().unwrap())
+                    .collect::<Vec<usize>>()
+            })
+            .unwrap_or(vec![16, 32, 48, 64, 128])
+            .into_iter()
+            .filter(|&n| n <= most)
+        {
             // Distinct tokens: a MoE routes them to different experts, as in real serving.
-            let rows: Vec<(usize, u32, bool)> = (0..n).map(|s| (s, 1000 + 131 * s as u32, false)).collect();
+            let rows: Vec<(usize, u32, bool)> =
+                (0..n).map(|s| (s, 1000 + 131 * s as u32, false)).collect();
             gm.step_batch(&rows).unwrap();
             let t = std::time::Instant::now();
-            for _ in 0..20 { gm.step_batch(&rows).unwrap(); }
+            for _ in 0..20 {
+                gm.step_batch(&rows).unwrap();
+            }
             let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
-            eprintln!("batch_speed {bk}: {n} rows {ms:.2} ms a step, {:.0} tok/s", n as f64 * 1e3 / ms);
+            eprintln!(
+                "batch_speed {bk}: {n} rows {ms:.2} ms a step, {:.0} tok/s",
+                n as f64 * 1e3 / ms
+            );
             if n <= rusting_strata::gpu_model::STEP_ROWS {
                 gm.step_rows(&rows).unwrap();
                 let t = std::time::Instant::now();
-                for _ in 0..20 { gm.step_rows(&rows).unwrap(); }
+                for _ in 0..20 {
+                    gm.step_rows(&rows).unwrap();
+                }
                 let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
                 eprintln!("batch_speed {bk}: {n} rows step_rows {ms:.2} ms a step");
             }
@@ -871,12 +1230,20 @@ fn batch_speed() {
 #[test]
 fn slot_kv_grows() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if m.cfg.is_moe() { return eprintln!("SKIP: MoE slots keep the whole context"); }
+    if m.cfg.is_moe() {
+        return eprintln!("SKIP: MoE slots keep the whole context");
+    }
     // Slot 0 grows to 1024 in its prefill and to 2048 while decoding; slot 1 grows to 1024 while decoding.
-    let ids = |n: usize, k: u32| -> Vec<u32> { (0..n as u32).map(|i| 100 + (i * 7919 + k) % 20000).collect() };
+    let ids = |n: usize, k: u32| -> Vec<u32> {
+        (0..n as u32)
+            .map(|i| 100 + (i * 7919 + k) % 20000)
+            .collect()
+    };
     let prompts = [ids(1000, 0), ids(500, 3)];
     let steps = 40;
     for (bk, _) in common::backends() {
@@ -885,23 +1252,46 @@ fn slot_kv_grows() {
             gm.reset().unwrap();
             vec![gm.prefill(ids).unwrap()]
         };
-        let open = || common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+        let open = || {
+            common::backends()
+                .into_iter()
+                .find(|b| b.0 == bk)
+                .unwrap()
+                .1
+        };
         let mut one = GpuModel::load(&m, open(), 2048, 256, 512 << 20, 0).unwrap();
         let mut want = vec![];
         for p in &prompts {
             let mut l = run(&mut one, 0, p);
-            for _ in 0..steps { let t = ops::argmax(l.last().unwrap()) as u32; l.push(one.step(t).unwrap()); }
+            for _ in 0..steps {
+                let t = ops::argmax(l.last().unwrap()) as u32;
+                l.push(one.step(t).unwrap());
+            }
             want.push(l);
         }
         drop(one);
         let mut gm = GpuModel::load_slots(&m, open(), 2048, 256, 512 << 20, 2).unwrap();
-        let mut got: Vec<Vec<Vec<f32>>> = prompts.iter().enumerate().map(|(s, p)| run(&mut gm, s, p)).collect();
+        let mut got: Vec<Vec<Vec<f32>>> = prompts
+            .iter()
+            .enumerate()
+            .map(|(s, p)| run(&mut gm, s, p))
+            .collect();
         for _ in 0..steps {
-            let rows: Vec<(usize, u32, bool)> = (0..2).map(|s| (s, ops::argmax(got[s].last().unwrap()) as u32, true)).collect();
-            for (s, (_, l)) in gm.step_rows(&rows).unwrap().into_iter().enumerate() { got[s].push(l); }
+            let rows: Vec<(usize, u32, bool)> = (0..2)
+                .map(|s| (s, ops::argmax(got[s].last().unwrap()) as u32, true))
+                .collect();
+            for (s, (_, l)) in gm.step_rows(&rows).unwrap().into_iter().enumerate() {
+                got[s].push(l);
+            }
         }
-        for s in 0..2 { assert_eq!(got[s], want[s], "{bk} slot {s}"); }
-        assert_eq!(run(&mut gm, 0, &prompts[1])[0], want[1][0], "{bk}: slot 0 after its reset");
+        for s in 0..2 {
+            assert_eq!(got[s], want[s], "{bk} slot {s}");
+        }
+        assert_eq!(
+            run(&mut gm, 0, &prompts[1])[0],
+            want[1][0],
+            "{bk}: slot 0 after its reset"
+        );
     }
 }
 
@@ -911,17 +1301,34 @@ fn slot_kv_grows() {
 #[test]
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
-                                  "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
+    let prompts: Vec<Vec<u32>> = [
+        "The capital of France is",
+        "def fib(n):\n    return",
+        "Once upon a time, in a small village by the sea, there",
+        "2 + 2 =",
+        "The quick brown fox",
+        "import numpy as np\n",
+    ]
+    .iter()
+    .map(|s| tok.encode(s).unwrap())
+    .collect();
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0"); std::env::set_var("STRATA_CPU_FRAC", "0.5") };
+    unsafe {
+        std::env::set_var("STRATA_EXPERT_MB", "0");
+        std::env::set_var("STRATA_CPU_FRAC", "0.5")
+    };
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-            Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+            Some(match bk {
+                "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?),
+                _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?),
+            })
         };
         let Some(one) = open() else { continue };
         let run = |gm: &mut GpuModel| -> Vec<(u32, Vec<f32>)> {
@@ -930,16 +1337,35 @@ fn split_batch_matches_one_part() {
             // The prompts one at a time, then all in shared forwards (`prefill_slots`, as serve does), each followed
             // by batched steps.
             for shared in [false, true] {
-                for s in 0..prompts.len() { gm.use_slot(s); gm.reset().unwrap(); }
+                for s in 0..prompts.len() {
+                    gm.use_slot(s);
+                    gm.reset().unwrap();
+                }
                 if shared {
-                    let jobs: Vec<_> = prompts.iter().enumerate().map(|(s, ids)| (s, 0u64, &ids[..], 0, ids.len() - 1)).collect();
-                    out.extend(gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().into_iter().map(|(l, _)| (0, l)));
+                    let jobs: Vec<_> = prompts
+                        .iter()
+                        .enumerate()
+                        .map(|(s, ids)| (s, 0u64, &ids[..], 0, ids.len() - 1))
+                        .collect();
+                    out.extend(
+                        gm.prefill_slots(&jobs, &mut |_| Ok(()))
+                            .unwrap()
+                            .into_iter()
+                            .map(|(l, _)| (0, l)),
+                    );
                 } else {
-                    for (s, ids) in prompts.iter().enumerate() { gm.use_slot(s); out.push((0, gm.prefill(ids).unwrap())); }
+                    for (s, ids) in prompts.iter().enumerate() {
+                        gm.use_slot(s);
+                        out.push((0, gm.prefill(ids).unwrap()));
+                    }
                 }
                 let mut toks: Vec<u32> = vec![11; prompts.len()];
                 for _ in 0..4 {
-                    let rows: Vec<(usize, u32, bool)> = toks.iter().enumerate().map(|(s, &t)| (s, t, true)).collect();
+                    let rows: Vec<(usize, u32, bool)> = toks
+                        .iter()
+                        .enumerate()
+                        .map(|(s, &t)| (s, t, true))
+                        .collect();
                     let got = gm.step_batch(&rows).unwrap();
                     toks = got.iter().map(|r| r.0).collect();
                     out.extend(got);
@@ -948,17 +1374,40 @@ fn split_batch_matches_one_part() {
             out
         };
         let mut gm = GpuModel::load_slots(&m, one, 256, 16, 512 << 20, prompts.len()).unwrap();
-        if gm.batch_cap() == 0 { eprintln!("split_batch_matches_one_part {bk}: no step_batch for this model, skipped"); continue; }
-        if !gm.is_moe() { eprintln!("split_batch_matches_one_part {bk}: a dense model batches in one part only, skipped"); continue; }
+        if gm.batch_cap() == 0 {
+            eprintln!("split_batch_matches_one_part {bk}: no step_batch for this model, skipped");
+            continue;
+        }
+        if !gm.is_moe() {
+            eprintln!(
+                "split_batch_matches_one_part {bk}: a dense model batches in one part only, skipped"
+            );
+            continue;
+        }
         let want = run(&mut gm);
-        assert!(run(&mut gm) == want, "{bk}: two runs of step_batch on one part differ");
+        assert!(
+            run(&mut gm) == want,
+            "{bk}: two runs of step_batch on one part differ"
+        );
         drop(gm);
-        let mut sp = GpuModel::load_split(&m, vec![open().unwrap(), open().unwrap()], 256, 16, 512 << 20, 0, prompts.len()).unwrap();
+        let mut sp = GpuModel::load_split(
+            &m,
+            vec![open().unwrap(), open().unwrap()],
+            256,
+            16,
+            512 << 20,
+            0,
+            prompts.len(),
+        )
+        .unwrap();
         assert!(sp.batch_cap() > 0, "{bk}: no step_batch on the split model");
         let got = run(&mut sp);
         assert!(got == want, "{bk}: split step_batch differs from one part");
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB"); std::env::remove_var("STRATA_CPU_FRAC") };
+    unsafe {
+        std::env::remove_var("STRATA_EXPERT_MB");
+        std::env::remove_var("STRATA_CPU_FRAC")
+    };
 }
 
 /// `prefill_slots` (several prompts in shared forwards, one of them continuing a saved state) against `prefill_cached`
@@ -966,42 +1415,96 @@ fn split_batch_matches_one_part() {
 #[test]
 fn prefill_slots_matches_single() {
     let _gpu = common::gpu_lock();
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there lived",
-                                  "2 + 2 ="].iter().map(|s| tok.encode(s).unwrap()).collect();
+    let prompts: Vec<Vec<u32>> = [
+        "The capital of France is",
+        "def fib(n):\n    return",
+        "Once upon a time, in a small village by the sea, there lived",
+        "2 + 2 =",
+    ]
+    .iter()
+    .map(|s| tok.encode(s).unwrap())
+    .collect();
     for (bk, gpu) in common::backends() {
-    // Chunk 16: the 4 prompts take more than one forward (and more rows than the 6 slots of attention partials).
-    let mut gm = GpuModel::load_slots(&m, gpu, 256, 16, 512 << 20, 6).unwrap();
-    if gm.batch_cap() == 0 { eprintln!("prefill_slots_matches_single {bk}: no step_batch for this model, skipped"); continue; }
-    let want: Vec<Vec<f32>> = prompts.iter().map(|ids| { gm.reset().unwrap(); gm.prefill(ids).unwrap() }).collect();
-    gm.reset().unwrap();
-    // Slot 1 holds the first 3 tokens of prompt 2 as its saved state.
-    gm.use_slot(1);
-    gm.prefill_cached(&prompts[2][..4], 0, 3).unwrap();
-    let jobs: Vec<(usize, u64, &[u32], usize, usize)> = prompts.iter().enumerate()
-        .map(|(i, ids)| ([3, 0, 1, 5][i], 0, &ids[..], if i == 0 { 2 } else { 0 }, ids.len() - 1)).collect();
-    let mut calls = 0;
-    let got = gm.prefill_slots(&jobs, &mut |_| { calls += 1; Ok(()) }).unwrap();
-    assert!(calls > 0, "one forward took every row");
-    let cpu: Vec<Vec<Vec<f32>>> = prompts.iter().zip(&want).map(|(ids, w)| cpu_logits(&m, ids, &[ops::argmax(w) as u32])).collect();
-    let mut gaps = vec![];
-    for (i, ((l, reused), w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(*reused, if i == 2 { 3 } else { 0 }, "{bk} prompt {i}");
-        gaps.push((max_diff(l, &cpu[i][0]), max_diff(w, &cpu[i][0]), max_diff(l, w)));
-    }
-    // Decode goes on from the prefilled slots.
-    let rows: Vec<(usize, u32, bool)> = jobs.iter().zip(&want).map(|(j, w)| (j.0, ops::argmax(w) as u32, true)).collect();
-    let next = gm.step_batch(&rows).unwrap();
-    for (i, ids) in prompts.iter().enumerate() {
-        gm.use_slot(2);
+        // Chunk 16: the 4 prompts take more than one forward (and more rows than the 6 slots of attention partials).
+        let mut gm = GpuModel::load_slots(&m, gpu, 256, 16, 512 << 20, 6).unwrap();
+        if gm.batch_cap() == 0 {
+            eprintln!("prefill_slots_matches_single {bk}: no step_batch for this model, skipped");
+            continue;
+        }
+        let want: Vec<Vec<f32>> = prompts
+            .iter()
+            .map(|ids| {
+                gm.reset().unwrap();
+                gm.prefill(ids).unwrap()
+            })
+            .collect();
         gm.reset().unwrap();
-        gm.prefill(ids).unwrap();
-        let w = gm.step(ops::argmax(&want[i]) as u32).unwrap();
-        gaps.push((max_diff(&next[i].1, &cpu[i][1]), max_diff(&w, &cpu[i][1]), max_diff(&next[i].1, &w)));
-    }
-    check_gaps(&format!("prefill_slots_matches_single {bk}"), gm.is_moe(), &gaps);
+        // Slot 1 holds the first 3 tokens of prompt 2 as its saved state.
+        gm.use_slot(1);
+        gm.prefill_cached(&prompts[2][..4], 0, 3).unwrap();
+        let jobs: Vec<(usize, u64, &[u32], usize, usize)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, ids)| {
+                (
+                    [3, 0, 1, 5][i],
+                    0,
+                    &ids[..],
+                    if i == 0 { 2 } else { 0 },
+                    ids.len() - 1,
+                )
+            })
+            .collect();
+        let mut calls = 0;
+        let got = gm
+            .prefill_slots(&jobs, &mut |_| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(calls > 0, "one forward took every row");
+        let cpu: Vec<Vec<Vec<f32>>> = prompts
+            .iter()
+            .zip(&want)
+            .map(|(ids, w)| cpu_logits(&m, ids, &[ops::argmax(w) as u32]))
+            .collect();
+        let mut gaps = vec![];
+        for (i, ((l, reused), w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(*reused, if i == 2 { 3 } else { 0 }, "{bk} prompt {i}");
+            gaps.push((
+                max_diff(l, &cpu[i][0]),
+                max_diff(w, &cpu[i][0]),
+                max_diff(l, w),
+            ));
+        }
+        // Decode goes on from the prefilled slots.
+        let rows: Vec<(usize, u32, bool)> = jobs
+            .iter()
+            .zip(&want)
+            .map(|(j, w)| (j.0, ops::argmax(w) as u32, true))
+            .collect();
+        let next = gm.step_batch(&rows).unwrap();
+        for (i, ids) in prompts.iter().enumerate() {
+            gm.use_slot(2);
+            gm.reset().unwrap();
+            gm.prefill(ids).unwrap();
+            let w = gm.step(ops::argmax(&want[i]) as u32).unwrap();
+            gaps.push((
+                max_diff(&next[i].1, &cpu[i][1]),
+                max_diff(&w, &cpu[i][1]),
+                max_diff(&next[i].1, &w),
+            ));
+        }
+        check_gaps(
+            &format!("prefill_slots_matches_single {bk}"),
+            gm.is_moe(),
+            &gaps,
+        );
     }
 }

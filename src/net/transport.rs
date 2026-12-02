@@ -74,7 +74,9 @@ pub fn apply_tcp_tuning(stream: &TcpStream, cfg: &TransportConfig) -> anyhow::Re
         .context("set TCP_NODELAY")?;
     if cfg.io_timeout_ms > 0 {
         let timeout = Some(Duration::from_millis(cfg.io_timeout_ms));
-        stream.set_read_timeout(timeout).context("set read timeout")?;
+        stream
+            .set_read_timeout(timeout)
+            .context("set read timeout")?;
         stream
             .set_write_timeout(timeout)
             .context("set write timeout")?;
@@ -141,7 +143,10 @@ fn set_int_opt(
         )
     };
     if rc != 0 {
-        bail!("setsockopt({level}, {name}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "setsockopt({level}, {name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }
@@ -179,7 +184,10 @@ pub fn bind_listener<A: ToSocketAddrs>(addr: A) -> anyhow::Result<TcpListener> {
 }
 
 /// Accepts a connection and applies transport tuning.
-pub fn accept(listener: &TcpListener, cfg: &TransportConfig) -> anyhow::Result<(TcpStream, SocketAddr)> {
+pub fn accept(
+    listener: &TcpListener,
+    cfg: &TransportConfig,
+) -> anyhow::Result<(TcpStream, SocketAddr)> {
     let (stream, addr) = match listener.accept().context("accept TCP connection") {
         Ok(v) => v,
         Err(e) => {
@@ -309,7 +317,11 @@ impl FramedConnection {
             payload.reserve(payload_len - payload.capacity());
         }
         payload.resize(payload_len, 0);
-        if let Err(e) = self.stream.read_exact(&mut payload).context("read frame payload") {
+        if let Err(e) = self
+            .stream
+            .read_exact(&mut payload)
+            .context("read frame payload")
+        {
             let peer = self.stream.peer_addr().ok();
             net_dbg!(
                 "frame rx error peer={peer:?} kind={:?} request_id={} seq={} payload_len={} err={e:#}",
@@ -370,7 +382,9 @@ impl FramedConnection {
             return Err(err);
         }
         let write_res: anyhow::Result<()> = (|| match frame {
-            Frame::Activation { header, payload, .. } => {
+            Frame::Activation {
+                header, payload, ..
+            } => {
                 let mut header_bytes = [0u8; HEADER_LEN];
                 let mut h = *header;
                 h.len = crate::net::protocol::checked_frame_len(payload.len())?;
@@ -385,7 +399,9 @@ impl FramedConnection {
             }
             Frame::Control { .. } => {
                 self.write_buf.clear();
-                frame.write_to(&mut self.write_buf).context("encode frame")?;
+                frame
+                    .write_to(&mut self.write_buf)
+                    .context("encode frame")?;
                 self.stream
                     .write_all(&self.write_buf)
                     .context("write frame")?;
@@ -524,7 +540,10 @@ pub fn client_handshake(
     expect: &HandshakeExpect,
 ) -> anyhow::Result<PeerInfo> {
     let peer = conn.peer_addr().ok();
-    net_dbg!("handshake start side=client local={} peer={peer:?}", local.node_id);
+    net_dbg!(
+        "handshake start side=client local={} peer={peer:?}",
+        local.node_id
+    );
     let result: anyhow::Result<PeerInfo> = (|| {
         let hello = Frame::control(0, 0, local.to_control()).context("encode hello")?;
         conn.write_frame_flush(&hello).context("send hello")?;
@@ -543,7 +562,7 @@ pub fn client_handshake(
                     has_ple_table,
                     model_fingerprints,
                     caps,
-},
+                },
             ..
         } = frame
         else {
@@ -566,9 +585,16 @@ pub fn client_handshake(
             "protocol mismatch from {node_id}: got {protocol}, expected {expected_protocol}"
         );
         if expect.require_ple_table {
-            ensure!(has_ple_table, "peer {node_id} missing required PLE table capability");
+            ensure!(
+                has_ple_table,
+                "peer {node_id} missing required PLE table capability"
+            );
         }
-        validate_model_fingerprints(&node_id, &model_fingerprints, &expect.expected_model_fingerprints)?;
+        validate_model_fingerprints(
+            &node_id,
+            &model_fingerprints,
+            &expect.expected_model_fingerprints,
+        )?;
         Ok(PeerInfo {
             node_id,
             protocol,
@@ -602,7 +628,10 @@ pub fn server_handshake(
     expect: &HandshakeExpect,
 ) -> anyhow::Result<PeerInfo> {
     let peer = conn.peer_addr().ok();
-    net_dbg!("handshake start side=server local={} peer={peer:?}", local.node_id);
+    net_dbg!(
+        "handshake start side=server local={} peer={peer:?}",
+        local.node_id
+    );
     let result: anyhow::Result<PeerInfo> = (|| {
         let frame = conn
             .read_frame()
@@ -618,7 +647,7 @@ pub fn server_handshake(
                     has_ple_table,
                     model_fingerprints,
                     caps,
-},
+                },
             ..
         } = frame
         else {
@@ -655,7 +684,8 @@ pub fn server_handshake(
             },
         };
         let ack_frame = Frame::control(0, 0, ack).context("encode hello ack")?;
-        conn.write_frame_flush(&ack_frame).context("send hello ack")?;
+        conn.write_frame_flush(&ack_frame)
+            .context("send hello ack")?;
         validation?;
 
         Ok(PeerInfo {
@@ -716,9 +746,16 @@ fn validate_peer(
         );
     }
     if expect.require_ple_table {
-        ensure!(has_ple_table, "peer {peer_node_id} missing required PLE table capability");
+        ensure!(
+            has_ple_table,
+            "peer {peer_node_id} missing required PLE table capability"
+        );
     }
-    validate_model_fingerprints(peer_node_id, model_fingerprints, &expect.expected_model_fingerprints)?;
+    validate_model_fingerprints(
+        peer_node_id,
+        model_fingerprints,
+        &expect.expected_model_fingerprints,
+    )?;
     Ok(())
 }
 
@@ -728,7 +765,10 @@ fn validate_model_fingerprints(
     expected_fingerprints: &[ModelFingerprint],
 ) -> anyhow::Result<()> {
     for expected in expected_fingerprints {
-        if let Some(peer) = peer_fingerprints.iter().find(|fp| fp.model_id == expected.model_id) {
+        if let Some(peer) = peer_fingerprints
+            .iter()
+            .find(|fp| fp.model_id == expected.model_id)
+        {
             ensure!(
                 peer.fingerprint == expected.fingerprint,
                 "model fingerprint mismatch for model {} from node {}: expected {}, got {}",
@@ -741,7 +781,10 @@ fn validate_model_fingerprints(
         }
         // Auto-discovery tolerance: worker may advertise fingerprint under file-stem model ID
         // while head expects cluster model ID. Accept if a unique fingerprint value matches.
-        let value_matches: Vec<_> = peer_fingerprints.iter().filter(|fp| fp.fingerprint == expected.fingerprint).collect();
+        let value_matches: Vec<_> = peer_fingerprints
+            .iter()
+            .filter(|fp| fp.fingerprint == expected.fingerprint)
+            .collect();
         ensure!(
             value_matches.len() == 1,
             "missing model fingerprint for model {} from node {}",
@@ -784,7 +827,11 @@ pub fn send_ping(
         conn,
         request_id,
         seq,
-        ControlMsg::Ping { nonce, sent_unix_ms, payload_bytes },
+        ControlMsg::Ping {
+            nonce,
+            sent_unix_ms,
+            payload_bytes,
+        },
     )
 }
 
@@ -809,7 +856,11 @@ pub fn send_pong(
         conn,
         request_id,
         seq,
-        ControlMsg::Pong { nonce, sent_unix_ms, echoed_unix_ms },
+        ControlMsg::Pong {
+            nonce,
+            sent_unix_ms,
+            echoed_unix_ms,
+        },
     )
 }
 
@@ -845,12 +896,18 @@ mod tests {
     fn framed_control_round_trip_loopback() {
         let cfg = test_cfg();
         let (mut c, mut s) = loopback_pair(&cfg);
-        let msg = ControlMsg::Heartbeat { node_id: "n1".into(), unix_ms: 42 };
+        let msg = ControlMsg::Heartbeat {
+            node_id: "n1".into(),
+            unix_ms: 42,
+        };
         let frame = Frame::control(7, 1, msg.clone()).expect("frame");
         c.write_frame(&frame).expect("write");
         let got = s.read_frame().expect("read").expect("some");
         match got {
-            Frame::Control { msg: got_msg, header } => {
+            Frame::Control {
+                msg: got_msg,
+                header,
+            } => {
                 assert_eq!(header.request_id, 7);
                 assert_eq!(header.seq, 1);
                 assert_eq!(got_msg, msg);
@@ -881,7 +938,12 @@ mod tests {
         c.write_frame(&frame).expect("write");
         let got = s.read_frame().expect("read").expect("some");
         match got {
-            Frame::Activation { meta: got_meta, payload, data_offset, .. } => {
+            Frame::Activation {
+                meta: got_meta,
+                payload,
+                data_offset,
+                ..
+            } => {
                 assert_eq!(got_meta, meta);
                 assert_eq!(&payload[data_offset..], data.as_slice());
             }
@@ -903,12 +965,18 @@ mod tests {
         let cfg = test_cfg();
         let (mut c, mut s) = loopback_pair(&cfg);
         s.max_frame_len = HEADER_LEN as u32 + 8;
-        let msg = ControlMsg::Error { code: 1, message: "this message is definitely too long".into() };
+        let msg = ControlMsg::Error {
+            code: 1,
+            message: "this message is definitely too long".into(),
+        };
         let frame = Frame::control(1, 1, msg).expect("frame");
         assert!(frame.header().len > s.max_frame_len);
         c.write_frame(&frame).expect("write");
         let err = s.read_frame().expect_err("should reject");
-        assert!(err.to_string().contains("exceeds connection max"), "{err:#}");
+        assert!(
+            err.to_string().contains("exceeds connection max"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -939,7 +1007,8 @@ mod tests {
             expected_model_fingerprints: Vec::new(),
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
-        let peer = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect("client");
+        let peer =
+            client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect("client");
         assert_eq!(peer.node_id, "server");
         let server_peer = sh.join().expect("join").expect("server");
         assert_eq!(server_peer.node_id, "client");
@@ -974,10 +1043,18 @@ mod tests {
             expected_model_fingerprints: Vec::new(),
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &expect));
-        let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect_err("should fail");
-        assert!(err.to_string().contains("rejected") || err.to_string().contains("missing required model"), "{err:#}");
+        let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default())
+            .expect_err("should fail");
+        assert!(
+            err.to_string().contains("rejected")
+                || err.to_string().contains("missing required model"),
+            "{err:#}"
+        );
         let server_err = sh.join().expect("join").expect_err("server should fail");
-        assert!(format!("{server_err:#}").contains("missing required model"), "{server_err:#}");
+        assert!(
+            format!("{server_err:#}").contains("missing required model"),
+            "{server_err:#}"
+        );
     }
 
     #[test]
@@ -987,7 +1064,15 @@ mod tests {
         send_ping(&mut c, 1, 2, 99, 1000, 0).expect("ping");
         let got = s.read_frame().expect("read").expect("some");
         match got {
-            Frame::Control { msg: ControlMsg::Ping { nonce, sent_unix_ms, .. }, .. } => {
+            Frame::Control {
+                msg:
+                    ControlMsg::Ping {
+                        nonce,
+                        sent_unix_ms,
+                        ..
+                    },
+                ..
+            } => {
                 assert_eq!(nonce, 99);
                 assert_eq!(sent_unix_ms, 1000);
                 send_pong(&mut s, 1, 3, nonce, sent_unix_ms, 1001).expect("pong");
@@ -996,7 +1081,15 @@ mod tests {
         }
         let got_pong = c.read_frame().expect("read").expect("some");
         match got_pong {
-            Frame::Control { msg: ControlMsg::Pong { nonce, echoed_unix_ms, .. }, .. } => {
+            Frame::Control {
+                msg:
+                    ControlMsg::Pong {
+                        nonce,
+                        echoed_unix_ms,
+                        ..
+                    },
+                ..
+            } => {
                 assert_eq!(nonce, 99);
                 assert_eq!(echoed_unix_ms, 1001);
             }
@@ -1065,7 +1158,11 @@ mod tests {
         assert!(msg.contains("server") || msg.contains("sha256"), "{msg}");
         let server_err = sh.join().expect("join").expect_err("server should fail");
         let smsg = format!("{server_err:#}");
-        assert!(smsg.contains("model fingerprint mismatch") || smsg.contains("missing model fingerprint"), "{smsg}");
+        assert!(
+            smsg.contains("model fingerprint mismatch")
+                || smsg.contains("missing model fingerprint"),
+            "{smsg}"
+        );
     }
 
     #[test]
@@ -1100,9 +1197,13 @@ mod tests {
             expected_model_fingerprints: vec![fp.clone()],
         };
         let sh = thread::spawn(move || server_handshake(&mut s, &server_hello, &server_expect));
-        let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default()).expect_err("should fail");
+        let err = client_handshake(&mut c, &client_hello, &HandshakeExpect::default())
+            .expect_err("should fail");
         let msg = format!("{err:#}");
-        assert!(msg.contains("missing model fingerprint") || msg.contains("rejected"), "{msg}");
+        assert!(
+            msg.contains("missing model fingerprint") || msg.contains("rejected"),
+            "{msg}"
+        );
         let server_err = sh.join().expect("join").expect_err("server should fail");
         let smsg = format!("{server_err:#}");
         assert!(smsg.contains("missing model fingerprint"), "{smsg}");

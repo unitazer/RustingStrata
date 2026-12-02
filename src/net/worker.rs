@@ -1,12 +1,14 @@
 use crate::net::debug::net_dbg;
-use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor, BOUNDARY_VERSION};
+use crate::net::executor::{
+    BOUNDARY_VERSION, BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor,
+};
 use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
 use crate::net::telemetry::{BandwidthEstimator, LatencyTracker, LinkStats};
 use crate::net::transport::FramedConnection;
-use anyhow::{anyhow, bail, ensure, Context};
+use anyhow::{Context, anyhow, bail, ensure};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -25,7 +27,8 @@ struct RecentRequestIds {
 
 impl RecentRequestIds {
     fn window_floor(&self) -> u64 {
-        self.max_seen.saturating_sub(RECENT_REQUEST_RETENTION as u64)
+        self.max_seen
+            .saturating_sub(RECENT_REQUEST_RETENTION as u64)
     }
 
     fn is_stale_unknown(&self, id: u64) -> bool {
@@ -54,8 +57,10 @@ impl RecentRequestIds {
 
     fn prune(&mut self) {
         let window_floor = self.window_floor();
-        self.ids.retain(|id| *id > self.pruned_floor && *id >= window_floor);
-        self.order.retain(|id| *id > self.pruned_floor && *id >= window_floor);
+        self.ids
+            .retain(|id| *id > self.pruned_floor && *id >= window_floor);
+        self.order
+            .retain(|id| *id > self.pruned_floor && *id >= window_floor);
     }
 
     fn advance_floor(&mut self, min_active: Option<u64>) {
@@ -136,7 +141,10 @@ impl WorkerHandle {
     }
 
     pub fn stats(&self) -> WorkerStatsSnapshot {
-        self.stats.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
     }
 
     pub fn join(mut self) -> anyhow::Result<()> {
@@ -158,7 +166,11 @@ impl WorkerHandle {
                 }
             }
         }
-        if let Some(e) = first_err { Err(e) } else { Ok(()) }
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -204,7 +216,7 @@ impl WorkerStats {
 
 #[derive(Debug)]
 enum InboundMsg {
-    Frame(Frame),
+    Frame { frame: Frame, received_at: Instant },
     Eof,
     RxError(String),
 }
@@ -263,8 +275,7 @@ impl Shared {
     }
 }
 
-pub type ExecutorReloadFactory<E> =
-    Box<dyn FnMut(LayerRange) -> anyhow::Result<E> + Send>;
+pub type ExecutorReloadFactory<E> = Box<dyn FnMut(LayerRange) -> anyhow::Result<E> + Send>;
 
 /// Spawns a worker 3-task pipeline around an already-connected, post-handshake
 /// `FramedConnection` and an executor owned by the compute thread.
@@ -369,6 +380,7 @@ fn rx_loop(
         }
         match conn.read_frame() {
             Ok(Some(frame)) => {
+                let received_at = Instant::now();
                 let len = frame.header().len as u64;
                 shared.record_rx_bytes(len);
                 bw_window_bytes = bw_window_bytes.saturating_add(len);
@@ -380,7 +392,8 @@ fn rx_loop(
                     let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
                     st.link.bandwidth_bps = bw.bps();
                 }
-                if send_inbound(&in_tx, &shared, InboundMsg::Frame(frame)).is_err() {
+                if send_inbound(&in_tx, &shared, InboundMsg::Frame { frame, received_at }).is_err()
+                {
                     break;
                 }
             }
@@ -533,8 +546,7 @@ fn tx_loop(
     Ok(())
 }
 
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct RequestEntry {
     expected_seq: u64,
     last_seen: Instant,
@@ -552,6 +564,8 @@ struct ComputeState<E: StageExecutor> {
     assigned_range: Option<LayerRange>,
     next_control_seq: u64,
     rtt: LatencyTracker,
+    stage_timing: crate::net::telemetry::StageTimingTracker,
+    last_stage_sample: Option<crate::net::telemetry::StageTimingSample>,
 }
 
 impl<E: StageExecutor> ComputeState<E> {
@@ -572,6 +586,8 @@ impl<E: StageExecutor> ComputeState<E> {
             assigned_range: None,
             next_control_seq: 1,
             rtt: LatencyTracker::new(0.2, 128),
+            stage_timing: crate::net::telemetry::StageTimingTracker::new(0.2),
+            last_stage_sample: None,
         }
     }
 
@@ -610,7 +626,10 @@ impl<E: StageExecutor> ComputeState<E> {
         } else if let Some(factory) = self.reload.as_mut() {
             factory(range)?
         } else {
-            anyhow::bail!("no idle executor and no reload factory for concurrent request {}", request_id);
+            anyhow::bail!(
+                "no idle executor and no reload factory for concurrent request {}",
+                request_id
+            );
         };
         self.executors.insert(request_id, exec);
         Ok(())
@@ -618,7 +637,9 @@ impl<E: StageExecutor> ComputeState<E> {
 
     fn executor_mut(&mut self, request_id: u64) -> anyhow::Result<&mut E> {
         self.ensure_executor(request_id)?;
-        self.executors.get_mut(&request_id).ok_or_else(|| anyhow!("missing executor for request {}", request_id))
+        self.executors
+            .get_mut(&request_id)
+            .ok_or_else(|| anyhow!("missing executor for request {}", request_id))
     }
 
     fn retire_request(&mut self, request_id: u64, cancel: bool) {
@@ -673,7 +694,8 @@ fn compute_loop<E: StageExecutor>(
                     );
                     break;
                 }
-                InboundMsg::Frame(frame) => {
+                InboundMsg::Frame { frame, received_at } => {
+                    let dequeued_at = Instant::now();
                     let req_id = frame.header().request_id;
                     let is_assignment_control = matches!(
                         frame,
@@ -682,7 +704,9 @@ fn compute_loop<E: StageExecutor>(
                             ..
                         }
                     );
-                    if let Err(e) = handle_frame(frame, &mut st, &shared, &out_tx) {
+                    if let Err(e) =
+                        handle_frame(frame, received_at, dequeued_at, &mut st, &shared, &out_tx)
+                    {
                         let msg = format!("{e:#}");
                         shared.record_error(format!("compute: {msg}"));
                         let boundary_clear_failure = e
@@ -691,7 +715,8 @@ fn compute_loop<E: StageExecutor>(
                         if is_assignment_control && boundary_clear_failure.is_none() {
                             let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg);
                         } else {
-                            let mut affected: Vec<u64> = st.active_requests.keys().copied().collect();
+                            let mut affected: Vec<u64> =
+                                st.active_requests.keys().copied().collect();
                             if let Some(failure) = boundary_clear_failure {
                                 for rid in &failure.request_ids {
                                     if !affected.contains(rid) {
@@ -714,7 +739,14 @@ fn compute_loop<E: StageExecutor>(
                                 if req_id != 0 {
                                     st.retired.insert_allow_stale(req_id);
                                 }
-                                let _ = send_error_frame(&out_tx, &shared, &mut st, req_id, 500, msg.clone());
+                                let _ = send_error_frame(
+                                    &out_tx,
+                                    &shared,
+                                    &mut st,
+                                    req_id,
+                                    500,
+                                    msg.clone(),
+                                );
                             }
                             if boundary_clear_failure.is_some() {
                                 shared.record_error(format!(
@@ -745,18 +777,32 @@ fn compute_loop<E: StageExecutor>(
 
 fn handle_frame<E: StageExecutor>(
     frame: Frame,
+    received_at: Instant,
+    dequeued_at: Instant,
     st: &mut ComputeState<E>,
     shared: &Shared,
     out_tx: &SyncSender<OutboundMsg>,
 ) -> anyhow::Result<()> {
     match frame {
-        Frame::Control { header, msg } => handle_control(header.request_id, header.seq, msg, st, shared, out_tx),
+        Frame::Control { header, msg } => {
+            handle_control(header.request_id, header.seq, msg, st, shared, out_tx)
+        }
         Frame::Activation {
             header,
             meta,
             payload,
             data_offset,
-        } => handle_activation(header.request_id, header.seq, meta, &payload[data_offset..], st, shared, out_tx),
+        } => handle_activation(
+            header.request_id,
+            header.seq,
+            meta,
+            &payload[data_offset..],
+            received_at,
+            dequeued_at,
+            st,
+            shared,
+            out_tx,
+        ),
     }
 }
 
@@ -831,7 +877,11 @@ fn handle_control<E: StageExecutor>(
             send_outbound(out_tx, shared, OutboundMsg::Frame(ack))?;
             Ok(())
         }
-        ControlMsg::Cancel { request_id, reason, ack } => {
+        ControlMsg::Cancel {
+            request_id,
+            reason,
+            ack,
+        } => {
             net_dbg!(
                 "cancel rx node={} request_id={} ack={} reason={:?}",
                 st.cfg.node_id,
@@ -863,7 +913,11 @@ fn handle_control<E: StageExecutor>(
                 },
             )
             .context("encode cancel ack")?;
-            net_dbg!("cancel ack tx node={} request_id={}", st.cfg.node_id, request_id);
+            net_dbg!(
+                "cancel ack tx node={} request_id={}",
+                st.cfg.node_id,
+                request_id
+            );
             send_outbound(out_tx, shared, OutboundMsg::Frame(ack_frame))?;
             Ok(())
         }
@@ -948,9 +1002,7 @@ fn handle_control<E: StageExecutor>(
             ex.clear_rollback();
             Ok(())
         }
-        ControlMsg::Hello { .. }
-        | ControlMsg::HelloAck { .. }
-        | ControlMsg::Activation { .. } => {
+        ControlMsg::Hello { .. } | ControlMsg::HelloAck { .. } | ControlMsg::Activation { .. } => {
             bail!("unexpected control message in worker runtime: {msg:?}")
         }
     }
@@ -978,9 +1030,15 @@ fn validate_assignment_policy(
             range.end
         );
     }
-    ensure!(range.end > range.start, "assignment range must be non-empty");
+    ensure!(
+        range.end > range.start,
+        "assignment range must be non-empty"
+    );
     if !cfg.ple_layers.is_empty()
-        && crate::net::partition::range_contains_ple_layers(&(range.start..range.end), &cfg.ple_layers)
+        && crate::net::partition::range_contains_ple_layers(
+            &(range.start..range.end),
+            &cfg.ple_layers,
+        )
     {
         ensure!(
             cfg.has_ple_table,
@@ -1023,7 +1081,9 @@ impl std::error::Error for BoundaryClearResetFailure {
     }
 }
 
-fn clear_active_requests_at_boundary<E: StageExecutor>(st: &mut ComputeState<E>) -> anyhow::Result<()> {
+fn clear_active_requests_at_boundary<E: StageExecutor>(
+    st: &mut ComputeState<E>,
+) -> anyhow::Result<()> {
     let ids: Vec<u64> = st.active_requests.keys().copied().collect();
     for request_id in &ids {
         if let Some(ex) = st.executors.get_mut(request_id) {
@@ -1057,12 +1117,25 @@ fn apply_assignment<E: StageExecutor>(
     range: LayerRange,
 ) -> anyhow::Result<()> {
     validate_assignment_policy(&st.cfg, &model_id, &range)?;
+    let same_model = st.assigned_model.as_deref() == Some(model_id.as_str());
+    let same_range = st.assigned_range.as_ref() == Some(&range);
+    if same_model && same_range {
+        return Ok(());
+    }
+    ensure!(
+        st.active_requests.is_empty() && st.rollback_requests.is_empty(),
+        "assignment rejected: {} active request(s) in flight (request boundary required)",
+        st.active_requests.len() + st.rollback_requests.len()
+    );
     let current_range = st.current_range()?;
     if current_range != range {
         ensure!(
             st.reload.is_some(),
             "assignment range {}..{} differs from executor range {}..{} and no reload factory configured",
-            range.start, range.end, current_range.start, current_range.end
+            range.start,
+            range.end,
+            current_range.start,
+            current_range.end
         );
         net_dbg!(
             "repartition reload start node={} model={} old={}..{} new={}..{}",
@@ -1075,27 +1148,36 @@ fn apply_assignment<E: StageExecutor>(
         );
         let factory = st.reload.as_mut().expect("reload factory checked above");
         let mut new_executor = factory(range.clone()).with_context(|| {
-            format!("reload executor for assignment {}..{}", range.start, range.end)
+            format!(
+                "reload executor for assignment {}..{}",
+                range.start, range.end
+            )
         })?;
         let new_range = new_executor.range();
         ensure!(
             new_range == range,
             "reloaded executor range {}..{} does not match assignment {}..{}",
-            new_range.start, new_range.end, range.start, range.end
+            new_range.start,
+            new_range.end,
+            range.start,
+            range.end
         );
         new_executor.reset().with_context(|| {
-            format!("reset reloaded executor for assignment {}..{}", range.start, range.end)
+            format!(
+                "reset reloaded executor for assignment {}..{}",
+                range.start, range.end
+            )
         })?;
-        clear_active_requests_at_boundary(st)?;
         st.executors.clear();
         st.idle.clear();
         st.idle.push(new_executor);
         net_dbg!(
             "repartition reload success node={} model={} range={}..{}",
-            st.cfg.node_id, model_id, range.start, range.end
+            st.cfg.node_id,
+            model_id,
+            range.start,
+            range.end
         );
-    } else if !st.active_requests.is_empty() && st.assigned_range.as_ref() != Some(&range) {
-        clear_active_requests_at_boundary(st)?;
     }
     st.assigned_model = Some(model_id.clone());
     st.assigned_range = Some(range.clone());
@@ -1109,6 +1191,8 @@ fn handle_activation<E: StageExecutor>(
     seq: u64,
     meta: ActivationMeta,
     data: &[u8],
+    received_at: Instant,
+    dequeued_at: Instant,
     st: &mut ComputeState<E>,
     shared: &Shared,
     out_tx: &SyncSender<OutboundMsg>,
@@ -1126,7 +1210,12 @@ fn handle_activation<E: StageExecutor>(
         }
     }
     if let Some(assigned) = &st.assigned_model {
-        ensure!(&meta.model_id == assigned, "activation model {} does not match assignment {}", meta.model_id, assigned);
+        ensure!(
+            &meta.model_id == assigned,
+            "activation model {} does not match assignment {}",
+            meta.model_id,
+            assigned
+        );
     }
     let expected_range = st.current_range()?;
     ensure!(
@@ -1170,11 +1259,13 @@ fn handle_activation<E: StageExecutor>(
         batch.nt,
         batch.pos
     );
+    let compute_start = Instant::now();
     let step_res = if batch.nt == 1 {
         st.executor_mut(request_id)?.decode_step()
     } else {
         st.executor_mut(request_id)?.prefill_step(batch.nt)
     };
+    let compute_end = Instant::now();
     if let Err(e) = step_res {
         net_dbg!(
             "compute step error node={} request_id={} seq={} nt={} err={e:#}",
@@ -1193,13 +1284,73 @@ fn handle_activation<E: StageExecutor>(
         batch.nt
     );
     if !st.active_requests.contains_key(&request_id) && st.retired.contains(&request_id) {
-        net_dbg!("cancel observed node={} request_id={} seq={}", st.cfg.node_id, request_id, seq);
+        net_dbg!(
+            "cancel observed node={} request_id={} seq={}",
+            st.cfg.node_id,
+            request_id,
+            seq
+        );
         st.retire_request(request_id, true);
         return Ok(());
     }
-    let out_batch = st.executor_mut(request_id)?.export_boundary(request_id, seq)?;
-    let out_frame = boundary_to_activation_frame(request_id, seq, &meta.model_id, meta.session_id, &out_batch, meta.dtype)?;
+    let out_batch = st
+        .executor_mut(request_id)?
+        .export_boundary(request_id, seq)?;
+    let out_frame = boundary_to_activation_frame(
+        request_id,
+        seq,
+        &meta.model_id,
+        meta.session_id,
+        &out_batch,
+        meta.dtype,
+    )?;
+    let activation_bytes_out = out_frame.header().len as u64;
+    let send_start = Instant::now();
     send_outbound(out_tx, shared, OutboundMsg::Frame(out_frame))?;
+    let send_end = Instant::now();
+
+    let owned_layers = expected_range.end.saturating_sub(expected_range.start);
+    let kv_length = batch.pos.saturating_add(batch.nt);
+    let phase = if batch.nt > 1 {
+        crate::net::telemetry::StagePhase::Prefill
+    } else {
+        crate::net::telemetry::StagePhase::Decode
+    };
+    let context_bucket = crate::net::telemetry::ContextBucketId::from_kv(kv_length);
+    // queue_wait_ms is reported separately; input_wait_ms starts after dequeue so
+    // effective_stage_ms = input_wait + compute + memory_stall + output_send does not
+    // double-count queue time.
+    let queue_wait_ms = dequeued_at
+        .saturating_duration_since(received_at)
+        .as_secs_f64()
+        * 1000.0;
+    let input_wait_ms = compute_start
+        .saturating_duration_since(dequeued_at)
+        .as_secs_f64()
+        * 1000.0;
+    let compute_ms = compute_end
+        .saturating_duration_since(compute_start)
+        .as_secs_f64()
+        * 1000.0;
+    // output_send_ms is an enqueue/tx-queue proxy (time to push into transport
+    // queue), not end-to-end peer receive latency.
+    let output_send_ms = send_end.saturating_duration_since(send_start).as_secs_f64() * 1000.0;
+    let sample = crate::net::telemetry::StageTimingSample {
+        phase: Some(phase),
+        context_bucket: Some(context_bucket),
+        input_wait_ms,
+        compute_ms,
+        memory_stall_ms: 0.0,
+        output_send_ms,
+        queue_wait_ms,
+        tokens_processed: batch.nt.max(1),
+        owned_layers,
+        kv_length,
+        activation_bytes_in: data.len() as u64,
+        activation_bytes_out,
+    };
+    st.stage_timing.record(&sample);
+    st.last_stage_sample = Some(sample);
     Ok(())
 }
 
@@ -1259,7 +1410,11 @@ fn boundary_to_activation_frame(
 fn decode_floats(data: &[u8], dtype: DType) -> anyhow::Result<Vec<f32>> {
     match dtype {
         DType::F32 => {
-            ensure!(data.len() % 4 == 0, "f32 payload length {} not divisible by 4", data.len());
+            ensure!(
+                data.len() % 4 == 0,
+                "f32 payload length {} not divisible by 4",
+                data.len()
+            );
             let mut out = Vec::with_capacity(data.len() / 4);
             for chunk in data.chunks_exact(4) {
                 out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -1267,7 +1422,11 @@ fn decode_floats(data: &[u8], dtype: DType) -> anyhow::Result<Vec<f32>> {
             Ok(out)
         }
         DType::F16 => {
-            ensure!(data.len() % 2 == 0, "f16 payload length {} not divisible by 2", data.len());
+            ensure!(
+                data.len() % 2 == 0,
+                "f16 payload length {} not divisible by 2",
+                data.len()
+            );
             let mut out = Vec::with_capacity(data.len() / 2);
             for chunk in data.chunks_exact(2) {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -1313,10 +1472,89 @@ fn send_metrics_frame<E: StageExecutor>(
             snap.link.queue_depth,
         )
     };
+    let (stage_phase, stage_bucket, stage_ewma, last_stage) = {
+        let last = st.last_stage_sample.clone();
+        let (phase, bucket) = last
+            .as_ref()
+            .and_then(|s| s.phase_bucket())
+            .map(|(p, b)| (Some(p), Some(b)))
+            .unwrap_or((None, None));
+        let ewma = match (phase, bucket) {
+            (Some(p), Some(b)) => st.stage_timing.get(p, b),
+            _ => None,
+        };
+        (phase, bucket, ewma, last)
+    };
+    let ewma_ms_per_layer = stage_ewma
+        .as_ref()
+        .and_then(|e| e.ewma_ms_per_layer)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let ewma_effective = stage_ewma
+        .as_ref()
+        .and_then(|e| e.ewma_effective_stage_ms)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let (
+        input_wait_ms,
+        compute_ms,
+        memory_stall_ms,
+        output_send_ms,
+        queue_wait_ms,
+        kv_length,
+        owned_layers,
+        tokens_processed_window,
+        effective_stage_ms,
+        ms_per_layer,
+    ) = if let Some(s) = &last_stage {
+        let sample_eff = s.effective_stage_ms().max(0.0);
+        let sample_mpl = s.ms_per_layer().filter(|v| v.is_finite() && *v > 0.0);
+        // Prefer EWMA for normalized stage metrics (plan: EWMA over recent
+        // like-for-like samples). Keep raw per-sample components for diagnostics.
+        let reported_eff = ewma_effective.unwrap_or(sample_eff);
+        let reported_mpl = ewma_ms_per_layer
+            .or(sample_mpl)
+            .unwrap_or(0.0);
+        (
+            s.input_wait_ms.max(0.0) as f32,
+            s.compute_ms.max(0.0) as f32,
+            s.memory_stall_ms.max(0.0) as f32,
+            s.output_send_ms.max(0.0) as f32,
+            s.queue_wait_ms.max(0.0) as f32,
+            s.kv_length,
+            s.owned_layers,
+            s.tokens_processed,
+            reported_eff,
+            reported_mpl,
+        )
+    } else {
+        (
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+            ewma_effective.unwrap_or(0.0),
+            ewma_ms_per_layer.unwrap_or(0.0),
+        )
+    };
+    // tokens_per_sec is derived from the same per-sample window as tokens_processed_window.
+    // Keep it consistent with that window; balancing actuation uses stage timing fields independently.
+    let tokens_per_sec = if let Some(s) = &last_stage {
+        let sample_eff_ms = s.effective_stage_ms().max(0.0);
+        if sample_eff_ms > 0.0 && s.tokens_processed > 0 {
+            (s.tokens_processed as f64 / (sample_eff_ms / 1000.0)) as f32
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
     let metrics = crate::net::protocol::NodeMetrics {
-        tokens_per_sec: 0.0,
+        tokens_per_sec,
         queue_depth,
-        avg_ms_per_layer: 0.0,
+        avg_ms_per_layer: ms_per_layer as f32,
         rss_bytes: mem.rss_bytes.unwrap_or(0),
         available_bytes: mem.available_bytes.unwrap_or(0),
         rtt_us,
@@ -1327,6 +1565,18 @@ fn send_metrics_frame<E: StageExecutor>(
         minor_faults: mem.minor_faults.unwrap_or(0),
         mmap_residency_ratio: 0.0,
         io_stall_ratio: mem.io_stall_ratio.unwrap_or(0.0) as f32,
+        phase: stage_phase,
+        context_bucket: stage_bucket,
+        input_wait_ms,
+        compute_ms,
+        memory_stall_ms,
+        output_send_ms,
+        queue_wait_ms,
+        effective_stage_ms: effective_stage_ms as f32,
+        ms_per_layer: ms_per_layer as f32,
+        owned_layers,
+        tokens_processed_window,
+        kv_length,
     };
     let frame = Frame::control(
         CONTROL_REQUEST_ID,
@@ -1371,11 +1621,11 @@ mod tests {
     use crate::net::executor::{BoundaryBatch, BoundaryFlags, ExecutorStats, StageExecutor};
     use crate::net::protocol::{ActivationMeta, ControlMsg, DType, Frame, LayerRange};
     use crate::net::transport::{
-        accept, bind_listener, client_handshake, server_handshake, FramedConnection, HandshakeExpect,
-        HelloParams,
+        FramedConnection, HandshakeExpect, HelloParams, accept, bind_listener, client_handshake,
+        server_handshake,
     };
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::thread;
     use std::time::Duration;
 
@@ -1432,7 +1682,10 @@ mod tests {
             Ok(())
         }
         fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
-            ensure!(self.active == Some(batch.request_id), "no active request for import");
+            ensure!(
+                self.active == Some(batch.request_id),
+                "no active request for import"
+            );
             self.seen.push((batch.request_id, batch.seq, batch.nt));
             Ok(())
         }
@@ -1453,7 +1706,10 @@ mod tests {
             Ok(())
         }
         fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
-            ensure!(self.active == Some(request_id), "request mismatch on export");
+            ensure!(
+                self.active == Some(request_id),
+                "request mismatch on export"
+            );
             let mut out = BoundaryBatch::hidden(
                 request_id,
                 seq,
@@ -1496,7 +1752,8 @@ mod tests {
         cfg.allowed_models = vec!["m".to_string()];
         let server_cfg = cfg.clone();
         let jh = thread::spawn(move || {
-            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let (stream, _) =
+                accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
             let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
             let hello = HelloParams {
                 node_id: "worker".to_string(),
@@ -1504,14 +1761,16 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
-            caps: crate::net::protocol::NodeWireCaps::default(),
+                caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
             spawn_worker(conn, exec, server_cfg).expect("spawn worker")
         });
 
-        let mut client = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let mut client =
+            FramedConnection::connect(addr, &crate::net::config::TransportConfig::default())
+                .expect("connect");
         let hello = HelloParams {
             node_id: "head".to_string(),
             models: vec!["m".to_string()],
@@ -1520,7 +1779,8 @@ mod tests {
             model_fingerprints: Vec::new(),
             caps: crate::net::protocol::NodeWireCaps::default(),
         };
-        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default())
+            .expect("client handshake");
         let handle = jh.join().expect("join");
         (client, handle)
     }
@@ -1552,7 +1812,10 @@ mod tests {
             let f = client.read_frame().expect("read").expect("frame");
             match f {
                 Frame::Activation { .. } => return f,
-                Frame::Control { msg: ControlMsg::Heartbeat { .. }, .. } => continue,
+                Frame::Control {
+                    msg: ControlMsg::Heartbeat { .. },
+                    ..
+                } => continue,
                 Frame::Control { msg, .. } => panic!("unexpected control: {msg:?}"),
             }
         }
@@ -1634,7 +1897,11 @@ mod tests {
                 Ok(None) => break,
                 Err(_) => break,
             };
-            if let Frame::Control { msg: ControlMsg::Cancel { request_id, .. }, .. } = f {
+            if let Frame::Control {
+                msg: ControlMsg::Cancel { request_id, .. },
+                ..
+            } = f
+            {
                 assert_eq!(request_id, 7);
                 saw_cancel = true;
                 break;
@@ -1723,7 +1990,11 @@ mod tests {
                 Ok(None) => break,
                 Err(_) => break,
             };
-            if let Frame::Control { msg: ControlMsg::Error { message, .. }, .. } = f {
+            if let Frame::Control {
+                msg: ControlMsg::Error { message, .. },
+                ..
+            } = f
+            {
                 assert!(message.contains("PLE"), "{message}");
                 saw_error = true;
                 break;
@@ -1761,8 +2032,15 @@ mod tests {
                 Ok(None) => break,
                 Err(_) => break,
             };
-            if let Frame::Control { msg: ControlMsg::Error { message, .. }, .. } = f {
-                assert!(message.contains("incompatible") || message.contains("range"), "{message}");
+            if let Frame::Control {
+                msg: ControlMsg::Error { message, .. },
+                ..
+            } = f
+            {
+                assert!(
+                    message.contains("incompatible") || message.contains("range"),
+                    "{message}"
+                );
                 saw_error = true;
                 break;
             }
@@ -1804,14 +2082,20 @@ mod tests {
         while got < 6 && std::time::Instant::now() < deadline {
             match head.read_frame() {
                 Ok(Some(Frame::Activation { .. })) => got += 1,
-                Ok(Some(Frame::Control { msg: ControlMsg::Error { message, .. }, .. })) => {
+                Ok(Some(Frame::Control {
+                    msg: ControlMsg::Error { message, .. },
+                    ..
+                })) => {
                     panic!("unexpected error: {message}")
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
         }
-        assert_eq!(got, 6, "all activations should be processed under backpressure");
+        assert_eq!(
+            got, 6,
+            "all activations should be processed under backpressure"
+        );
 
         let snap = handle.stats();
         assert!(snap.inbound_queue_depth <= 1);
@@ -1831,7 +2115,8 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server_cfg = cfg.clone();
         let jh = thread::spawn(move || {
-            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let (stream, _) =
+                accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
             let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
             let hello = HelloParams {
                 node_id: "worker".to_string(),
@@ -1839,14 +2124,17 @@ mod tests {
                 max_frame_len: 64 * 1024 * 1024,
                 has_ple_table: false,
                 model_fingerprints: Vec::new(),
-            caps: crate::net::protocol::NodeWireCaps::default(),
+                caps: crate::net::protocol::NodeWireCaps::default(),
             };
             let expect = HandshakeExpect::default();
             let _peer = server_handshake(&mut conn, &hello, &expect).expect("handshake");
-            spawn_worker_with_factory(conn, initial, Some(factory), server_cfg).expect("spawn worker")
+            spawn_worker_with_factory(conn, initial, Some(factory), server_cfg)
+                .expect("spawn worker")
         });
 
-        let mut client = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let mut client =
+            FramedConnection::connect(addr, &crate::net::config::TransportConfig::default())
+                .expect("connect");
         let hello = HelloParams {
             node_id: "head".to_string(),
             models: vec!["m".to_string()],
@@ -1855,7 +2143,8 @@ mod tests {
             model_fingerprints: Vec::new(),
             caps: crate::net::protocol::NodeWireCaps::default(),
         };
-        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let _peer = client_handshake(&mut client, &hello, &HandshakeExpect::default())
+            .expect("client handshake");
         let handle = jh.join().expect("join");
         (client, handle)
     }
@@ -1888,9 +2177,46 @@ mod tests {
         let out = recv_activation(&mut head);
         assert_eq!(out.header().request_id, 10);
 
-        let assign2 = Frame::control(
+        // Reassignment is request-boundary only; retire active request first.
+        let cancel = Frame::control(
             0,
             2,
+            ControlMsg::Cancel {
+                request_id: 10,
+                reason: Some("test boundary".into()),
+                ack: false,
+            },
+        )
+        .expect("cancel");
+        head.write_frame(&cancel).expect("write cancel");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_cancel_ack = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                msg:
+                    ControlMsg::Cancel {
+                        request_id,
+                        ack: true,
+                        ..
+                    },
+                ..
+            } = f
+            {
+                if request_id == 10 {
+                    saw_cancel_ack = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancel_ack, "expected cancel ack before reassignment");
+
+        let assign2 = Frame::control(
+            0,
+            3,
             ControlMsg::Assignment {
                 model_id: "m".to_string(),
                 generation: 2,
@@ -2010,18 +2336,26 @@ mod tests {
                 ..
             } = f
             {
-                assert!(message.contains("mock reload failure"), "{message}");
+                assert!(
+                    message.contains("request boundary required")
+                        || message.contains("active request"),
+                    "{message}"
+                );
                 saw_error = true;
                 break;
             }
         }
-        assert!(saw_error, "expected reload failure error");
+        assert!(saw_error, "expected active-request assignment rejection");
 
         send_activation(&mut head, 10, 1, 1);
         let out = recv_activation(&mut head);
         assert_eq!(out.header().request_id, 10);
         assert_eq!(out.header().seq, 1);
-        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(
+            reloads.load(AtomicOrdering::Relaxed),
+            0,
+            "reload factory must not run when assignment is rejected while active"
+        );
         let snap = handle.stats();
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
         assert_eq!(snap.executor.requests_started, 1);
@@ -2033,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_boundary_clear_reset_failure_sends_terminal_error() {
+    fn worker_assignment_rejected_while_active_does_not_trigger_reset_failure() {
         let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
         let fail_reset = initial.fail_reset.clone();
         let reloads = Arc::new(AtomicUsize::new(0));
@@ -2042,7 +2376,7 @@ mod tests {
             reloads2.fetch_add(1, AtomicOrdering::Relaxed);
             Ok(MockExecutor::new(range))
         });
-        let mut cfg = test_cfg("wr-boundary-reset-fail");
+        let mut cfg = test_cfg("wr-active-no-reset");
         cfg.expected_range = None;
         let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
 
@@ -2061,6 +2395,7 @@ mod tests {
         let out = recv_activation(&mut head);
         assert_eq!(out.header().request_id, 10);
 
+        // Even if reset would fail, assignment must be fail-closed before any boundary clear.
         fail_reset.store(true, AtomicOrdering::Relaxed);
         let assign2 = Frame::control(
             0,
@@ -2075,47 +2410,40 @@ mod tests {
         head.write_frame(&assign2).expect("write assign2");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut saw_terminal_error = false;
+        let mut saw_reject = false;
         while std::time::Instant::now() < deadline {
             let f = match head.read_frame() {
                 Ok(Some(f)) => f,
                 Ok(None) | Err(_) => break,
             };
             if let Frame::Control {
-                header,
-                msg: ControlMsg::Error { code, message },
+                msg: ControlMsg::Error { message, .. },
+                ..
             } = f
             {
-                if header.request_id == 10 {
-                    assert_eq!(code, 500);
-                    assert!(message.contains("mock reset failure"), "{message}");
-                    saw_terminal_error = true;
-                    break;
-                }
+                assert!(
+                    message.contains("request boundary required")
+                        || message.contains("active request"),
+                    "{message}"
+                );
+                saw_reject = true;
+                break;
             }
         }
-        assert!(saw_terminal_error, "expected terminal error for active request");
-        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        assert!(saw_reject, "expected active-request assignment rejection");
+        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 0);
 
-        let mut closed = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            match head.read_frame() {
-                Ok(None) | Err(_) => {
-                    closed = true;
-                    break;
-                }
-                Ok(Some(_)) => {}
-            }
-        }
-        assert!(
-            closed,
-            "worker should fail closed after boundary-clear reset failure"
-        );
+        // Worker should remain healthy and keep the active request.
+        send_activation(&mut head, 10, 1, 1);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 10);
+        assert_eq!(out.header().seq, 1);
+        let snap = handle.stats();
+        assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
-        handle.join().expect("worker join");
+        let _ = handle.join();
     }
 
     #[test]
@@ -2187,10 +2515,7 @@ mod tests {
                 Ok(Some(_)) => {}
             }
         }
-        assert!(
-            closed,
-            "worker should fail closed after reset failure"
-        );
+        assert!(closed, "worker should fail closed after reset failure");
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
@@ -2252,19 +2577,113 @@ mod tests {
                 ..
             } = f
             {
-                assert!(message.contains("mock reload failure"), "{message}");
+                assert!(
+                    message.contains("request boundary required")
+                        || message.contains("active request"),
+                    "{message}"
+                );
                 saw_error = true;
                 break;
             }
         }
-        assert!(saw_error, "expected reload failure error");
+        assert!(saw_error, "expected active-request assignment rejection");
 
         send_activation(&mut head, 10, 1, 1);
         let out = recv_activation(&mut head);
         assert_eq!(out.header().request_id, 10);
         assert_eq!(out.header().seq, 1);
 
-        assert_eq!(reloads.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(
+            reloads.load(AtomicOrdering::Relaxed),
+            0,
+            "reload factory must not run when assignment is rejected while active"
+        );
+        let snap = handle.stats();
+        assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
+        assert_eq!(snap.executor.requests_started, 1);
+        assert_eq!(snap.executor.requests_cancelled, 0);
+
+        handle.shutdown();
+        let _ = head.shutdown(std::net::Shutdown::Both);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn worker_assignment_while_active_request_is_rejected_fail_closed() {
+        let initial = MockExecutor::new(LayerRange { start: 0, end: 2 });
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let factory: ExecutorReloadFactory<MockExecutor> = Box::new(move |range| {
+            reloads2.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(MockExecutor::new(range))
+        });
+        let mut cfg = test_cfg("wr-active-reject");
+        cfg.expected_range = None;
+        let (mut head, handle) = loopback_worker_reloadable(initial, factory, cfg);
+
+        let assign1 = Frame::control(
+            0,
+            1,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 1,
+                range: LayerRange { start: 0, end: 2 },
+            },
+        )
+        .expect("assign1");
+        head.write_frame(&assign1).expect("write assign1");
+
+        send_activation(&mut head, 42, 0, 0);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 42);
+
+        let assign2 = Frame::control(
+            0,
+            2,
+            ControlMsg::Assignment {
+                model_id: "m".to_string(),
+                generation: 2,
+                range: LayerRange { start: 2, end: 4 },
+            },
+        )
+        .expect("assign2");
+        head.write_frame(&assign2).expect("write assign2");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let f = match head.read_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => break,
+            };
+            if let Frame::Control {
+                msg: ControlMsg::Error { code, message },
+                ..
+            } = f
+            {
+                assert_eq!(code, 500);
+                assert!(
+                    message.contains("request boundary required")
+                        || message.contains("active request"),
+                    "{message}"
+                );
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected fail-closed assignment rejection");
+
+        // In-flight request state must remain intact and continue processing.
+        send_activation(&mut head, 42, 1, 1);
+        let out = recv_activation(&mut head);
+        assert_eq!(out.header().request_id, 42);
+        assert_eq!(out.header().seq, 1);
+
+        assert_eq!(
+            reloads.load(AtomicOrdering::Relaxed),
+            0,
+            "reload must not occur while active"
+        );
         let snap = handle.stats();
         assert_eq!(snap.assigned_range, Some(LayerRange { start: 0, end: 2 }));
         assert_eq!(snap.executor.requests_started, 1);
@@ -2304,7 +2723,10 @@ mod tests {
             Ok(())
         }
         fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
-            ensure!(self.active == Some(batch.request_id), "no active request for import");
+            ensure!(
+                self.active == Some(batch.request_id),
+                "no active request for import"
+            );
             Ok(())
         }
         fn prefill_step(&mut self, _nt: u32) -> anyhow::Result<()> {
@@ -2322,7 +2744,10 @@ mod tests {
             Ok(())
         }
         fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
-            ensure!(self.active == Some(request_id), "request mismatch on export");
+            ensure!(
+                self.active == Some(request_id),
+                "request mismatch on export"
+            );
             Ok(BoundaryBatch::hidden(
                 request_id,
                 seq,
@@ -2358,7 +2783,8 @@ mod tests {
         cfg.allowed_models = vec!["m".to_string()];
         let server_cfg = cfg.clone();
         let jh = thread::spawn(move || {
-            let (stream, _) = accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
+            let (stream, _) =
+                accept(&listener, &crate::net::config::TransportConfig::default()).expect("accept");
             let mut conn = FramedConnection::from_stream(stream, 64 * 1024 * 1024);
             let hello = HelloParams {
                 node_id: "worker".to_string(),
@@ -2368,11 +2794,14 @@ mod tests {
                 model_fingerprints: Vec::new(),
                 caps: crate::net::protocol::NodeWireCaps::default(),
             };
-            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default()).expect("handshake");
+            let _peer = server_handshake(&mut conn, &hello, &HandshakeExpect::default())
+                .expect("handshake");
             spawn_worker(conn, exec, server_cfg).expect("spawn worker")
         });
 
-        let mut head = FramedConnection::connect(addr, &crate::net::config::TransportConfig::default()).expect("connect");
+        let mut head =
+            FramedConnection::connect(addr, &crate::net::config::TransportConfig::default())
+                .expect("connect");
         let hello = HelloParams {
             node_id: "head".to_string(),
             models: vec!["m".to_string()],
@@ -2381,7 +2810,8 @@ mod tests {
             model_fingerprints: Vec::new(),
             caps: crate::net::protocol::NodeWireCaps::default(),
         };
-        let _peer = client_handshake(&mut head, &hello, &HandshakeExpect::default()).expect("client handshake");
+        let _peer = client_handshake(&mut head, &hello, &HandshakeExpect::default())
+            .expect("client handshake");
         let handle = jh.join().expect("join");
 
         let assign = Frame::control(
@@ -2404,7 +2834,11 @@ mod tests {
                 Ok(Some(f)) => f,
                 Ok(None) | Err(_) => break,
             };
-            if let Frame::Control { msg: ControlMsg::Error { code, message }, .. } = f {
+            if let Frame::Control {
+                msg: ControlMsg::Error { code, message },
+                ..
+            } = f
+            {
                 assert_eq!(code, 500);
                 assert!(message.contains("mock decode failure"), "{message}");
                 saw_error = true;
@@ -2452,7 +2886,13 @@ mod tests {
                 Ok(None) | Err(_) => break,
             };
             match f {
-                Frame::Control { msg: ControlMsg::Cancel { request_id, reason, .. }, .. } if request_id == 1 => {
+                Frame::Control {
+                    msg:
+                        ControlMsg::Cancel {
+                            request_id, reason, ..
+                        },
+                    ..
+                } if request_id == 1 => {
                     let reason = reason.unwrap_or_default();
                     assert!(reason.contains("superseded"), "{reason}");
                     saw_superseded = true;
@@ -2481,7 +2921,10 @@ mod tests {
         assert_eq!(ids.len(), 0);
         for id in 1..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "old id {id} should be guarded by floor");
-            assert!(!ids.insert_allow_stale(id), "old id {id} must not be reinserted");
+            assert!(
+                !ids.insert_allow_stale(id),
+                "old id {id} must not be reinserted"
+            );
         }
     }
 
@@ -2495,7 +2938,10 @@ mod tests {
         assert!(ids.contains(1));
         assert!(!ids.insert_allow_stale(1));
         for id in 5..10 {
-            assert!(ids.is_stale_unknown(id), "id {id} below window should be stale unknown");
+            assert!(
+                ids.is_stale_unknown(id),
+                "id {id} below window should be stale unknown"
+            );
         }
         for id in 10..=(RECENT_REQUEST_RETENTION as u64 + 10) {
             assert!(ids.contains(id), "id {id} must remain known in window");
@@ -2576,14 +3022,23 @@ mod tests {
                 Frame::Activation { header, .. } if header.request_id == 1 => {
                     saw_req1_again = true;
                 }
-                Frame::Control { msg: ControlMsg::Cancel { request_id: 2, .. }, .. } => {
+                Frame::Control {
+                    msg: ControlMsg::Cancel { request_id: 2, .. },
+                    ..
+                } => {
                     panic!("request 2 was incorrectly superseded");
                 }
                 _ => {}
             }
         }
-        assert!(saw_req2_seq1, "request 2 should continue after late request 1 activation");
-        assert!(!saw_req1_again, "superseded request 1 must not execute again");
+        assert!(
+            saw_req2_seq1,
+            "request 2 should continue after late request 1 activation"
+        );
+        assert!(
+            !saw_req1_again,
+            "superseded request 1 must not execute again"
+        );
 
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
@@ -2627,7 +3082,11 @@ mod tests {
                 Ok(Some(f)) => f,
                 Ok(None) | Err(_) => break,
             };
-            if let Frame::Control { msg: ControlMsg::Cancel { request_id, .. }, .. } = f {
+            if let Frame::Control {
+                msg: ControlMsg::Cancel { request_id, .. },
+                ..
+            } = f
+            {
                 if request_id == 1 {
                     saw_cancel_ack = true;
                 }
@@ -2657,5 +3116,81 @@ mod tests {
         handle.shutdown();
         let _ = head.shutdown(std::net::Shutdown::Both);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn metrics_prefer_ewma_ms_per_layer_over_per_sample() {
+        use crate::net::telemetry::{
+            ContextBucketId, StagePhase, StageTimingSample, StageTimingTracker,
+        };
+
+        let exec = MockExecutor::new(LayerRange { start: 0, end: 4 });
+        let mut st = ComputeState::new(exec, None, test_cfg("w1"));
+        st.assigned_model = Some("m".to_string());
+        st.assigned_range = Some(LayerRange { start: 0, end: 4 });
+
+        let ewma_sample = StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            context_bucket: Some(ContextBucketId::C0_4k),
+            input_wait_ms: 1.0,
+            compute_ms: 8.0,
+            memory_stall_ms: 0.0,
+            output_send_ms: 1.0,
+            queue_wait_ms: 0.0,
+            tokens_processed: 1,
+            owned_layers: 4,
+            kv_length: 128,
+            activation_bytes_in: 0,
+            activation_bytes_out: 0,
+        };
+        st.stage_timing = StageTimingTracker::new(1.0);
+        st.stage_timing.record(&ewma_sample);
+
+        // Last sample differs; EWMA should be reported for normalized metrics.
+        st.last_stage_sample = Some(StageTimingSample {
+            phase: Some(StagePhase::Decode),
+            context_bucket: Some(ContextBucketId::C0_4k),
+            input_wait_ms: 2.0,
+            compute_ms: 20.0,
+            memory_stall_ms: 1.0,
+            output_send_ms: 3.0,
+            queue_wait_ms: 4.0,
+            tokens_processed: 2,
+            owned_layers: 4,
+            kv_length: 256,
+            activation_bytes_in: 10,
+            activation_bytes_out: 20,
+        });
+
+        let shared = Arc::new(Shared {
+            stop: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(Mutex::new(WorkerStats::new("w1".to_string()))),
+            outbound_depth: Arc::new(AtomicU64::new(0)),
+            inbound_depth: Arc::new(AtomicU64::new(0)),
+        });
+        let (out_tx, out_rx) = sync_channel::<OutboundMsg>(4);
+        send_metrics_frame(&out_tx, &shared, &mut st).expect("send metrics");
+
+        let msg = out_rx.recv_timeout(Duration::from_secs(1)).expect("metrics msg");
+        let OutboundMsg::Frame(Frame::Control {
+            msg: ControlMsg::Metrics { metrics, .. },
+            ..
+        }) = msg
+        else {
+            panic!("expected metrics control frame");
+        };
+
+        // EWMA from recorded sample: effective=10ms, ms_per_layer=2.5ms.
+        assert!((metrics.effective_stage_ms - 10.0).abs() < 1e-3, "{:?}", metrics);
+        assert!((metrics.ms_per_layer - 2.5).abs() < 1e-3, "{:?}", metrics);
+        // Raw per-sample diagnostic components preserved.
+        assert!((metrics.input_wait_ms - 2.0).abs() < 1e-3, "{:?}", metrics);
+        assert!((metrics.compute_ms - 20.0).abs() < 1e-3, "{:?}", metrics);
+        assert!((metrics.memory_stall_ms - 1.0).abs() < 1e-3, "{:?}", metrics);
+        assert!((metrics.output_send_ms - 3.0).abs() < 1e-3, "{:?}", metrics);
+        assert!((metrics.queue_wait_ms - 4.0).abs() < 1e-3, "{:?}", metrics);
+        assert_eq!(metrics.tokens_processed_window, 2);
+        assert_eq!(metrics.kv_length, 256);
+        assert_eq!(metrics.owned_layers, 4);
     }
 }

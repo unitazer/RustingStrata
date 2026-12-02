@@ -19,16 +19,37 @@ pub(crate) mod dev {
     pub const SCRATCH: usize = 5_000_000;
     /// A tensor id holds its GPU in the top 8 bits (so STAGED, GPU 255, is never a real id) and its index there below.
     const SHIFT: u32 = 24;
-    pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
-    pub(crate) struct Part { pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize, pub(crate) budget: usize, room: usize }
-    pub struct SlabBuf { buf: Buf, bytes: usize, acct: usize, freed: std::sync::Arc<std::sync::atomic::AtomicUsize> }
+    pub fn gpu_of(id: u32) -> usize {
+        (id >> SHIFT) as usize
+    }
+    pub(crate) struct Part {
+        pub(crate) be: Box<dyn Backend>,
+        ts: Vec<GpuTensor>,
+        x: Buf,
+        y: Buf,
+        stage: Buf,
+        bytes: usize,
+        pub(crate) budget: usize,
+        room: usize,
+    }
+    pub struct SlabBuf {
+        buf: Buf,
+        bytes: usize,
+        acct: usize,
+        freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
     impl SlabBuf {
-        pub fn addr(&self) -> u64 { self.buf.addr() }
-        pub fn len(&self) -> usize { self.bytes }
+        pub fn addr(&self) -> u64 {
+            self.buf.addr()
+        }
+        pub fn len(&self) -> usize {
+            self.bytes
+        }
     }
     impl Drop for SlabBuf {
         fn drop(&mut self) {
-            self.freed.fetch_add(self.acct, std::sync::atomic::Ordering::Relaxed);
+            self.freed
+                .fetch_add(self.acct, std::sync::atomic::Ordering::Relaxed);
         }
     }
     #[derive(Default)]
@@ -71,7 +92,17 @@ pub(crate) mod dev {
     /// `small,large` with `small` for a card that has less than 8 GB free.
     fn gpu_fraction(v: &str, free: usize) -> f64 {
         let f: Vec<f64> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-        match f[..] { [small, large] => if free < 8 << 30 { small } else { large }, [v] => v, _ => 0.8 }
+        match f[..] {
+            [small, large] => {
+                if free < 8 << 30 {
+                    small
+                } else {
+                    large
+                }
+            }
+            [v] => v,
+            _ => 0.8,
+        }
     }
     /// Free VRAM GPU 0 keeps after the plain weights for the decode state, the KV growth and the prefill scratch.
     /// Those buffers are allocated outside the weight budget, so the reserve is checked against live free VRAM.
@@ -80,20 +111,37 @@ pub(crate) mod dev {
     fn plain_first_fits(bytes: usize, len: usize, budget: usize, free: usize) -> bool {
         bytes.saturating_add(len) <= budget && free >= len.saturating_add(STATE_RESERVE)
     }
-    fn plain_first_enabled_from(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
-    fn plain_first_enabled() -> bool { plain_first_enabled_from(std::env::var("STRATA_DS_PLAIN_FIRST").ok().as_deref()) }
+    fn plain_first_enabled_from(v: Option<&str>) -> bool {
+        v.is_some_and(|v| v != "0")
+    }
+    fn plain_first_enabled() -> bool {
+        plain_first_enabled_from(std::env::var("STRATA_DS_PLAIN_FIRST").ok().as_deref())
+    }
     #[test]
     fn gpu_fraction_takes_one_value_or_a_pair() {
         let gb = |n: usize| n << 30;
-        assert_eq!([gpu_fraction("", gb(4)), gpu_fraction("0.9", gb(4)), gpu_fraction("x", gb(4))], [0.8, 0.9, 0.8]);
-        assert_eq!([gpu_fraction("0.6,0.9", gb(4)), gpu_fraction("0.6, 0.9", gb(11))], [0.6, 0.9]);
+        assert_eq!(
+            [
+                gpu_fraction("", gb(4)),
+                gpu_fraction("0.9", gb(4)),
+                gpu_fraction("x", gb(4))
+            ],
+            [0.8, 0.9, 0.8]
+        );
+        assert_eq!(
+            [
+                gpu_fraction("0.6,0.9", gb(4)),
+                gpu_fraction("0.6, 0.9", gb(11))
+            ],
+            [0.6, 0.9]
+        );
     }
     #[test]
     fn plain_first_reserves_the_state() {
         let budget = 1 << 30;
         assert!(plain_first_fits(0, 100, budget, 100 + STATE_RESERVE));
         assert!(!plain_first_fits(0, 100, budget, 100 + STATE_RESERVE - 1)); // free VRAM too low
-        assert!(!plain_first_fits(budget, 100, budget, 1 << 40));            // budget full
+        assert!(!plain_first_fits(budget, 100, budget, 1 << 40)); // budget full
     }
     #[test]
     fn plain_first_env_zero_is_off() {
@@ -108,86 +156,168 @@ pub(crate) mod dev {
         let k = data.as_ptr() as usize;
         d.ex.insert(k, 0);
         d.exs.push((0, k, 1, 1.0));
-        assert_eq!(d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false), Some(0));
+        assert_eq!(
+            d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false),
+            Some(0)
+        );
         assert!(d.group.is_none());
     }
     fn open() -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
-        if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
+        if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") {
+            return None;
+        }
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
-        let ids: Vec<usize> = std::env::var("STRATA_DS_DEVICES").ok()
-            .map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).filter(|v: &Vec<usize>| !v.is_empty()).unwrap_or(vec![0]);
+        let ids: Vec<usize> = std::env::var("STRATA_DS_DEVICES")
+            .ok()
+            .map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect())
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or(vec![0]);
         // `STRATA_DS_GPU_EXPERTS` is the absolute weight budget in GB (plain weights and expert cache). Unset:
         // `STRATA_DS_GPU_FRACTION` of free VRAM (80% by default, 90% for GLM), which keeps the old defaults on a
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
-        let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS").ok().and_then(|v| v.parse().ok());
+        let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS")
+            .ok()
+            .and_then(|v| v.parse().ok());
         let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_default();
         let frac = |free: usize| gpu_fraction(&fracs, free);
         let mut bes = vec![];
         for d in ids {
             match crate::backend::open(kind.as_deref(), d) {
                 Ok(be) => bes.push(be),
-                Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
+                Err(e) => {
+                    crate::say!("GPU {d}: {e:#}; running without it");
+                    return None;
+                }
             }
         }
-        let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
+        let free: Vec<usize> = bes
+            .iter()
+            .map(|b| b.mem_info().map_or(1, |m| m.0.max(1)))
+            .collect();
         let total: usize = free.iter().sum();
-        let parts = bes.into_iter().zip(&free).map(|(be, &f)| {
-            // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
-            let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
-            let budget = match gb {
-                Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
-                None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
-            };
-            // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
-            let room = f.saturating_sub(budget + (768 << 20));
-            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room })
-        }).collect::<Option<Vec<_>>>()?;
-        Some(Dev { parts, ..Default::default() })
+        let parts = bes
+            .into_iter()
+            .zip(&free)
+            .map(|(be, &f)| {
+                // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
+                let (x, y, stage) = (
+                    be.alloc(4 * SCRATCH).ok()?,
+                    be.alloc(4 * SCRATCH).ok()?,
+                    be.alloc(STAGE).ok()?,
+                );
+                let budget = match gb {
+                    Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
+                    None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
+                };
+                // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
+                let room = f.saturating_sub(budget + (768 << 20));
+                Some(Part {
+                    be,
+                    ts: vec![],
+                    x,
+                    y,
+                    stage,
+                    bytes: 0,
+                    budget,
+                    room,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Dev {
+            parts,
+            ..Default::default()
+        })
     }
     /// One zeroed buffer for sections of these byte sizes, and the offset of each (a multiple of 8): one allocation
     /// for a call, because an allocation a section costs Vulkan over a millisecond each.
     fn sections(be: &dyn Backend, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
-        let offs = sizes.iter().map(|s| { n += s.next_multiple_of(8); n - s.next_multiple_of(8) }).collect();
+        let offs = sizes
+            .iter()
+            .map(|s| {
+                n += s.next_multiple_of(8);
+                n - s.next_multiple_of(8)
+            })
+            .collect();
         Some((be.alloc(n).ok()?, offs))
     }
     impl Dev {
         fn reclaim(&mut self) {
             let n = self.freed.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if n > 0 && let Some(p) = self.parts.first_mut() {
+            if n > 0
+                && let Some(p) = self.parts.first_mut()
+            {
                 p.bytes = p.bytes.saturating_sub(n);
             }
         }
         pub fn bytes(&self) -> usize {
-            self.parts.iter().map(|p| p.bytes).sum::<usize>().saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
+            self.parts
+                .iter()
+                .map(|p| p.bytes)
+                .sum::<usize>()
+                .saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
         }
-        pub fn info(&self) -> (&'static str, usize, usize) { (self.parts[0].be.name(), self.ex.len(), self.bytes()) }
+        pub fn info(&self) -> (&'static str, usize, usize) {
+            (self.parts[0].be.name(), self.ex.len(), self.bytes())
+        }
         /// Bytes still available under the expert budget (plain weights already subtracted).
         pub fn budget_left(&self) -> usize {
             let f = self.freed.load(std::sync::atomic::Ordering::Relaxed);
-            self.parts.iter().enumerate().map(|(i, p)| {
-                let b = if i == 0 { p.bytes.saturating_sub(f) } else { p.bytes };
-                p.budget.saturating_sub(b)
-            }).sum()
+            self.parts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let b = if i == 0 {
+                        p.bytes.saturating_sub(f)
+                    } else {
+                        p.bytes
+                    };
+                    p.budget.saturating_sub(b)
+                })
+                .sum()
         }
         /// Allocates and uploads a contiguous buffer on GPU `d` when both `p.budget` and live `mem_info()` keep the given byte
         /// reserves free; static mmap slices with `cache_key` deduplicate across model instances. A slab on a GPU other than 0 is checked against
         /// the live free VRAM only, and stays out of the expert budget bookkeeping (which `freed` tracks for GPU 0).
-        pub fn alloc_slab_on(&mut self, d: usize, data: &[u8], cache_key: Option<(usize, usize)>, budget_reserve: usize, free_reserve: usize) -> Option<std::sync::Arc<SlabBuf>> {
+        pub fn alloc_slab_on(
+            &mut self,
+            d: usize,
+            data: &[u8],
+            cache_key: Option<(usize, usize)>,
+            budget_reserve: usize,
+            free_reserve: usize,
+        ) -> Option<std::sync::Arc<SlabBuf>> {
             self.reclaim();
             let cache_key = cache_key.map(|k| (k.0, k.1 | d << 60));
-            if let Some(k) = cache_key && let Some(hit) = self.slabs.get(&k).and_then(std::sync::Weak::upgrade) {
+            if let Some(k) = cache_key
+                && let Some(hit) = self.slabs.get(&k).and_then(std::sync::Weak::upgrade)
+            {
                 return Some(hit);
             }
             let p = self.parts.get_mut(d)?;
-            if d == 0 && p.bytes + data.len() + budget_reserve > p.budget { return None; }
-            if let Ok((free, _)) = p.be.mem_info() && free < data.len() + free_reserve { return None; }
+            if d == 0 && p.bytes + data.len() + budget_reserve > p.budget {
+                return None;
+            }
+            if let Ok((free, _)) = p.be.mem_info()
+                && free < data.len() + free_reserve
+            {
+                return None;
+            }
             let b = p.be.alloc(data.len()).ok()?;
-            if p.be.htod(data, &b, 0).is_err() { return None; }
-            if d == 0 { p.bytes += data.len(); }
-            let arc = std::sync::Arc::new(SlabBuf { buf: b, bytes: data.len(), acct: if d == 0 { data.len() } else { 0 }, freed: self.freed.clone() });
+            if p.be.htod(data, &b, 0).is_err() {
+                return None;
+            }
+            if d == 0 {
+                p.bytes += data.len();
+            }
+            let arc = std::sync::Arc::new(SlabBuf {
+                buf: b,
+                bytes: data.len(),
+                acct: if d == 0 { data.len() } else { 0 },
+                freed: self.freed.clone(),
+            });
             if let Some(k) = cache_key {
                 self.slabs.retain(|_, v| v.strong_count() > 0);
                 self.slabs.insert(k, std::sync::Arc::downgrade(&arc));
@@ -203,20 +333,49 @@ pub(crate) mod dev {
             // weights to GPU 1 (it is ~0.4 GB at 0.9), which is what this branch avoids.
             if self.parts.len() > 1 && self.cur == 0 && plain_first_enabled() {
                 let free = self.parts[0].be.mem_info().map_or(usize::MAX, |m| m.0);
-                if plain_first_fits(self.parts[0].bytes, len, self.parts[0].budget, free) { return 0; }
+                if plain_first_fits(self.parts[0].bytes, len, self.parts[0].budget, free) {
+                    return 0;
+                }
             }
-            while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
+            while self.cur + 1 < self.parts.len()
+                && self.parts[self.cur].bytes + len > self.parts[self.cur].room
+            {
+                self.cur += 1;
+            }
             self.cur
         }
-        pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+        pub fn upload_on(
+            &mut self,
+            d: usize,
+            data: &[u8],
+            ty: GgmlType,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
-            let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
+            let t =
+                p.be.upload(&Tensor {
+                    ty,
+                    cols,
+                    rows,
+                    data,
+                    scale,
+                })
+                .ok()?;
             p.bytes += data.len();
             p.ts.push(t);
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
-        pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+        pub fn upload(
+            &mut self,
+            data: &[u8],
+            ty: GgmlType,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Option<u32> {
             let key = (data.as_ptr() as usize, data.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
@@ -226,20 +385,33 @@ pub(crate) mod dev {
             self.uploaded.insert(key, id);
             Some(id)
         }
-        pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        pub(crate) fn tensor(&self, i: u32) -> &GpuTensor {
+            &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize]
+        }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
         pub fn release(&mut self, d: usize, bytes: usize) -> usize {
-            if self.parts[d].be.sync().is_err() { return 0; }
-            let mut old: Vec<(u64, usize)> = self.exs.iter().filter(|e| gpu_of(e.0) == d).map(|e| (e.2, e.1)).collect();
+            if self.parts[d].be.sync().is_err() {
+                return 0;
+            }
+            let mut old: Vec<(u64, usize)> = self
+                .exs
+                .iter()
+                .filter(|e| gpu_of(e.0) == d)
+                .map(|e| (e.2, e.1))
+                .collect();
             old.sort_unstable();
             let mut freed = 0;
             for (_, k) in old {
-                if freed >= bytes { break; }
+                if freed >= bytes {
+                    break;
+                }
                 let p = self.ex.remove(&k).unwrap();
                 let (i, ..) = self.exs.swap_remove(p);
-                if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
+                if p < self.exs.len() {
+                    self.ex.insert(self.exs[p].1, p);
+                }
                 // The slot index stays taken: tensor ids are positions in `ts`.
                 let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
                 freed += t.bytes();
@@ -255,15 +427,23 @@ pub(crate) mod dev {
         /// matrices of one layer's experts are in flight together). No slot to take: STAGED (copied up per use).
         /// `evict` false: a miss with no free room returns None, so the caller can run that expert on the CPU.
         /// Whether the expert that starts at `data` has a VRAM slot (no lookup is counted).
-        pub fn resident(&self, data: &[u8]) -> bool { self.ex.contains_key(&(data.as_ptr() as usize)) }
+        pub fn resident(&self, data: &[u8]) -> bool {
+            self.ex.contains_key(&(data.as_ptr() as usize))
+        }
         /// The GPU that holds the experts of the stacked tensor at `base` (`len` bytes): picked on first sight as the
         /// GPU with the smallest share of its expert budget already promised. None with one GPU or
         /// STRATA_DS_NO_AFFINITY set (the old per-expert choice).
         fn affinity(&mut self, base: usize, len: usize) -> Option<usize> {
             let n = self.parts.len();
-            if n < 2 || std::env::var_os("STRATA_DS_NO_AFFINITY").is_some() { return None; }
-            if let Some(&d) = self.aff.get(&base) { return Some(d); }
-            if self.aff_bytes.len() != n { self.aff_bytes = vec![0; n]; }
+            if n < 2 || std::env::var_os("STRATA_DS_NO_AFFINITY").is_some() {
+                return None;
+            }
+            if let Some(&d) = self.aff.get(&base) {
+                return Some(d);
+            }
+            if self.aff_bytes.len() != n {
+                self.aff_bytes = vec![0; n];
+            }
             let frac = |d: usize| self.aff_bytes[d] as f64 / self.parts[d].budget.max(1) as f64;
             let d = (0..n).min_by(|&a, &b| frac(a).total_cmp(&frac(b)))?;
             self.aff_bytes[d] += len;
@@ -271,18 +451,39 @@ pub(crate) mod dev {
             Some(d)
         }
         /// `expert` for an expert that belongs to the stacked tensor (`base`, `len`): see `affinity`.
-        pub fn expert_grouped(&mut self, group: (usize, usize), data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool) -> Option<u32> {
+        pub fn expert_grouped(
+            &mut self,
+            group: (usize, usize),
+            data: &[u8],
+            ty: GgmlType,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+            evict: bool,
+        ) -> Option<u32> {
             self.group = Some(group);
             self.expert(data, ty, rows, cols, scale, evict)
         }
-        pub fn expert(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool) -> Option<u32> {
+        pub fn expert(
+            &mut self,
+            data: &[u8],
+            ty: GgmlType,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+            evict: bool,
+        ) -> Option<u32> {
             let group = self.group.take();
             self.reclaim();
             let k = data.as_ptr() as usize;
             self.now += 1;
             self.lookups += 1;
             let now = self.now;
-            if self.lookups % 4096 == 0 { for e in &mut self.exs { e.3 *= 0.5; } }
+            if self.lookups % 4096 == 0 {
+                for e in &mut self.exs {
+                    e.3 *= 0.5;
+                }
+            }
             if let Some(&p) = self.ex.get(&k) {
                 self.exs[p].2 = now;
                 self.exs[p].3 += 1.0;
@@ -295,37 +496,74 @@ pub(crate) mod dev {
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
             let room = |p: &Part| (p.bytes + data.len() <= p.budget).then(|| p.budget - p.bytes);
-            let pick = pref.filter(|&d| room(&self.parts[d]).is_some())
-                .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
+            let pick = pref
+                .filter(|&d| room(&self.parts[d]).is_some())
+                .or_else(|| {
+                    (0..self.parts.len())
+                        .filter_map(|d| room(&self.parts[d]).map(|r| (r, d)))
+                        .max()
+                        .map(|(_, d)| d)
+                });
             if let Some(d) = pick {
                 let i = self.upload_on(d, data, ty, rows, cols, scale)?;
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
                 return Some(i);
             }
-            if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
+            if !evict
+                || self.parts.iter().all(|p| p.budget == 0)
+                || data.len() > STAGE
+                || std::env::var_os("STRATA_DS_NOEVICT").is_some()
+            {
+                return None;
+            }
             let lfu = std::env::var_os("STRATA_DS_LFU").is_some();
-            let victim = self.exs.iter().enumerate()
-                .filter(|(_, e)| e.2 + 96 <= now && { let t = self.tensor(e.0); t.ty == ty && t.rows == rows && t.cols == cols })
-                .min_by(|(_, a), (_, b)| if lfu { a.3.total_cmp(&b.3).then(a.2.cmp(&b.2)) } else { a.2.cmp(&b.2) })
+            let victim = self
+                .exs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.2 + 96 <= now && {
+                        let t = self.tensor(e.0);
+                        t.ty == ty && t.rows == rows && t.cols == cols
+                    }
+                })
+                .min_by(|(_, a), (_, b)| {
+                    if lfu {
+                        a.3.total_cmp(&b.3).then(a.2.cmp(&b.2))
+                    } else {
+                        a.2.cmp(&b.2)
+                    }
+                })
                 .map(|(p, _)| p);
             let Some(p) = victim else { return Some(STAGED) };
-            if lfu && self.exs[p].3 > 4.0 { return Some(STAGED); }
+            if lfu && self.exs[p].3 > 4.0 {
+                return Some(STAGED);
+            }
             let (i, old, _, _) = self.exs[p];
             let (be, t) = (&self.parts[gpu_of(i)].be, self.tensor(i));
-            if be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return Some(STAGED); }
+            if be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() {
+                return Some(STAGED);
+            }
             self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize].scale = scale;
             self.ex.remove(&old);
             self.ex.insert(k, p);
             self.exs[p] = (i, k, now, 1.0);
             Some(i)
         }
-        pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
+        pub fn gemv(
+            &self,
+            i: u32,
+            x: &[f32],
+            y: &mut [f32],
+            staged: Option<(&[u8], GgmlType, usize, usize, f32)>,
+        ) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
             p.be.put(x, &p.x, 0).unwrap();
             if let Some((d, ty, rows, cols, scale)) = staged {
                 p.be.htod(d, &p.stage, 0).unwrap();
-                let w = GpuTensor::new(ty, rows, cols, Buf::new(p.stage.addr(), d.len(), ())).with_scale(scale);
+                let w = GpuTensor::new(ty, rows, cols, Buf::new(p.stage.addr(), d.len(), ()))
+                    .with_scale(scale);
                 p.be.gemv(&w, p.x.addr(), p.y.addr()).unwrap();
             } else {
                 p.be.gemv(self.tensor(i), p.x.addr(), p.y.addr()).unwrap();
@@ -339,15 +577,25 @@ pub(crate) mod dev {
         pub fn batch_mats(&self, ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
             let on: Vec<usize> = ms.iter().map(|m| self.part_of(m)).collect::<Option<_>>()?;
             let first = *on.first()?;
-            if on.iter().all(|&d| d == first) { return self.batch_on(first, ms, x, xs); }
+            if on.iter().all(|&d| d == first) {
+                return self.batch_on(first, ms, x, xs);
+            }
             // ponytail: the GPUs run their batches one after another; queue all of them before the readbacks if
             // multi-GPU decode ever waits on this.
             let mut y = vec![0f32; ms.iter().map(|m| m.rows).sum()];
             for d in 0..self.parts.len() {
                 let idx: Vec<usize> = (0..ms.len()).filter(|&i| on[i] == d).collect();
-                if idx.is_empty() { continue; }
+                if idx.is_empty() {
+                    continue;
+                }
                 let sub: Vec<Mat> = idx.iter().map(|&i| ms[i]).collect();
-                let subx: Vec<f32> = if xs == 0 { x.to_vec() } else { idx.iter().flat_map(|&i| x[i * xs..(i + 1) * xs].iter().copied()).collect() };
+                let subx: Vec<f32> = if xs == 0 {
+                    x.to_vec()
+                } else {
+                    idx.iter()
+                        .flat_map(|&i| x[i * xs..(i + 1) * xs].iter().copied())
+                        .collect()
+                };
                 let r = self.batch_on(d, &sub, &subx, xs)?;
                 let mut from = 0;
                 for &i in &idx {
@@ -361,14 +609,23 @@ pub(crate) mod dev {
         fn batch_on(&self, d: usize, ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
             let p = &self.parts[d];
             let nx = if xs == 0 { x.len() } else { ms.len() * xs };
-            if nx > p.x.len() / 4 { return None; }
+            if nx > p.x.len() / 4 {
+                return None;
+            }
             let xsrc = &x[..nx];
             p.be.put(xsrc, &p.x, 0).ok()?;
             let (owned, ts) = self.tensors(p, &[ms])?;
             let mut off = 0;
             for (i, m) in ms.iter().enumerate() {
-                if off + m.rows > p.y.len() / 4 { return None; }
-                p.be.gemv(&ts[i], p.x.addr() + (4 * i * xs) as u64, p.y.addr() + (4 * off) as u64).ok()?;
+                if off + m.rows > p.y.len() / 4 {
+                    return None;
+                }
+                p.be.gemv(
+                    &ts[i],
+                    p.x.addr() + (4 * i * xs) as u64,
+                    p.y.addr() + (4 * off) as u64,
+                )
+                .ok()?;
                 off += m.rows;
             }
             let y = p.be.get(&p.y, 0, off).ok()?;
@@ -378,7 +635,15 @@ pub(crate) mod dev {
         /// `weights` as tensors for the GEMV: a view of each matrix (the staged ones live in the buffer returned first).
         pub(crate) fn tensors(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
             let (b, ptrs) = self.weights(p, sides)?;
-            let ts = sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect();
+            let ts = sides
+                .iter()
+                .flat_map(|s| s.iter())
+                .zip(ptrs)
+                .map(|(m, a)| {
+                    GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ()))
+                        .with_scale(m.scale)
+                })
+                .collect();
             Some((b, ts))
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
@@ -388,55 +653,112 @@ pub(crate) mod dev {
             let pad = |m: &Mat| m.data.len().next_multiple_of(64);
             let all = || sides.iter().flat_map(|s| s.iter());
             let n: usize = all().filter(|m| m.gpu == Some(STAGED)).map(pad).sum();
-            let b = if n == 0 { Buf::new(0, 0, ()) } else { p.be.alloc(n).ok()? };
+            let b = if n == 0 {
+                Buf::new(0, 0, ())
+            } else {
+                p.be.alloc(n).ok()?
+            };
             let mut off = 0;
-            let ptrs = all().map(|m| Some(match m.gpu? {
-                STAGED => { p.be.htod(m.data, &b, off).ok()?; off += pad(m); b.addr() + (off - pad(m)) as u64 }
-                t => self.tensor(t).ptr,
-            })).collect::<Option<Vec<_>>>()?;
+            let ptrs = all()
+                .map(|m| {
+                    Some(match m.gpu? {
+                        STAGED => {
+                            p.be.htod(m.data, &b, off).ok()?;
+                            off += pad(m);
+                            b.addr() + (off - pad(m)) as u64
+                        }
+                        t => self.tensor(t).ptr,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
             Some((b, ptrs))
         }
         /// Inkling's routed experts of one token in one round trip: `gus[i]` x (n gates, then n ups), the activation
         /// on the device (`Backend::situ`, the gate and up rows of expert i times `gs[i]`), then `downs[i]` of that.
         /// The down outputs, one after another. None unless the matrices share one GPU that has the kernel.
-        pub fn situ_experts(&self, gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
+        pub fn situ_experts(
+            &self,
+            gus: &[Mat],
+            downs: &[Mat],
+            gs: &[f32],
+            x: &[f32],
+            beta: f32,
+            lb: f32,
+        ) -> Option<Vec<f32>> {
             let d = self.part_of(gus.first()?)?;
-            if gus.iter().chain(downs).any(|m| self.part_of(m) != Some(d)) { return None; }
+            if gus.iter().chain(downs).any(|m| self.part_of(m) != Some(d)) {
+                return None;
+            }
             let (p, ne, nf, nl) = (&self.parts[d], gus.len(), downs[0].cols, downs[0].rows);
-            if x.len() > p.x.len() / 4 || ne * (2 * nf + nl + 1) > p.y.len() / 4 { return None; }
+            if x.len() > p.x.len() / 4 || ne * (2 * nf + nl + 1) > p.y.len() / 4 {
+                return None;
+            }
             p.be.put(x, &p.x, 0).ok()?;
             p.be.put(gs, &p.y, ne * (2 * nf + nl)).ok()?;
-            let ((owned, ts), at) = (self.tensors(p, &[gus, downs])?, |i: usize| p.y.addr() + (4 * i) as u64);
-            for i in 0..ne { p.be.gemv(&ts[i], p.x.addr(), at(i * 2 * nf)).ok()?; }
-            p.be.situ(p.y.addr(), nf, ne, at(ne * (2 * nf + nl)), beta, lb).ok()?;
-            for i in 0..ne { p.be.gemv(&ts[ne + i], at(i * 2 * nf), at(ne * 2 * nf + i * nl)).ok()?; }
+            let ((owned, ts), at) = (self.tensors(p, &[gus, downs])?, |i: usize| {
+                p.y.addr() + (4 * i) as u64
+            });
+            for i in 0..ne {
+                p.be.gemv(&ts[i], p.x.addr(), at(i * 2 * nf)).ok()?;
+            }
+            p.be.situ(p.y.addr(), nf, ne, at(ne * (2 * nf + nl)), beta, lb)
+                .ok()?;
+            for i in 0..ne {
+                p.be.gemv(&ts[ne + i], at(i * 2 * nf), at(ne * 2 * nf + i * nl))
+                    .ok()?;
+            }
             let y = p.be.get(&p.y, ne * 2 * nf, ne * nl).ok()?;
             drop(owned);
             Some(y)
         }
         /// Routed experts with separate gate/up/down matrices in one GPU round trip using `Backend::situ` on device.
-        pub fn situ_experts_split(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
+        pub fn situ_experts_split(
+            &self,
+            gs: &[Mat],
+            us: &[Mat],
+            downs: &[Mat],
+            x: &[f32],
+            beta: f32,
+            lb: f32,
+        ) -> Option<Vec<f32>> {
             let d = self.part_of(gs.first()?)?;
-            if gs.len() != us.len() || gs.len() != downs.len() { return None; }
-            if gs.iter().chain(us).chain(downs).any(|m| self.part_of(m) != Some(d)) { return None; }
+            if gs.len() != us.len() || gs.len() != downs.len() {
+                return None;
+            }
+            if gs
+                .iter()
+                .chain(us)
+                .chain(downs)
+                .any(|m| self.part_of(m) != Some(d))
+            {
+                return None;
+            }
             let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
-            if x.len() > p.x.len() / 4 || ne * (2 * nf + nl) > p.y.len() / 4 { return None; }
+            if x.len() > p.x.len() / 4 || ne * (2 * nf + nl) > p.y.len() / 4 {
+                return None;
+            }
             p.be.put(x, &p.x, 0).ok()?;
-            let ((owned, ts), at) = (self.tensors(p, &[gs, us, downs])?, |i: usize| p.y.addr() + (4 * i) as u64);
+            let ((owned, ts), at) = (self.tensors(p, &[gs, us, downs])?, |i: usize| {
+                p.y.addr() + (4 * i) as u64
+            });
             for i in 0..ne {
                 p.be.gemv(&ts[i], p.x.addr(), at(i * 2 * nf)).ok()?;
-                p.be.gemv(&ts[ne + i], p.x.addr(), at(i * 2 * nf + nf)).ok()?;
+                p.be.gemv(&ts[ne + i], p.x.addr(), at(i * 2 * nf + nf))
+                    .ok()?;
             }
             p.be.situ(p.y.addr(), nf, ne, 0, beta, lb).ok()?;
             for i in 0..ne {
-                p.be.gemv(&ts[2 * ne + i], at(i * 2 * nf), at(ne * 2 * nf + i * nl)).ok()?;
+                p.be.gemv(&ts[2 * ne + i], at(i * 2 * nf), at(ne * 2 * nf + i * nl))
+                    .ok()?;
             }
             let y = p.be.get(&p.y, ne * 2 * nf, ne * nl).ok()?;
             drop(owned);
             Some(y)
         }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
-        pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
+        pub fn on_first(&self, m: &Mat) -> bool {
+            self.part_of(m) == Some(0)
+        }
         fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
             Some(if i == STAGED { 0 } else { gpu_of(i) })
@@ -447,32 +769,43 @@ pub(crate) mod dev {
             let i = m.gpu?;
             let d = if i == STAGED { 0 } else { gpu_of(i) };
             let p = &self.parts[d];
-            if xs.is_empty() { return Some(vec![]); }
-            if xs.iter().any(|x| x.len() != m.cols) { return None; }
+            if xs.is_empty() {
+                return Some(vec![]);
+            }
+            if xs.iter().any(|x| x.len() != m.cols) {
+                return None;
+            }
             let n = xs.len();
             let mut flat = Vec::with_capacity(n * m.cols);
-            for x in xs { flat.extend_from_slice(x); }
+            for x in xs {
+                flat.extend_from_slice(x);
+            }
             let mut owned = vec![];
             let w = if i == STAGED {
                 let b = p.be.alloc(m.data.len()).ok()?;
                 p.be.htod(m.data, &b, 0).ok()?;
                 owned.push(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale));
                 &owned[0]
-            } else { self.tensor(i) };
+            } else {
+                self.tensor(i)
+            };
             // Reuse the scratch pair when the chunk fits; otherwise allocate a GEMM-sized pair for this call.
             let y = if n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 {
                 p.be.put(&flat, &p.x, 0).ok()?;
                 if n <= 4 {
-                    p.be.gemvn(w, p.x.addr(), m.cols, p.y.addr(), m.rows, n).ok()?;
+                    p.be.gemvn(w, p.x.addr(), m.cols, p.y.addr(), m.rows, n)
+                        .ok()?;
                 } else {
-                    p.be.gemm_dense(w, n, p.x.addr(), m.cols, p.y.addr(), m.rows, 0).ok()?;
+                    p.be.gemm_dense(w, n, p.x.addr(), m.cols, p.y.addr(), m.rows, 0)
+                        .ok()?;
                 }
                 p.be.get(&p.y, 0, n * m.rows).ok()?
             } else {
                 let xb = p.be.zeros::<f32>(n * m.cols).ok()?;
                 let yb = p.be.zeros::<f32>(n * m.rows).ok()?;
                 p.be.put(&flat, &xb, 0).ok()?;
-                p.be.gemm_dense(w, n, xb.addr(), m.cols, yb.addr(), m.rows, 0).ok()?;
+                p.be.gemm_dense(w, n, xb.addr(), m.cols, yb.addr(), m.rows, 0)
+                    .ok()?;
                 p.be.get(&yb, 0, n * m.rows).ok()?
             };
             drop(owned);
@@ -483,10 +816,26 @@ pub(crate) mod dev {
         /// expert among the `k` of that token, router weight). Returns per token the weighted sum of these experts'
         /// outputs: one upload and one readback of a row a token, whatever the number of pairs.
         /// None when a matrix is on another GPU or the device has no room for the chunk.
-        pub fn situ_chunk(&self, gus: &[Mat], downs: &[Mat], gs: &[f32], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, beta: f32, lb: f32) -> Option<Vec<f32>> {
+        pub fn situ_chunk(
+            &self,
+            gus: &[Mat],
+            downs: &[Mat],
+            gs: &[f32],
+            pairs: &[Vec<(usize, usize, f32)>],
+            x: &[f32],
+            k: usize,
+            beta: f32,
+            lb: f32,
+        ) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             let d = self.part_of(gus.first()?)?;
-            if gus.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            if gus
+                .iter()
+                .chain(downs)
+                .any(|m| self.part_of(m) != Some(d) || m.scale != 1.0)
+            {
+                return None;
+            }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (nt, np) = (x.len() / nl, pairs.iter().map(|v| v.len()).sum::<usize>());
             // GEMM tiles [weights, first pair | pairs << 32] of the gate and up matrices, then of the down ones;
@@ -502,7 +851,10 @@ pub(crate) mod dev {
                     let w = ptrs.next()?;
                     shape[side] = (m.ty, m.rows, m.cols);
                     for at in (0..ps.len()).step_by(GEMM_BM) {
-                        tiles.extend([w, (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                        tiles.extend([
+                            w,
+                            (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32,
+                        ]);
                     }
                     m0 += ps.len();
                 }
@@ -512,11 +864,20 @@ pub(crate) mod dev {
                 xrow.push(t as i32);
             }
             let (n_tiles, ints) = (tiles.len() / 4, 2 * tiles.len());
-            let sc: Vec<f32> = pairs.iter().zip(gs).flat_map(|(ps, &s)| std::iter::repeat_n(s, ps.len())).collect();
-            if x.len() > p.x.len() / 4 || ints + 2 * np + 2 * nt * k > p.y.len() / 4 { return None; }
+            let sc: Vec<f32> = pairs
+                .iter()
+                .zip(gs)
+                .flat_map(|(ps, &s)| std::iter::repeat_n(s, ps.len()))
+                .collect();
+            if x.len() > p.x.len() / 4 || ints + 2 * np + 2 * nt * k > p.y.len() / 4 {
+                return None;
+            }
             // Zeroed: the sums, then per pair the gate and up rows, then per pair the down rows.
             let b = p.be.alloc(4 * (nt * nl + np * (2 * nf + nl))).ok()?;
-            let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
+            let (ia, ya) = (
+                |i: usize| p.y.addr() + 4 * i as u64,
+                |i: usize| b.addr() + 4 * i as u64,
+            );
             let (gate_up, down) = (nt * nl, nt * nl + np * 2 * nf);
             p.be.put(x, &p.x, 0).ok()?;
             p.be.put(&tiles, &p.y, 0).ok()?;
@@ -525,10 +886,50 @@ pub(crate) mod dev {
             p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
             p.be.put(&sc, &p.y, ints + np + 2 * nt * k).ok()?;
             let [(ty, rows, cols), (dty, drows, dcols)] = shape;
-            p.be.gemm(ty, rows, cols, ia(0), n_tiles, p.x.addr(), nl, nt, ia(ints), ya(gate_up), 2 * nf, 0).ok()?;
-            p.be.situ(ya(gate_up), nf, np, ia(ints + np + 2 * nt * k), beta, lb).ok()?;
-            p.be.gemm(dty, drows, dcols, ia(4 * n_tiles), n_tiles, ya(gate_up), 2 * nf, np, 0, ya(down), nl, 0).ok()?;
-            p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            p.be.gemm(
+                ty,
+                rows,
+                cols,
+                ia(0),
+                n_tiles,
+                p.x.addr(),
+                nl,
+                nt,
+                ia(ints),
+                ya(gate_up),
+                2 * nf,
+                0,
+            )
+            .ok()?;
+            p.be.situ(ya(gate_up), nf, np, ia(ints + np + 2 * nt * k), beta, lb)
+                .ok()?;
+            p.be.gemm(
+                dty,
+                drows,
+                dcols,
+                ia(4 * n_tiles),
+                n_tiles,
+                ya(gate_up),
+                2 * nf,
+                np,
+                0,
+                ya(down),
+                nl,
+                0,
+            )
+            .ok()?;
+            p.be.moe_combine_seq(
+                b.addr(),
+                ya(down),
+                ia(ints + np),
+                ia(ints + np + nt * k),
+                k,
+                0,
+                0,
+                nl,
+                nt,
+            )
+            .ok()?;
             let y = p.be.get(&b, 0, nt * nl).ok()?;
             drop(owned);
             Some(y)
@@ -537,12 +938,30 @@ pub(crate) mod dev {
         /// `x`: one row of activations a token. Expert i (`gates[i]`, `ups[i]`, `downs[i]`) runs on `pairs[i]`, a list
         /// of (token, slot of the expert among the `k` of that token, router weight). Returns per token the weighted
         /// sum of these experts' outputs. None when a matrix is on another GPU or the chunk does not fit.
-        pub fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize) -> Option<Vec<f32>> {
+        pub fn swiglu_chunk(
+            &self,
+            gates: &[Mat],
+            ups: &[Mat],
+            downs: &[Mat],
+            pairs: &[Vec<(usize, usize, f32)>],
+            x: &[f32],
+            k: usize,
+        ) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             let d = self.part_of(gates.first()?)?;
-            if gates.iter().chain(ups).chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            if gates
+                .iter()
+                .chain(ups)
+                .chain(downs)
+                .any(|m| self.part_of(m) != Some(d) || m.scale != 1.0)
+            {
+                return None;
+            }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
-            let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
+            let (nt, np) = (
+                x.len() / gates[0].cols,
+                pairs.iter().map(|v| v.len()).sum::<usize>(),
+            );
             // GEMM tiles [weights, first pair | pairs << 32] of the gates, the ups, the downs.
             let (mut tiles, mut xrow) = (vec![], vec![]);
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
@@ -553,10 +972,15 @@ pub(crate) mod dev {
                 let mut m0 = 0;
                 for (m, ps) in mats.iter().zip(pairs) {
                     let w = ptrs.next()?;
-                    if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
+                    if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) {
+                        return None;
+                    }
                     shape[side] = (m.ty, m.rows, m.cols);
                     for at in (0..ps.len()).step_by(GEMM_BM) {
-                        tiles.extend([w, (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                        tiles.extend([
+                            w,
+                            (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32,
+                        ]);
                     }
                     m0 += ps.len();
                 }
@@ -566,10 +990,15 @@ pub(crate) mod dev {
                 xrow.push(t as i32);
             }
             let (n_tiles, ints) = (tiles.len() / 6, 2 * tiles.len());
-            if x.len() > p.x.len() / 4 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
+            if x.len() > p.x.len() / 4 || ints + np + 2 * nt * k > p.y.len() / 4 {
+                return None;
+            }
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
             let b = p.be.alloc(4 * (nt * nl + np * (nf + nl))).ok()?;
-            let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
+            let (ia, ya) = (
+                |i: usize| p.y.addr() + 4 * i as u64,
+                |i: usize| b.addr() + 4 * i as u64,
+            );
             let (act, down) = (nt * nl, nt * nl + np * nf);
             p.be.put(x, &p.x, 0).ok()?;
             p.be.put(&tiles, &p.y, 0).ok()?;
@@ -577,10 +1006,63 @@ pub(crate) mod dev {
             p.be.put(&wts, &p.y, ints + np).ok()?;
             p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
             let [(gt, gr, gc), (ut, ur, uc), (dt, dr, dc)] = shape;
-            p.be.gemm(gt, gr, gc, ia(0), n_tiles, p.x.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
-            p.be.gemm(ut, ur, uc, ia(4 * n_tiles), n_tiles, p.x.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
-            p.be.gemm(dt, dr, dc, ia(8 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
-            p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            p.be.gemm(
+                gt,
+                gr,
+                gc,
+                ia(0),
+                n_tiles,
+                p.x.addr(),
+                gc,
+                nt,
+                ia(ints),
+                ya(act),
+                nf,
+                0,
+            )
+            .ok()?;
+            p.be.gemm(
+                ut,
+                ur,
+                uc,
+                ia(4 * n_tiles),
+                n_tiles,
+                p.x.addr(),
+                uc,
+                nt,
+                ia(ints),
+                ya(act),
+                nf,
+                1,
+            )
+            .ok()?;
+            p.be.gemm(
+                dt,
+                dr,
+                dc,
+                ia(8 * n_tiles),
+                n_tiles,
+                ya(act),
+                nf,
+                np,
+                0,
+                ya(down),
+                nl,
+                0,
+            )
+            .ok()?;
+            p.be.moe_combine_seq(
+                b.addr(),
+                ya(down),
+                ia(ints + np),
+                ia(ints + np + nt * k),
+                k,
+                0,
+                0,
+                nl,
+                nt,
+            )
+            .ok()?;
             let y = p.be.get(&b, 0, nt * nl).ok()?;
             drop(owned);
             Some(y)
@@ -590,13 +1072,34 @@ pub(crate) mod dev {
         /// another GPU, or the chunk does not fit the scratch buffers.
         pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize) -> Option<Vec<f32>> {
             let (d, cols) = (self.part_of(&ms.first()?.0)?, ms[0].0.cols);
-            if ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
+            if ms.iter().any(|(m, j)| {
+                self.part_of(m) != Some(d)
+                    || m.gpu == Some(STAGED)
+                    || m.cols != cols
+                    || (j + 1) * n * cols > x.len()
+            }) {
+                return None;
+            }
             let p = &self.parts[d];
-            if n <= 4 || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
+            if n <= 4
+                || x.len() > p.x.len() / 4
+                || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4
+            {
+                return None;
+            }
             p.be.put(x, &p.x, 0).ok()?;
             let mut yo = 0;
             for (m, j) in ms {
-                p.be.gemm_dense(self.tensor(m.gpu?), n, p.x.addr() + (4 * j * n * cols) as u64, cols, p.y.addr() + 4 * yo as u64, m.rows, 0).ok()?;
+                p.be.gemm_dense(
+                    self.tensor(m.gpu?),
+                    n,
+                    p.x.addr() + (4 * j * n * cols) as u64,
+                    cols,
+                    p.y.addr() + 4 * yo as u64,
+                    m.rows,
+                    0,
+                )
+                .ok()?;
                 yo += n * m.rows;
             }
             p.be.get(&p.y, 0, yo).ok()
@@ -604,31 +1107,101 @@ pub(crate) mod dev {
         /// Causal attention of `nt` consecutive queries (`q`: `nh` heads of `hd` each) over the f16 rows `k`, `v`
         /// (`nkv` heads a position; the first query sits at row `base`), a query seeing its last `win` keys
         /// (0: all). None when the backend has no kernel for it or the cache is not f16 there.
-        pub fn attn_rows(&self, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
+        pub fn attn_rows(
+            &self,
+            q: &[f32],
+            k: &[u16],
+            v: &[u16],
+            base: usize,
+            nt: usize,
+            nh: usize,
+            nkv: usize,
+            hd: usize,
+            win: usize,
+        ) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len()) != k.len() { return None; }
-            let (b, o) = sections(&**be, &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
+            if be.kv_words(k.len()) != k.len() {
+                return None;
+            }
+            let (b, o) = sections(
+                &**be,
+                &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()],
+            )?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
             be.put(&[base as i32], &b, o[3] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
-            be.attn_prefill_m(a(0), a(1), a(2), 0, a(4), a(3), nt, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 0, 0, win).ok()?;
+            be.attn_prefill_m(
+                a(0),
+                a(1),
+                a(2),
+                0,
+                a(4),
+                a(3),
+                nt,
+                nh,
+                nkv,
+                hd,
+                1.0 / (hd as f32).sqrt(),
+                0,
+                0,
+                0,
+                win,
+            )
+            .ok()?;
             be.get(&b, o[4] / 4, q.len()).ok()
         }
         /// Attention of `nt` queries over their own key lists (`Backend::attn_sel`): `idx` holds `idx.len() / nt`
         /// positions a query, `cnt` how many of them count; `k`/`v` are all the f16 rows of the layer.
-        pub fn attn_sel(&self, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
+        pub fn attn_sel(
+            &self,
+            q: &[f32],
+            k: &[u16],
+            v: &[u16],
+            idx: &[u32],
+            cnt: &[i32],
+            nt: usize,
+            nh: usize,
+            nkv: usize,
+            hd: usize,
+        ) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len()) != k.len() { return None; }
-            let (b, o) = sections(&**be, &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
+            if be.kv_words(k.len()) != k.len() {
+                return None;
+            }
+            let (b, o) = sections(
+                &**be,
+                &[
+                    4 * q.len(),
+                    2 * k.len(),
+                    2 * v.len(),
+                    4 * idx.len(),
+                    4 * nt,
+                    4 * q.len(),
+                ],
+            )?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
             be.put(idx, &b, o[3] / 4).ok()?;
             be.put(cnt, &b, o[4] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
-            be.attn_sel(a(0), a(1), a(2), a(3), a(4), a(5), nt, nh, nkv, hd, idx.len() / nt, 1.0 / (hd as f32).sqrt()).ok()?;
+            be.attn_sel(
+                a(0),
+                a(1),
+                a(2),
+                a(3),
+                a(4),
+                a(5),
+                nt,
+                nh,
+                nkv,
+                hd,
+                idx.len() / nt,
+                1.0 / (hd as f32).sqrt(),
+            )
+            .ok()?;
             be.get(&b, o[5] / 4, q.len()).ok()
         }
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
@@ -636,10 +1209,16 @@ pub(crate) mod dev {
         /// ponytail: None too when the weights are on different GPUs; batch per GPU if a multi-GPU prompt waits here.
         pub fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Option<Vec<f32>> {
             let d = self.part_of(&jobs.first()?.0)?;
-            if jobs.iter().any(|j| self.part_of(&j.0) != Some(d)) { return None; }
+            if jobs.iter().any(|j| self.part_of(&j.0) != Some(d)) {
+                return None;
+            }
             let p = &self.parts[d];
-            let (nx, ny): (usize, usize) = jobs.iter().fold((0, 0), |a, (m, n)| (a.0 + n * m.cols, a.1 + n * m.rows));
-            if nx != x.len() || nx > p.x.len() / 4 || ny > p.y.len() / 4 { return None; }
+            let (nx, ny): (usize, usize) = jobs
+                .iter()
+                .fold((0, 0), |a, (m, n)| (a.0 + n * m.cols, a.1 + n * m.rows));
+            if nx != x.len() || nx > p.x.len() / 4 || ny > p.y.len() / 4 {
+                return None;
+            }
             p.be.put(x, &p.x, 0).ok()?;
             let mut owned = vec![];
             let (mut xo, mut yo) = (0, 0);
@@ -672,18 +1251,33 @@ pub(crate) mod dev {
 /// One GPU round trip when the matrices share a GPU (staged experts included). Otherwise each runs on its own, as
 /// `Mat::matvec`.
 pub fn matvec_many(ms: &[Mat], x: &[f32], xs: usize) -> Vec<f32> {
-    if let Some(y) = matvec_many_opt(ms, x, xs) { return y; }
+    if let Some(y) = matvec_many_opt(ms, x, xs) {
+        return y;
+    }
     if xs > 0 && ms.len() > 1 {
-        let slices: Vec<&[f32]> = (0..ms.len()).map(|i| &x[i * xs..i * xs + ms[i].cols]).collect();
-        if let Some(y) = matvec_many_cpu(ms, &slices) { return y; }
+        let slices: Vec<&[f32]> = (0..ms.len())
+            .map(|i| &x[i * xs..i * xs + ms[i].cols])
+            .collect();
+        if let Some(y) = matvec_many_cpu(ms, &slices) {
+            return y;
+        }
     }
     let mut y = vec![0f32; ms.iter().map(|m| m.rows).sum()];
     if xs == 0 && ms.len() > 1 && std::env::var_os("STRATA_CPU_REF").is_none() {
-        let mut int_ms: Vec<(usize, usize, Mat, usize, fn(&[u8], &[crate::cpu_moe::Q8K]) -> f32)> = Vec::new();
+        let mut int_ms: Vec<(
+            usize,
+            usize,
+            Mat,
+            usize,
+            fn(&[u8], &[crate::cpu_moe::Q8K]) -> f32,
+        )> = Vec::new();
         let mut other: Vec<(usize, Mat)> = Vec::new();
         let (mut off, mut int_total) = (0, 0);
         for &m in ms {
-            if m.gpu.is_none() && m.cols == x.len() && (m.cpu || m.rows >= 512) && m.cols % m.ty.block_elems() == 0
+            if m.gpu.is_none()
+                && m.cols == x.len()
+                && (m.cpu || m.rows >= 512)
+                && m.cols % m.ty.block_elems() == 0
                 && let Some(dot) = crate::cpu_moe::int_dot(m.ty)
             {
                 let rb = m.ty.row_bytes(m.cols as u64);
@@ -725,13 +1319,19 @@ pub fn matvec_many(ms: &[Mat], x: &[f32], xs: usize) -> Vec<f32> {
 /// Host integer dot of several matrices sharing ONE activation `x`, in a single `quantize_q8k` + single Rayon pass.
 /// Supports mixed `GgmlType`s across `ms` as long as every matrix is host-only and has an integer dot kernel.
 pub fn matvec_many_cpu_shared<'a>(ms: &[Mat<'a>], x: &[f32]) -> Option<Vec<f32>> {
-    if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
+    if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() {
+        return None;
+    }
     let cols = x.len();
     let mut dots = Vec::with_capacity(ms.len());
     let mut starts = Vec::with_capacity(ms.len());
     let mut off = 0;
     for m in ms {
-        if m.gpu.is_some() || m.cols != cols || (!m.cpu && m.rows < 512) || cols % m.ty.block_elems() != 0 {
+        if m.gpu.is_some()
+            || m.cols != cols
+            || (!m.cpu && m.rows < 512)
+            || cols % m.ty.block_elems() != 0
+        {
             return None;
         }
         let dot = crate::cpu_moe::int_dot(m.ty)?;
@@ -756,12 +1356,18 @@ pub fn matvec_many_cpu_shared<'a>(ms: &[Mat<'a>], x: &[f32]) -> Option<Vec<f32>>
 /// Host integer dot of several matrices, one activation each, in a single Rayon pass: the rows of all matrices, in
 /// order. Supports mixed `GgmlType`s. None when a matrix is on the GPU or `Mat::matvec` would not take the integer dot.
 pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
-    if ms.is_empty() || ms.len() != xs.len() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
+    if ms.is_empty() || ms.len() != xs.len() || std::env::var_os("STRATA_CPU_REF").is_some() {
+        return None;
+    }
     let mut dots = Vec::with_capacity(ms.len());
     let mut starts = Vec::with_capacity(ms.len());
     let mut off = 0;
     for (m, x) in ms.iter().zip(xs) {
-        if m.gpu.is_some() || m.cols != x.len() || (!m.cpu && m.rows < 512) || m.cols % m.ty.block_elems() != 0 {
+        if m.gpu.is_some()
+            || m.cols != x.len()
+            || (!m.cpu && m.rows < 512)
+            || m.cols % m.ty.block_elems() != 0
+        {
             return None;
         }
         let dot = crate::cpu_moe::int_dot(m.ty)?;
@@ -770,7 +1376,10 @@ pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
         dots.push(dot);
         off += m.rows;
     }
-    let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
+    let xq: Vec<_> = xs
+        .par_iter()
+        .map(|x| crate::cpu_moe::quantize_q8k(x))
+        .collect();
     let mut y = vec![0f32; off];
     y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
         for (k, o) in ys.iter_mut().enumerate() {
@@ -786,54 +1395,117 @@ pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
 /// The batched path of `matvec_many`, or None when the matrices cannot share one GPU batch (or batching is off).
 pub fn matvec_many_opt(ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("STRATA_DS_BATCH").ok().as_deref() != Some("0")) { return None; }
+    if !*ON.get_or_init(|| std::env::var("STRATA_DS_BATCH").ok().as_deref() != Some("0")) {
+        return None;
+    }
     dev::get().and_then(|d| d.lock().unwrap().batch_mats(ms, x, xs))
 }
 
 /// `Dev::situ_experts`, or None where it does not apply.
 /// `Dev::situ_chunk` on the open GPU path (None without one).
-pub fn situ_chunk(gus: &[Mat], downs: &[Mat], gs: &[f32], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, beta: f32, lb: f32) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().situ_chunk(gus, downs, gs, pairs, x, k, beta, lb))
+pub fn situ_chunk(
+    gus: &[Mat],
+    downs: &[Mat],
+    gs: &[f32],
+    pairs: &[Vec<(usize, usize, f32)>],
+    x: &[f32],
+    k: usize,
+    beta: f32,
+    lb: f32,
+) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| {
+        d.lock()
+            .unwrap()
+            .situ_chunk(gus, downs, gs, pairs, x, k, beta, lb)
+    })
 }
 /// `Dev::swiglu_chunk` on the open GPU path (None without one).
-pub fn swiglu_chunk(gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().swiglu_chunk(gates, ups, downs, pairs, x, k))
+pub fn swiglu_chunk(
+    gates: &[Mat],
+    ups: &[Mat],
+    downs: &[Mat],
+    pairs: &[Vec<(usize, usize, f32)>],
+    x: &[f32],
+    k: usize,
+) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| {
+        d.lock()
+            .unwrap()
+            .swiglu_chunk(gates, ups, downs, pairs, x, k)
+    })
 }
-pub fn situ_experts(gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
+pub fn situ_experts(
+    gus: &[Mat],
+    downs: &[Mat],
+    gs: &[f32],
+    x: &[f32],
+    beta: f32,
+    lb: f32,
+) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().situ_experts(gus, downs, gs, x, beta, lb))
 }
-pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().situ_experts_split(gs, us, downs, x, beta, lb))
+pub fn situ_experts_split(
+    gs: &[Mat],
+    us: &[Mat],
+    downs: &[Mat],
+    x: &[f32],
+    beta: f32,
+    lb: f32,
+) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| {
+        d.lock()
+            .unwrap()
+            .situ_experts_split(gs, us, downs, x, beta, lb)
+    })
 }
 
 /// W x[t] for each row of `xs` (all rows of one matrix). Batches on the GPU when the weight is resident.
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
-    if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
+    if let Some(y) = dev::get()
+        .filter(|_| m.gpu.is_some())
+        .and_then(|d| d.lock().unwrap().rows(m, xs))
+    {
+        return y;
+    }
     let (n, mut y) = (xs.len(), vec![0f32; xs.len() * m.rows]);
     // On the CPU each weight row is read once for all the activations: the dots of `matvec`, in another order.
-    if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)) {
+    if let Some(dot) = m.int_dot().filter(|_| {
+        n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)
+    }) {
         let rb = m.ty.row_bytes(m.cols as u64);
-        let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
+        let xq: Vec<_> = xs
+            .par_iter()
+            .map(|x| crate::cpu_moe::quantize_q8k(x))
+            .collect();
         let mut by_row = vec![0f32; m.rows * n];
         let dot4 = crate::cpu_moe::int_dot4(m.ty);
         let sc = m.scale;
-        by_row.par_chunks_mut(32 * n).enumerate().for_each(|(c, o)| {
-            for (k, o) in o.chunks_exact_mut(n).enumerate() {
-                let w = &m.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
-                let mut t = 0;
-                if let Some(dot4) = dot4 {
-                    while t + 4 <= n {
-                        let v4 = dot4(w, [&xq[t], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
-                        for j in 0..4 { o[t + j] = v4[j] * sc; }
-                        t += 4;
+        by_row
+            .par_chunks_mut(32 * n)
+            .enumerate()
+            .for_each(|(c, o)| {
+                for (k, o) in o.chunks_exact_mut(n).enumerate() {
+                    let w = &m.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
+                    let mut t = 0;
+                    if let Some(dot4) = dot4 {
+                        while t + 4 <= n {
+                            let v4 = dot4(w, [&xq[t], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
+                            for j in 0..4 {
+                                o[t + j] = v4[j] * sc;
+                            }
+                            t += 4;
+                        }
+                    }
+                    for t in t..n {
+                        o[t] = dot(w, &xq[t]) * sc;
                     }
                 }
-                for t in t..n { o[t] = dot(w, &xq[t]) * sc; }
-            }
-        });
+            });
         y.par_chunks_mut(m.rows).enumerate().for_each(|(t, y)| {
-            for (r, v) in y.iter_mut().enumerate() { *v = by_row[r * n + t]; }
+            for (r, v) in y.iter_mut().enumerate() {
+                *v = by_row[r * n + t];
+            }
         });
         return y;
     }
@@ -846,9 +1518,23 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
 /// `matvec_rows` of several matrices on one chunk of `n` tokens: matrix i reads input set `ms[i].1` of `x` (set after
 /// set, a row a token). Outputs concatenated. On the GPU the sets go up once and the outputs come back in one copy.
 pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
-    if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n)) { return y; }
+    if let Some(y) = dev::get()
+        .filter(|_| ms.iter().all(|m| m.0.gpu.is_some()))
+        .and_then(|d| d.lock().unwrap().rows_sets(ms, x, n))
+    {
+        return y;
+    }
     let w = n * ms[0].0.cols;
-    ms.iter().flat_map(|(m, j)| matvec_rows(m, &x[j * w..(j + 1) * w].chunks_exact(m.cols).collect::<Vec<_>>())).collect()
+    ms.iter()
+        .flat_map(|(m, j)| {
+            matvec_rows(
+                m,
+                &x[j * w..(j + 1) * w]
+                    .chunks_exact(m.cols)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// `matvec_rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows);
@@ -859,7 +1545,10 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
     let (mut i, mut at) = (0, 0);
     while i < jobs.len() {
         let (mut j, mut nx, mut ny) = (i + 1, size(&jobs[i]).0, size(&jobs[i]).1);
-        while j < jobs.len() && nx + size(&jobs[j]).0 <= dev::SCRATCH && ny + size(&jobs[j]).1 <= dev::SCRATCH {
+        while j < jobs.len()
+            && nx + size(&jobs[j]).0 <= dev::SCRATCH
+            && ny + size(&jobs[j]).1 <= dev::SCRATCH
+        {
             nx += size(&jobs[j]).0;
             ny += size(&jobs[j]).1;
             j += 1;
@@ -869,7 +1558,12 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
             None => {
                 let mut o = at;
                 for (m, n) in &jobs[i..j] {
-                    y.extend(matvec_rows(m, &x[o..o + n * m.cols].chunks_exact(m.cols).collect::<Vec<_>>()));
+                    y.extend(matvec_rows(
+                        m,
+                        &x[o..o + n * m.cols]
+                            .chunks_exact(m.cols)
+                            .collect::<Vec<_>>(),
+                    ));
                     o += n * m.cols;
                 }
             }
@@ -879,27 +1573,71 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
     y
 }
 /// Expert cache lookups since the last PROF print: [hit, miss].
-pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
+pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+pub fn gpu_bytes() -> usize {
+    dev::get().map_or(0, |d| d.lock().unwrap().bytes())
+}
 /// Expert-budget bytes not yet used (0 without a GPU).
-pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
+pub fn budget_left() -> usize {
+    dev::get().map_or(0, |d| d.lock().unwrap().budget_left())
+}
 /// (backend, resident expert slots, bytes of all uploaded weights) when the GPU path is open.
 pub fn dev_info() -> Option<(&'static str, usize, usize)> {
     dev::get().map(|d| d.lock().unwrap().info())
 }
 /// `Dev::attn_rows` on the open GPU path (None without one).
-pub fn attn_rows(q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().attn_rows(q, k, v, base, nt, nh, nkv, hd, win))
+pub fn attn_rows(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    base: usize,
+    nt: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    win: usize,
+) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| {
+        d.lock()
+            .unwrap()
+            .attn_rows(q, k, v, base, nt, nh, nkv, hd, win)
+    })
 }
 /// `Dev::attn_sel` on the first GPU. None without a GPU or when the backend has no such kernel.
-pub fn attn_sel(q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().attn_sel(q, k, v, idx, cnt, nt, nh, nkv, hd))
+pub fn attn_sel(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    idx: &[u32],
+    cnt: &[i32],
+    nt: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| {
+        d.lock()
+            .unwrap()
+            .attn_sel(q, k, v, idx, cnt, nt, nh, nkv, hd)
+    })
 }
 /// `dev::free`, for a server that changes models.
-pub fn dev_free() { dev::free() }
+pub fn dev_free() {
+    dev::free()
+}
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
-    dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
+    dev::get().map(|d| {
+        let b = &d.lock().unwrap().parts[0].be;
+        (
+            b.name(),
+            b.device(),
+            b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64)),
+        )
+    })
 }
 
 /// Row-major weight: `rows` rows of `cols` elements (ggml dims[0] = cols, dims[1] = rows).
@@ -921,29 +1659,63 @@ pub struct Mat<'a> {
 
 impl<'a> Mat<'a> {
     pub fn load(g: &'a Gguf, name: &str) -> anyhow::Result<Self> {
-        let t: &TensorInfo = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let t: &TensorInfo = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty)?;
         let cols = t.dims[0] as usize;
         let rows = t.dims[1..].iter().product::<u64>() as usize;
         let cpu = name.contains("_exps");
         let data = g.bytes(t);
-        let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
-            .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
-        let gpu = if cpu || t.dims.len() != 2 { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
-        Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
+        let scale = name
+            .strip_suffix(".weight")
+            .and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
+            .filter(|st| st.ty == 0)
+            .and_then(|st| g.bytes(st).try_into().ok())
+            .map_or(1.0, f32::from_le_bytes);
+        let gpu = if cpu || t.dims.len() != 2 {
+            None
+        } else {
+            dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale))
+        };
+        Ok(Mat {
+            data,
+            ty,
+            rows,
+            cols,
+            cpu,
+            gpu,
+            scale,
+        })
     }
 
     /// Load a tensor strictly on the host mmap (never uploaded to VRAM, e.g. `token_embd.weight` read only via `row_into`).
     pub fn load_host(g: &'a Gguf, name: &str) -> anyhow::Result<Self> {
-        let t: &TensorInfo = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let t: &TensorInfo = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty)?;
         let cols = t.dims[0] as usize;
         let rows = t.dims[1..].iter().product::<u64>() as usize;
         let cpu = name.contains("_exps");
         let data = g.bytes(t);
-        let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
-            .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
-        Ok(Mat { data, ty, rows, cols, cpu, gpu: None, scale })
+        let scale = name
+            .strip_suffix(".weight")
+            .and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
+            .filter(|st| st.ty == 0)
+            .and_then(|st| g.bytes(st).try_into().ok())
+            .map_or(1.0, f32::from_le_bytes);
+        Ok(Mat {
+            data,
+            ty,
+            rows,
+            cols,
+            cpu,
+            gpu: None,
+            scale,
+        })
     }
 
     /// Like `load` for a matrix used as `n` row groups (grouped output projection): each group gets its own VRAM copy.
@@ -953,9 +1725,22 @@ impl<'a> Mat<'a> {
         if let Some(d) = dev::get() {
             let (gr, rb) = (m.rows / n, m.ty.row_bytes(m.cols as u64));
             let mut d = d.lock().unwrap();
-            let gpu = d.pick(m.data.len());  // the groups get consecutive ids on one GPU
-            let ids: Vec<_> = (0..n).map(|i| d.upload_on(gpu, &m.data[i * gr * rb..(i + 1) * gr * rb], m.ty, gr, m.cols, m.scale)).collect();
-            if ids.iter().all(|i| i.is_some()) { m.gpu = ids[0]; }
+            let gpu = d.pick(m.data.len()); // the groups get consecutive ids on one GPU
+            let ids: Vec<_> = (0..n)
+                .map(|i| {
+                    d.upload_on(
+                        gpu,
+                        &m.data[i * gr * rb..(i + 1) * gr * rb],
+                        m.ty,
+                        gr,
+                        m.cols,
+                        m.scale,
+                    )
+                })
+                .collect();
+            if ids.iter().all(|i| i.is_some()) {
+                m.gpu = ids[0];
+            }
         }
         Ok(m)
     }
@@ -964,7 +1749,12 @@ impl<'a> Mat<'a> {
     pub fn group(&self, i: usize, n: usize) -> Mat<'a> {
         let rows = self.rows / n;
         let sz = rows * self.ty.row_bytes(self.cols as u64);
-        Mat { data: &self.data[i * sz..(i + 1) * sz], rows, gpu: self.gpu.map(|b| b + i as u32), ..*self }
+        Mat {
+            data: &self.data[i * sz..(i + 1) * sz],
+            rows,
+            gpu: self.gpu.map(|b| b + i as u32),
+            ..*self
+        }
     }
 
     /// Slice of a [cols, rows, n_expert] tensor for expert e.
@@ -980,16 +1770,29 @@ impl<'a> Mat<'a> {
 
     /// `expert_opt` where the GPU is chosen per `key` (a layer's gate_up tensor) instead of per tensor, so the gate_up
     /// and down experts of a layer share a GPU: `extra` is the bytes of the other tensors of the group.
-    pub fn expert_opt_in(&self, e: usize, n_expert: usize, evict: bool, key: &Mat<'a>, extra: usize) -> Mat<'a> {
+    pub fn expert_opt_in(
+        &self,
+        e: usize,
+        n_expert: usize,
+        evict: bool,
+        key: &Mat<'a>,
+        extra: usize,
+    ) -> Mat<'a> {
         let mut m = self.expert_host(e, n_expert);
         let group = (key.data.as_ptr() as usize, key.data.len() + extra);
-        m.gpu = dev::get().and_then(|d| d.lock().unwrap().expert_grouped(group, m.data, m.ty, m.rows, m.cols, m.scale, evict));
+        m.gpu = dev::get().and_then(|d| {
+            d.lock()
+                .unwrap()
+                .expert_grouped(group, m.data, m.ty, m.rows, m.cols, m.scale, evict)
+        });
         m
     }
 
     /// This matrix copied to the GPU for each use (no VRAM cache slot). Unchanged without a GPU.
     pub fn staged(mut self) -> Self {
-        if dev::get().is_some() { self.gpu = Some(dev::STAGED); }
+        if dev::get().is_some() {
+            self.gpu = Some(dev::STAGED);
+        }
         self
     }
 
@@ -997,23 +1800,39 @@ impl<'a> Mat<'a> {
     pub fn expert_host(&self, e: usize, n_expert: usize) -> Mat<'a> {
         let rows = self.rows / n_expert;
         let sz = rows * self.ty.row_bytes(self.cols as u64);
-        Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale }
+        Mat {
+            data: &self.data[e * sz..(e + 1) * sz],
+            ty: self.ty,
+            rows,
+            cols: self.cols,
+            cpu: self.cpu,
+            gpu: None,
+            scale: self.scale,
+        }
     }
 
     /// Whether this matrix has no VRAM copy and must be read from the mapped file (CPU or staged expert).
-    pub fn host_only(&self) -> bool { self.gpu.is_none() || self.gpu == Some(dev::STAGED) }
+    pub fn host_only(&self) -> bool {
+        self.gpu.is_none() || self.gpu == Some(dev::STAGED)
+    }
 
     /// Ask the kernel to read expert e's pages now (madvise WILLNEED), so all selected experts of a layer queue on the SSD together.
     #[cfg(target_os = "linux")]
     pub fn prefetch_expert(&self, e: usize, n_expert: usize) {
-        unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
         // A model that fits in RAM is read into the page cache at start (`weights::preload`) and stays there: once
         // those reads are queued the call would only cost its page-table walk, about 4 us per expert matrix.
-        if crate::weights::preloaded() { return; }
+        if crate::weights::preloaded() {
+            return;
+        }
         let sz = self.rows / n_expert * self.ty.row_bytes(self.cols as u64);
         // An expert with a VRAM slot runs from there: its host pages are not needed, and reading them would push
         // other experts out of the page cache.
-        if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[e * sz..])) { return; }
+        if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[e * sz..])) {
+            return;
+        }
         let a = self.data[e * sz..].as_ptr() as usize;
         let start = a & !4095;
         unsafe { madvise(start as *mut std::ffi::c_void, a + sz - start, 3) };
@@ -1026,7 +1845,9 @@ impl<'a> Mat<'a> {
         let rb = self.ty.row_bytes(self.cols as u64);
         dequant_row(self.ty, &self.data[r * rb..(r + 1) * rb], out);
         if self.scale != 1.0 {
-            for v in out.iter_mut() { *v *= self.scale; }
+            for v in out.iter_mut() {
+                *v *= self.scale;
+            }
         }
     }
 
@@ -1035,7 +1856,10 @@ impl<'a> Mat<'a> {
     /// dequantising each row, and match llama.cpp's CPU path. `STRATA_CPU_REF=1` keeps the f32 reference for
     /// debugging and exact old numerics.
     fn int_dot(&self) -> Option<fn(&[u8], &[crate::cpu_moe::Q8K]) -> f32> {
-        if (self.cpu || self.rows >= 512) && std::env::var_os("STRATA_CPU_REF").is_none() && self.cols % self.ty.block_elems() == 0 {
+        if (self.cpu || self.rows >= 512)
+            && std::env::var_os("STRATA_CPU_REF").is_none()
+            && self.cols % self.ty.block_elems() == 0
+        {
             crate::cpu_moe::int_dot(self.ty)
         } else {
             None
@@ -1046,7 +1870,13 @@ impl<'a> Mat<'a> {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
         if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
-            return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
+            return d.lock().unwrap().gemv(
+                i,
+                x,
+                y,
+                (i == dev::STAGED)
+                    .then_some((self.data, self.ty, self.rows, self.cols, self.scale)),
+            );
         }
         let rb = self.ty.row_bytes(self.cols as u64);
         let sc = self.scale;
@@ -1098,20 +1928,32 @@ fn q8_roundtrip(ty: GgmlType, cpu: bool, x: &[f32]) -> Vec<f32> {
             for b in out.chunks_exact_mut(256) {
                 let (mut amax, mut max) = (0f32, 0f32);
                 for &v in b.iter() {
-                    if v.abs() > amax { amax = v.abs(); max = v; }
+                    if v.abs() > amax {
+                        amax = v.abs();
+                        max = v;
+                    }
                 }
-                if amax == 0.0 { b.fill(0.0); continue; }
+                if amax == 0.0 {
+                    b.fill(0.0);
+                    continue;
+                }
                 let iscale = -127.0 / max;
-                for v in b.iter_mut() { *v = (iscale * *v).round_ties_even().min(127.0) / iscale; }
+                for v in b.iter_mut() {
+                    *v = (iscale * *v).round_ties_even().min(127.0) / iscale;
+                }
             }
         }
         Q5K | IQ1M | IQ2XXS | IQ2XS | IQ2S | Q8_0 | IQ4NL => {
             for b in out.chunks_exact_mut(32) {
                 let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;
-                if d == 0.0 { continue; }
+                if d == 0.0 {
+                    continue;
+                }
                 let dh = half::f16::from_f32(d).to_f32();
-                for v in b.iter_mut() { *v = (*v / d).round() * dh; }
+                for v in b.iter_mut() {
+                    *v = (*v / d).round() * dh;
+                }
             }
         }
         _ => {}
@@ -1128,4 +1970,3 @@ pub fn vec_f32(g: &Gguf, name: &str) -> anyhow::Result<Vec<f32>> {
     }
     Ok(v)
 }
-

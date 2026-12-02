@@ -33,18 +33,40 @@ impl Gemma4Config {
         let arch = g.get("general.architecture")?.as_str().unwrap_or("");
         ensure!(arch == "gemma4", "architecture '{arch}' is not gemma4");
         let k = |s: &str| format!("gemma4.{s}");
-        let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
+        let u = |s: &str| -> anyhow::Result<usize> {
+            Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize)
+        };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
         let arr = |s: &str| -> anyhow::Result<Vec<usize>> {
-            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s))).collect()
+            g.get(&k(s))?
+                .as_arr()
+                .with_context(|| k(s))?
+                .iter()
+                .map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s)))
+                .collect()
         };
         let n_layer = u("block_count")?;
-        let swa: Vec<bool> = arr("attention.sliding_window_pattern")?.into_iter().map(|b| b != 0).collect();
+        let swa: Vec<bool> = arr("attention.sliding_window_pattern")?
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
         let n_kv = arr("attention.head_count_kv")?;
-        ensure!(swa.len() == n_layer && n_kv.len() == n_layer, "per-layer arrays do not match block_count");
-        ensure!(u("attention.shared_kv_layers").unwrap_or(0) == 0, "shared-KV layers (E2B/E4B) are not supported");
-        ensure!(u("embedding_length_per_layer_input").unwrap_or(0) == 0, "per-layer embeddings (E2B/E4B) are not supported");
-        let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
+        ensure!(
+            swa.len() == n_layer && n_kv.len() == n_layer,
+            "per-layer arrays do not match block_count"
+        );
+        ensure!(
+            u("attention.shared_kv_layers").unwrap_or(0) == 0,
+            "shared-KV layers (E2B/E4B) are not supported"
+        );
+        ensure!(
+            u("embedding_length_per_layer_input").unwrap_or(0) == 0,
+            "per-layer embeddings (E2B/E4B) are not supported"
+        );
+        let emb = g
+            .tensors
+            .get("token_embd.weight")
+            .context("missing token_embd.weight")?;
         Ok(Gemma4Config {
             n_layer,
             n_embd: u("embedding_length")?,
@@ -66,27 +88,45 @@ impl Gemma4Config {
             base_full: f("rope.freq_base")?,
         })
     }
-    pub fn hd(&self, il: usize) -> usize { if self.swa[il] { self.hd_swa } else { self.hd_full } }
+    pub fn hd(&self, il: usize) -> usize {
+        if self.swa[il] {
+            self.hd_swa
+        } else {
+            self.hd_full
+        }
+    }
 }
 
 /// Gemma 4 chat template for plain text messages: `<bos>` is added by the caller. Roles: system, user,
 /// assistant (rendered as `model`). Matches the model's `tokenizer.chat_template` for no tools.
 pub fn chat_prompt(msgs: &[(&str, &str)], think: bool) -> String {
     let mut s = String::new();
-    let first_system = msgs.first().is_some_and(|(r, _)| *r == "system" || *r == "developer");
+    let first_system = msgs
+        .first()
+        .is_some_and(|(r, _)| *r == "system" || *r == "developer");
     if think || first_system {
         s.push_str("<|turn>system\n");
-        if think { s.push_str("<|think|>\n"); }
-        if first_system { s.push_str(msgs[0].1.trim()); }
+        if think {
+            s.push_str("<|think|>\n");
+        }
+        if first_system {
+            s.push_str(msgs[0].1.trim());
+        }
         s.push_str("<turn|>\n");
     }
     for (role, text) in if first_system { &msgs[1..] } else { msgs } {
         let r = if *role == "assistant" { "model" } else { role };
-        let text = if r == "model" { strip_thinking(text) } else { text.trim().to_string() };
+        let text = if r == "model" {
+            strip_thinking(text)
+        } else {
+            text.trim().to_string()
+        };
         s.push_str(&format!("<|turn>{r}\n{text}<turn|>\n"));
     }
     s.push_str("<|turn>model\n");
-    if !think { s.push_str("<|channel>thought\n<channel|>"); }
+    if !think {
+        s.push_str("<|channel>thought\n<channel|>");
+    }
     s
 }
 
@@ -94,7 +134,11 @@ pub fn chat_prompt(msgs: &[(&str, &str)], think: bool) -> String {
 fn strip_thinking(text: &str) -> String {
     let mut out = String::new();
     for part in text.split("<channel|>") {
-        if let Some((before, _)) = part.split_once("<|channel>") { out.push_str(before); } else { out.push_str(part); }
+        if let Some((before, _)) = part.split_once("<|channel>") {
+            out.push_str(before);
+        } else {
+            out.push_str(part);
+        }
     }
     out.trim().to_string()
 }
@@ -102,9 +146,17 @@ fn strip_thinking(text: &str) -> String {
 /// GPU on, the weights in 90% of the free VRAM (a fixed 11 GB overcommitted a 12 GB card that other programs
 /// use, and left a larger card half empty).
 pub fn gpu_defaults() {
-    if std::env::var_os("STRATA_G4_CPU").is_some() { return; }
-    for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_GPU_FRACTION", "0.9"), ("STRATA_DS_NOEVICT", "1")] {
-        if std::env::var_os(k).is_none() { unsafe { std::env::set_var(k, v) } }
+    if std::env::var_os("STRATA_G4_CPU").is_some() {
+        return;
+    }
+    for (k, v) in [
+        ("STRATA_DS_GPU", "1"),
+        ("STRATA_DS_GPU_FRACTION", "0.9"),
+        ("STRATA_DS_NOEVICT", "1"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            unsafe { std::env::set_var(k, v) }
+        }
     }
 }
 
@@ -132,7 +184,9 @@ pub fn generate_image(
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, Some((grids, embeddings)))?;
-    if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
+    if std::env::var_os("STRATA_G4_TRACE").is_some() {
+        crate::say!("prompt ids {} tokens", seq.len());
+    }
     let mut m = forward::Gemma4Model::new(g)?;
     let logits = feed(&mut m, &seq)?;
     decode(&tok, &mut m, logits, n)
@@ -147,21 +201,34 @@ fn prompt_seq<'a>(
 ) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
     let (grids, embeddings) = images.unwrap_or((&[], &[]));
     anyhow::ensure!(embeddings.len() == grids.len(), "image count mismatch");
-    let begin = tok.token_id("<|image>").context("tokenizer has no <|image>")?;
-    let soft = tok.token_id("<|image|>").context("tokenizer has no <|image|>")?;
-    let end = tok.token_id("<image|>").context("tokenizer has no <image|>")?;
+    let begin = tok
+        .token_id("<|image>")
+        .context("tokenizer has no <|image>")?;
+    let soft = tok
+        .token_id("<|image|>")
+        .context("tokenizer has no <|image|>")?;
+    let end = tok
+        .token_id("<image|>")
+        .context("tokenizer has no <image|>")?;
 
     let parts: Vec<&str> = prompt.split("<image>").collect();
     let n_mark = parts.len() - 1;
-    anyhow::ensure!(n_mark == 0 || n_mark == grids.len(),
-        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", grids.len());
+    anyhow::ensure!(
+        n_mark == 0 || n_mark == grids.len(),
+        "prompt has {n_mark} <image> placeholder(s) for {} image(s)",
+        grids.len()
+    );
     let mut ids = vec![2u32];
     if n_mark == 0 {
-        for _ in grids { ids.extend([begin, soft, end]); }
+        for _ in grids {
+            ids.extend([begin, soft, end]);
+        }
         ids.extend(tok.encode(prompt)?);
     } else {
         for (i, part) in parts.iter().enumerate() {
-            if i > 0 { ids.extend([begin, soft, end]); }
+            if i > 0 {
+                ids.extend([begin, soft, end]);
+            }
             ids.extend(tok.encode(part)?);
         }
     }
@@ -172,7 +239,11 @@ fn prompt_seq<'a>(
         if id == soft && img < grids.len() {
             let (nx, ny) = grids[img];
             let ntok = nx * ny;
-            anyhow::ensure!(embeddings[img].len() == ntok, "image {img}: {} rows for {ntok} tokens", embeddings[img].len());
+            anyhow::ensure!(
+                embeddings[img].len() == ntok,
+                "image {img}: {} rows for {ntok} tokens",
+                embeddings[img].len()
+            );
             for _ in 0..ntok {
                 seq.push((soft, Some(&embeddings[img][row][..])));
                 row += 1;
@@ -190,13 +261,22 @@ fn prompt_seq<'a>(
 /// Feed `seq`, returning the logits for its last token. Embedding rows are passed unscaled.
 fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)]) -> anyhow::Result<Vec<f32>> {
     if let Some((_, Some(e))) = seq.iter().find(|(_, e)| e.is_some()) {
-        anyhow::ensure!(e.len() == m.cfg.n_embd,
-            "projector produces {} features but the text model expects {}", e.len(), m.cfg.n_embd);
+        anyhow::ensure!(
+            e.len() == m.cfg.n_embd,
+            "projector produces {} features but the text model expects {}",
+            e.len(),
+            m.cfg.n_embd
+        );
     }
     let t = std::time::Instant::now();
     let logits = m.prefill_seq(seq);
     if std::env::var_os("STRATA_G4_PROF").is_some() {
-        crate::say!("PROF prefill {} tokens in {:.2} s ({:.1} tok/s)", seq.len(), t.elapsed().as_secs_f64(), seq.len() as f64 / t.elapsed().as_secs_f64());
+        crate::say!(
+            "PROF prefill {} tokens in {:.2} s ({:.1} tok/s)",
+            seq.len(),
+            t.elapsed().as_secs_f64(),
+            seq.len() as f64 / t.elapsed().as_secs_f64()
+        );
     }
     Ok(logits)
 }
@@ -217,18 +297,27 @@ pub fn chat(
     let mut m = forward::Gemma4Model::new(g)?;
     let stop = stop_ids(&tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
-    let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
+    let mut msgs: Vec<(String, String)> = system
+        .into_iter()
+        .map(|s| ("system".to_string(), s))
+        .collect();
     let mut first_user = true;
     loop {
         print!("{}", crate::term::prompt());
         std::io::stdout().flush()?;
         let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
-        if line.trim().is_empty() { continue; }
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut text = line.trim_end().to_string();
         if first_user {
             first_user = false;
-            if let Some((grids, _)) = images && !text.contains("<image>") {
+            if let Some((grids, _)) = images
+                && !text.contains("<image>")
+            {
                 text = format!("{}{}", "<image>".repeat(grids.len()), text);
             }
         }
@@ -240,8 +329,16 @@ pub fn chat(
             crate::say!("context full ({} tokens)", ids.len());
             break;
         }
-        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if keep >= seq.len() { m.reset(); keep = 0; }
+        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+            m.toks.len()
+        } else {
+            m.reset();
+            0
+        };
+        if keep >= seq.len() {
+            m.reset();
+            keep = 0;
+        }
         let logits = feed(&mut m, &seq[keep..])?;
         let room = n.min(ctx - ids.len());
         let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, &mut |t| {
@@ -259,77 +356,137 @@ pub fn chat(
 /// Greedy only (sampling and stop strings are not applied); prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
 /// `mmproj` when given.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>) -> anyhow::Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(
+    g: &'a Gguf,
+    tok: &'a crate::tokenizer::Tokenizer,
+    name: &'a str,
+    mmproj: Option<&std::path::Path>,
+) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::Gemma4Model::new(g)?;
-    let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
+    let projector = mmproj
+        .map(crate::vision::VisionProjector::open)
+        .transpose()?;
     let stop = stop_ids(tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
-        let mut grids = vec![];
-        let mut embs = vec![];
-        for msg in &q.messages {
-            for src in &msg.images {
-                let p = projector.as_ref().context("this server has no --mmproj")?;
-                let img = crate::vision::load_image(src)?;
-                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
-                grids.push((nx, ny));
-                embs.push(feats);
+    Ok(Box::new(
+        move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+            let mut lim = crate::grammar::Constraint::new(q, tok)?;
+            if let Some(l) = &mut lim {
+                l.eos.extend(&stop);
             }
-        }
-        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
-        let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), images)?;
-        let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
-        anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        // A failed feed leaves part of the prompt in the cache, so the next request starts over.
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
-        let logits = match crate::serve::alive(c, q.stream, || feed(&mut m, &seq[keep..])) {
-            Ok(l) => l,
-            Err(e) => {
+            anyhow::ensure!(
+                q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"),
+                "tools are not supported for gemma4"
+            );
+            let mut grids = vec![];
+            let mut embs = vec![];
+            for msg in &q.messages {
+                for src in &msg.images {
+                    let p = projector.as_ref().context("this server has no --mmproj")?;
+                    let img = crate::vision::load_image(src)?;
+                    let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+                    grids.push((nx, ny));
+                    embs.push(feats);
+                }
+            }
+            let view: Vec<(&str, &str)> = q
+                .messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.content.as_str()))
+                .collect();
+            let images = if grids.is_empty() {
+                None
+            } else {
+                Some((&grids[..], &embs[..]))
+            };
+            let seq = prompt_seq(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), images)?;
+            let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
+            anyhow::ensure!(
+                ids.len() < ctx,
+                "{}",
+                crate::serve::too_long(ids.len(), ctx - 1)
+            );
+            let t = std::time::Instant::now();
+            let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+                m.toks.len()
+            } else {
                 m.reset();
-                // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
-                if !q.stream { return Err(e); }
-                crate::say!("request: {e:#}");
-                let _ = write!(c, "data: {}\n\n", json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}));
-                return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error" });
+                0
+            };
+            // A failed feed leaves part of the prompt in the cache, so the next request starts over.
+            if q.stream && !q.head_sent {
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
             }
-        };
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
-        let stream = q.stream;
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
-            !stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()
-        });
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if stream {
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
-        } else {
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": tok.decode(&out)?}, "finish_reason": done}],
+            let logits = match crate::serve::alive(c, q.stream, || feed(&mut m, &seq[keep..])) {
+                Ok(l) => l,
+                Err(e) => {
+                    m.reset();
+                    // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
+                    if !q.stream {
+                        return Err(e);
+                    }
+                    crate::say!("request: {e:#}");
+                    let _ = write!(
+                        c,
+                        "data: {}\n\n",
+                        json!({"error": {"message": format!("{e:#}"), "type": "server_error"}})
+                    );
+                    return Ok(crate::serve::Done {
+                        prompt: ids.len(),
+                        cached: keep,
+                        completion: 0,
+                        prefill_s: t.elapsed().as_secs_f64(),
+                        finish: "error",
+                    });
+                }
+            };
+            let prefill_s = t.elapsed().as_secs_f64();
+            let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
+            let stream = q.stream;
+            let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+            let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
+                !stream
+                    || t.is_empty()
+                    || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()
+            });
+            let d = crate::serve::Done {
+                prompt: ids.len(),
+                cached: keep,
+                completion: out.len(),
+                prefill_s,
+                finish: done,
+            };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
+            if stream {
+                let mut last = chunk(json!({}), Some(done));
+                last["usage"] = usage;
+                last["timings"] = timings;
+                let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
+            } else {
+                let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": tok.decode(&out)?}, "finish_reason": done}],
                 "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
+                crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+            }
+            Ok(d)
+        },
+    ))
 }
 
 /// EOS plus the end-of-turn token that llama.cpp treats as EOG for gemma4.
 fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
     let mut e = tok.eos_ids();
-    if let Some(t) = tok.token_id("<turn|>") && !e.contains(&t) { e.push(t); }
+    if let Some(t) = tok.token_id("<turn|>")
+        && !e.contains(&t)
+    {
+        e.push(t);
+    }
     e
 }
 
@@ -345,39 +502,75 @@ fn decode_greedy(
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
     for i in 0..n {
         let next = crate::grammar::greedy(lim, &mut logits);
-        if stop.contains(&next) { done = "stop"; break; }
+        if stop.contains(&next) {
+            done = "stop";
+            break;
+        }
         out.push(next);
         crate::term::decoded(1);
         let s = tok.decode(&out).unwrap_or_default();
         if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
             let ok = emit(&s[shown..]);
             shown = s.len();
-            if !ok { done = "stop"; break; }
+            if !ok {
+                done = "stop";
+                break;
+            }
         }
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n {
+            logits = m.step(next);
+        }
     }
     (out, done)
 }
 
-fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize) -> anyhow::Result<()> {
+fn decode(
+    tok: &crate::tokenizer::Tokenizer,
+    m: &mut forward::Gemma4Model,
+    mut logits: Vec<f32>,
+    n: usize,
+) -> anyhow::Result<()> {
     use std::io::Write;
     let eos = tok.eos_ids();
-    forward::PROF.iter().for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
+    forward::PROF
+        .iter()
+        .for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
     let t_dec = std::time::Instant::now();
     let (mut out, mut shown) = (vec![], 0);
-    let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
     for i in 0..n {
-        let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+        let mut next = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0 as u32;
         if std::env::var_os("STRATA_G4_TOP5").is_some() {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
+            let lz = mx as f64
+                + logits
+                    .iter()
+                    .map(|&l| ((l - mx) as f64).exp())
+                    .sum::<f64>()
+                    .ln();
             let mut idx: Vec<usize> = (0..logits.len()).collect();
             idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
+            let t: Vec<String> = idx[..5]
+                .iter()
+                .map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz))
+                .collect();
             crate::say!("TOP5 {i} {}", t.join(" "));
         }
-        if let Some(&f) = forced.get(i) { next = f; }
-        if eos.contains(&next) { break; }
+        if let Some(&f) = forced.get(i) {
+            next = f;
+        }
+        if eos.contains(&next) {
+            break;
+        }
         out.push(next);
         let s = tok.decode(&out)?;
         if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
@@ -385,13 +578,33 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
             std::io::stdout().flush()?;
             shown = s.len();
         }
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n {
+            logits = m.step(next);
+        }
     }
     println!();
     if std::env::var_os("STRATA_G4_PROF").is_some() {
-        let p: Vec<f64> = forward::PROF.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
-        crate::say!("PROF decode {:.1} ms/token over {n} tokens", t_dec.elapsed().as_secs_f64() * 1e3 / n as f64);
-        crate::say!("PROF ms attn={:.0} (prep={:.0} qkv={:.0} core={:.0} wo={:.0}) ffn={:.0} (router={:.0} card={:.0} cpu_exp={:.0}) head={:.0}", p[0], p[11], p[6], p[7], p[8], p[1], p[10], p[4], p[5], p[2]);
+        let p: Vec<f64> = forward::PROF
+            .iter()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
+            .collect();
+        crate::say!(
+            "PROF decode {:.1} ms/token over {n} tokens",
+            t_dec.elapsed().as_secs_f64() * 1e3 / n as f64
+        );
+        crate::say!(
+            "PROF ms attn={:.0} (prep={:.0} qkv={:.0} core={:.0} wo={:.0}) ffn={:.0} (router={:.0} card={:.0} cpu_exp={:.0}) head={:.0}",
+            p[0],
+            p[11],
+            p[6],
+            p[7],
+            p[8],
+            p[1],
+            p[10],
+            p[4],
+            p[5],
+            p[2]
+        );
     }
     Ok(())
 }
@@ -402,15 +615,30 @@ mod chat_tests {
 
     #[test]
     fn prompt_matches_template() {
-        assert_eq!(chat_prompt(&[("user", "Hi")], false), "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
-        assert_eq!(chat_prompt(&[("system", "Be brief."), ("user", "Hi")], false),
-            "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
-        assert_eq!(chat_prompt(&[("system", "Be brief."), ("user", "Hi")], true),
-            "<|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n");
-        assert_eq!(chat_prompt(&[("user", "Hi")], true),
-            "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n");
         assert_eq!(
-            chat_prompt(&[("user", "Hi"), ("assistant", "<|channel>thought\nsecret\n<channel|>Hello")], false),
+            chat_prompt(&[("user", "Hi")], false),
+            "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+        assert_eq!(
+            chat_prompt(&[("system", "Be brief."), ("user", "Hi")], false),
+            "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+        assert_eq!(
+            chat_prompt(&[("system", "Be brief."), ("user", "Hi")], true),
+            "<|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+        );
+        assert_eq!(
+            chat_prompt(&[("user", "Hi")], true),
+            "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+        );
+        assert_eq!(
+            chat_prompt(
+                &[
+                    ("user", "Hi"),
+                    ("assistant", "<|channel>thought\nsecret\n<channel|>Hello")
+                ],
+                false
+            ),
             "<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
         );
     }

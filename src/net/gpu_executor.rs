@@ -22,7 +22,10 @@ pub struct GpuRangeExecutor<'a> {
 impl<'a> GpuRangeExecutor<'a> {
     /// Wrap an already loaded standalone range part.
     pub fn new(model: GpuModel<'a>) -> anyhow::Result<Self> {
-        ensure!(model.is_last_part(), "GpuRangeExecutor requires a standalone range part (no in-process next)");
+        ensure!(
+            model.is_last_part(),
+            "GpuRangeExecutor requires a standalone range part (no in-process next)"
+        );
         Ok(Self {
             model,
             request: RequestState::default(),
@@ -56,7 +59,12 @@ impl<'a> GpuRangeExecutor<'a> {
 
     fn ensure_request(&self, request_id: u64) -> anyhow::Result<()> {
         ensure!(self.request.active, "no active request");
-        ensure!(self.request.request_id == request_id, "request mismatch: active {}, got {}", self.request.request_id, request_id);
+        ensure!(
+            self.request.request_id == request_id,
+            "request mismatch: active {}, got {}",
+            self.request.request_id,
+            request_id
+        );
         Ok(())
     }
 
@@ -77,12 +85,20 @@ impl<'a> GpuRangeExecutor<'a> {
 impl<'a> StageExecutor for GpuRangeExecutor<'a> {
     fn range(&self) -> LayerRange {
         let r = self.model.owned_layer_range();
-        LayerRange { start: r.start as u32, end: r.end as u32 }
+        LayerRange {
+            start: r.start as u32,
+            end: r.end as u32,
+        }
     }
 
     fn begin_request(&mut self, request_id: u64) -> anyhow::Result<()> {
         self.model.reset()?;
-        self.request = RequestState { request_id, active: true, next_seq: 0, pos: 0 };
+        self.request = RequestState {
+            request_id,
+            active: true,
+            next_seq: 0,
+            pos: 0,
+        };
         self.last_batch = None;
         self.stats.requests_started = self.stats.requests_started.saturating_add(1);
         Ok(())
@@ -91,7 +107,11 @@ impl<'a> StageExecutor for GpuRangeExecutor<'a> {
     fn import_boundary(&mut self, batch: &BoundaryBatch) -> anyhow::Result<()> {
         batch.validate()?;
         self.ensure_request(batch.request_id)?;
-        let mrope = if batch.flags.has_mrope { Some(batch.mrope_pos.as_slice()) } else { None };
+        let mrope = if batch.flags.has_mrope {
+            Some(batch.mrope_pos.as_slice())
+        } else {
+            None
+        };
         self.model.import_boundary_hidden(
             &batch.x,
             batch.emb.as_deref(),
@@ -107,21 +127,35 @@ impl<'a> StageExecutor for GpuRangeExecutor<'a> {
 
     fn prefill_step(&mut self, nt: u32) -> anyhow::Result<()> {
         ensure!(self.request.active, "no active request");
-        let batch = self.last_batch.as_ref().ok_or_else(|| anyhow!("no boundary imported"))?;
-        ensure!(batch.nt == nt, "prefill nt mismatch: imported {}, got {}", batch.nt, nt);
+        let batch = self
+            .last_batch
+            .as_ref()
+            .ok_or_else(|| anyhow!("no boundary imported"))?;
+        ensure!(
+            batch.nt == nt,
+            "prefill nt mismatch: imported {}, got {}",
+            batch.nt,
+            nt
+        );
         self.run_imported(nt)
     }
 
     fn decode_step(&mut self) -> anyhow::Result<()> {
         ensure!(self.request.active, "no active request");
-        let batch = self.last_batch.as_ref().ok_or_else(|| anyhow!("no boundary imported"))?;
+        let batch = self
+            .last_batch
+            .as_ref()
+            .ok_or_else(|| anyhow!("no boundary imported"))?;
         ensure!(batch.nt == 1, "decode_step expects nt==1, got {}", batch.nt);
         self.run_imported(1)
     }
 
     fn export_boundary(&mut self, request_id: u64, seq: u64) -> anyhow::Result<BoundaryBatch> {
         self.ensure_request(request_id)?;
-        let last = self.last_batch.as_ref().ok_or_else(|| anyhow!("no boundary imported"))?;
+        let last = self
+            .last_batch
+            .as_ref()
+            .ok_or_else(|| anyhow!("no boundary imported"))?;
         let nt = last.nt;
         let pos = last.pos;
         let range = self.range();

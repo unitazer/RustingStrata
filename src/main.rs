@@ -26,13 +26,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-mod distributed_runner;
-mod worker_cmd;
-mod serve_cmd;
 mod bench_calib;
+mod distributed_runner;
+mod serve_cmd;
+mod worker_cmd;
 
-pub(crate) use serve_cmd::*;
 pub(crate) use bench_calib::*;
+pub(crate) use serve_cmd::*;
 
 #[derive(Parser)]
 #[command(
@@ -217,7 +217,11 @@ pub(crate) struct Engine {
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
-pub(crate) fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
+pub(crate) fn effective_kv(
+    kv: &str,
+    k: Option<&str>,
+    v: Option<&str>,
+) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| {
         matches!(
             s,
@@ -436,7 +440,9 @@ impl Runner<'_> {
             }
             Runner::Gpu(g) => g.prefill_image(p, embs),
             Runner::Slot(c) => c.chat_image(p, embs),
-            Runner::Distributed(_) => anyhow::bail!("image input is not supported in distributed mode yet"),
+            Runner::Distributed(_) => {
+                anyhow::bail!("image input is not supported in distributed mode yet")
+            }
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }
     }
@@ -607,11 +613,11 @@ impl Runner<'_> {
 
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
 /// process; without restoring them, a model with no calibration runs with the previous model's chunk.
-static CALIB_ENV: std::sync::Mutex<Vec<(&'static str, Option<std::ffi::OsString>)>> =
+pub(crate) static CALIB_ENV: std::sync::Mutex<Vec<(&'static str, Option<std::ffi::OsString>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Undo the chunk variables set by the previous `own_calib` call, before a new model applies its own calibration.
-fn restore_calib_env() {
+pub(crate) fn restore_calib_env() {
     let saved = std::mem::take(&mut *CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner()));
     for (key, old) in saved {
         // SAFETY: called before a model is loaded, before any thread of that model reads these variables.
@@ -1170,7 +1176,7 @@ pub(crate) fn physical_cores() -> Option<usize> {
 
 /// Distinct `thread_siblings_list` values under `dir` (one per physical core).
 #[cfg(target_os = "linux")]
-fn cpu_topology_groups(dir: &std::path::Path) -> usize {
+pub(crate) fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     let groups: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1389,7 +1395,7 @@ fn split_arg(flag: Option<&str>, n: usize) -> anyhow::Result<Option<Vec<f64>>> {
 
 /// The layers per device that `calibrate` chose, if file `v` has them for these devices: the same GPU indices and
 /// names (`Backend::device`) in the same `--device` order.
-fn calibrated_split(v: &serde_json::Value, devices: &[usize], gpus: &[String]) -> Option<Vec<f64>> {
+pub(crate) fn calibrated_split(v: &serde_json::Value, devices: &[usize], gpus: &[String]) -> Option<Vec<f64>> {
     let s = &v["split"];
     if s["devices"] != json!(devices) || s["gpus"] != json!(gpus) {
         return None;
@@ -1405,7 +1411,7 @@ fn calibrated_split(v: &serde_json::Value, devices: &[usize], gpus: &[String]) -
 
 /// Whether calibration file `v` may be used on `gpu` (`Backend::device`). A file names the GPU it was measured on;
 /// one without a name (written before that was recorded, or the driver gave none) is accepted.
-fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
+pub(crate) fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
     v["gpu"]
         .as_str()
         .is_none_or(|g| g.is_empty() || gpu.is_empty() || g == gpu)
@@ -1434,7 +1440,10 @@ pub(crate) fn call_deltas(
     v
 }
 
-pub(crate) fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+pub(crate) fn chunk_env_updates(
+    n: usize,
+    present: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
     if !(1..=(1 << 20)).contains(&n) {
         return vec![];
     }
@@ -1486,7 +1495,7 @@ pub(crate) struct ExpertStats {
 
 /// Round to the one decimal the text block prints, so the JSON carries exactly those digits (no second, different
 /// rounding of the raw float).
-fn round1(x: f64) -> f64 {
+pub(crate) fn round1(x: f64) -> f64 {
     format!("{x:.1}").parse().unwrap_or(x)
 }
 
@@ -1943,7 +1952,9 @@ pub(crate) enum CalibrateSub {
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let mut filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-    if std::env::var("STRATA_NET_DEBUG").ok().as_deref() == Some("1") && !filter.contains("strata::net") {
+    if std::env::var("STRATA_NET_DEBUG").ok().as_deref() == Some("1")
+        && !filter.contains("strata::net")
+    {
         filter = format!("{filter},strata::net=debug");
     }
     let _ = tracing_subscriber::fmt()
@@ -1967,7 +1978,7 @@ static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock
 /// `name = value` lines with the names of the flags (`ctx = 32768`, `kv = "q8"`, `fixed_experts = true`,
 /// `device = [0, 1]`) and `#` comments. A key that is a flag of another command is skipped, so one preset serves
 /// `serve`, `chat` and `calibrate`; a key that is no flag at all is an error.
-fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::OsString>> {
+pub(crate) fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::OsString>> {
     let s: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -2041,7 +2052,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
 
 /// The lines of a preset: (line number, name, values). A value is a number, `true`/`false`, a word, a string in `"`
 /// (with `\\` and `\"`) or `'`, or a list of them in `[...]`.
-fn parse_preset(text: &str) -> anyhow::Result<Vec<(usize, String, Vec<String>)>> {
+pub(crate) fn parse_preset(text: &str) -> anyhow::Result<Vec<(usize, String, Vec<String>)>> {
     let mut out = vec![];
     for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         if l.is_empty() || l.starts_with('#') {
@@ -2064,7 +2075,7 @@ fn parse_preset(text: &str) -> anyhow::Result<Vec<(usize, String, Vec<String>)>>
     Ok(out)
 }
 
-fn preset_values(v: &str) -> Option<Vec<String>> {
+pub(crate) fn preset_values(v: &str) -> Option<Vec<String>> {
     let mut c = v.chars().peekable();
     let array = c.next_if_eq(&'[').is_some();
     let mut out = vec![];
@@ -2107,7 +2118,7 @@ fn preset_values(v: &str) -> Option<Vec<String>> {
 }
 
 /// `text` with each `key = value` line of `set` replaced, or added at the end (`calibrate --preset`).
-fn set_preset_keys(text: &str, set: &[(&str, String)]) -> String {
+pub(crate) fn set_preset_keys(text: &str, set: &[(&str, String)]) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     for (k, v) in set {
         let line = format!("{k} = {v}");
@@ -2144,7 +2155,7 @@ fn setting_source(key: &str, given: bool, calibrated: bool) -> &'static str {
 }
 
 /// The command line, with `--preset` on every command (`expand_preset` has read it).
-fn cli_command() -> clap::Command {
+pub(crate) fn cli_command() -> clap::Command {
     <Cli as clap::CommandFactory>::command().mut_subcommands(|c| c.arg(clap::Arg::new("preset").long("preset").value_name("FILE")
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
@@ -2207,8 +2218,9 @@ fn start() -> anyhow::Result<()> {
     run(cmd)
 }
 
-use worker_cmd::{run_worker, worker_node_weight, worker_select_model_spec, worker_validate_model_compat};
-
+use worker_cmd::{
+    run_worker, worker_node_weight, worker_select_model_spec, worker_validate_model_compat,
+};
 
 fn run(cmd: Cmd) -> anyhow::Result<()> {
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
@@ -4085,11 +4097,27 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         } => {
             term::live(true);
             let node_id = node_id.unwrap_or_else(|| {
-                std::env::var("HOSTNAME").ok().or_else(|| {
-                    std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string())
-                }).unwrap_or_else(|| "worker".to_string())
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .or_else(|| {
+                        std::process::Command::new("hostname")
+                            .output()
+                            .ok()
+                            .and_then(|o| String::from_utf8(o.stdout).ok())
+                            .map(|s| s.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "worker".to_string())
             });
-            run_worker(model, head, addr, node_id, network_config, allow_remote_shutdown, worker_key, engine)?;
+            run_worker(
+                model,
+                head,
+                addr,
+                node_id,
+                network_config,
+                allow_remote_shutdown,
+                worker_key,
+                engine,
+            )?;
         }
     }
     Ok(())

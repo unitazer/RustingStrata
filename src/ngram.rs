@@ -113,7 +113,13 @@ impl NgramConfig {
 // 1. N-gram Simple (`common_ngram_simple_draft` in `llama.cpp`)
 // ---------------------------------------------------------------------------
 
-pub fn ngram_simple_draft(tokens: &[u32], sampled: u32, size_n: usize, size_m: usize, draft_max: usize) -> Vec<u32> {
+pub fn ngram_simple_draft(
+    tokens: &[u32],
+    sampled: u32,
+    size_n: usize,
+    size_m: usize,
+    draft_max: usize,
+) -> Vec<u32> {
     ngram_simple_draft_eos(tokens, sampled, size_n, size_m, draft_max, &[])
 }
 
@@ -143,7 +149,10 @@ pub fn ngram_simple_draft_eos(
     let mut match_pos = 0usize;
     let mut fallback_pos = 0usize;
     for j in (1..=start_j).rev() {
-        if tokens[j + n - 1] == sampled && tokens[j] == first_tok && tokens[j..j + n - 1] == *pat_prefix {
+        if tokens[j + n - 1] == sampled
+            && tokens[j] == first_tok
+            && tokens[j..j + n - 1] == *pat_prefix
+        {
             let avail = cur_len.saturating_sub(j + n);
             let take = m.min(avail).min(draft_max);
             if !eos.is_empty() && tokens[j + n..j + n + take].iter().any(|t| eos.contains(t)) {
@@ -172,11 +181,20 @@ pub fn ngram_simple_draft_eos(
 }
 
 /// Multi-order rolling suffix matcher (n = 16 -> 4, plus unanimous-repeat n = 3) returning `(draft, matched_n)`.
-pub fn suffix_draft_with_order(tokens: &[u32], sampled: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, usize) {
+pub fn suffix_draft_with_order(
+    tokens: &[u32],
+    sampled: u32,
+    max_draft: usize,
+    eos: &[u32],
+) -> (Vec<u32>, usize) {
     let cur_len = tokens.len();
-    if max_draft == 0 || cur_len < 6 { return (Vec::new(), 0); }
+    if max_draft == 0 || cur_len < 6 {
+        return (Vec::new(), 0);
+    }
     for n in [16usize, 12, 8, 6, 4] {
-        if cur_len <= n + 1 { continue; }
+        if cur_len <= n + 1 {
+            continue;
+        }
         let d = ngram_simple_draft_eos(tokens, sampled, n, 48, max_draft, eos);
         if d.len() >= n.min(4).min(max_draft) {
             return (d, n);
@@ -190,12 +208,16 @@ pub fn suffix_draft_with_order(tokens: &[u32], sampled: u32, max_draft: usize, e
             if tokens[j] == p[0] && tokens[j + 1] == p[1] && tokens[j + 2] == sampled {
                 hits[nh] = j + 3;
                 nh += 1;
-                if nh == 2 { break; }
+                if nh == 2 {
+                    break;
+                }
             }
         }
         if nh == 2 && hits[0] + 4 <= cur_len && hits[1] + 4 <= cur_len {
             let avail = (cur_len - hits[0]).min(cur_len - hits[1]).min(max_draft);
-            let same = (0..avail).take_while(|&i| tokens[hits[0] + i] == tokens[hits[1] + i]).count();
+            let same = (0..avail)
+                .take_while(|&i| tokens[hits[0] + i] == tokens[hits[1] + i])
+                .count();
             if same >= 4 {
                 return (tokens[hits[0]..hits[0] + same].to_vec(), 3);
             }
@@ -289,7 +311,8 @@ impl NgramMap {
                     return true;
                 }
                 for j in (0..COMMON_NGRAM_MAX_VALUES).rev() {
-                    if key.values[j].value_idx != 0 && key.values[j].value_idx >= idx_begin_cleanup {
+                    if key.values[j].value_idx != 0 && key.values[j].value_idx >= idx_begin_cleanup
+                    {
                         for k in j..COMMON_NGRAM_MAX_VALUES - 1 {
                             key.values[k] = key.values[k + 1];
                         }
@@ -327,7 +350,10 @@ impl NgramMap {
         if !self.key_map.is_empty() {
             let idx_hash = (ngram_map_hash(&key_tokens) as usize) % self.key_map.len();
             let idx_key = self.key_map[idx_hash] as usize;
-            if idx_key != 0 && idx_key + n + m + 1 < cur_len && inp[idx_key..idx_key + n] == key_tokens[..] {
+            if idx_key != 0
+                && idx_key + n + m + 1 < cur_len
+                && inp[idx_key..idx_key + n] == key_tokens[..]
+            {
                 match_pos = idx_key;
             }
         }
@@ -368,7 +394,8 @@ impl NgramMap {
                 let lo = self.size_last_begin.max(self.key_map_last_idx);
                 if hi > lo {
                     for j in (lo + 1..=hi).rev() {
-                        let idx_hash = (ngram_map_hash(&inp[j..j + n]) as usize) % self.key_map.len();
+                        let idx_hash =
+                            (ngram_map_hash(&inp[j..j + n]) as usize) % self.key_map.len();
                         if self.key_map[idx_hash] == 0 {
                             self.key_map[idx_hash] = j as u32;
                         }
@@ -435,13 +462,16 @@ impl NgramMap {
                     idx_value = Some(v);
                     break;
                 }
-                if idx_v + m <= cur_len && inp[idx_begin_value_key..idx_begin_value_key + m] == inp[idx_v..idx_v + m] {
+                if idx_v + m <= cur_len
+                    && inp[idx_begin_value_key..idx_begin_value_key + m] == inp[idx_v..idx_v + m]
+                {
                     idx_value = Some(v);
                     break;
                 }
             }
             if let Some(v) = idx_value {
-                curr_key.values[v].value_num = (curr_key.values[v].value_num + 1).min(COMMON_NGRAM_MAX_VALUE_COUNT);
+                curr_key.values[v].value_num =
+                    (curr_key.values[v].value_num + 1).min(COMMON_NGRAM_MAX_VALUE_COUNT);
             }
         }
         curr_key.stat_idx = match_pos;
@@ -520,7 +550,9 @@ impl NgramMod {
     fn idx(&self, tokens: &[u32]) -> usize {
         let mut res = 0u64;
         for &t in &tokens[..self.n] {
-            res = res.wrapping_mul(6364136223846793005u64).wrapping_add(t as u64);
+            res = res
+                .wrapping_mul(6364136223846793005u64)
+                .wrapping_add(t as u64);
         }
         (res as usize) % self.entries.len()
     }
@@ -643,7 +675,13 @@ impl std::hash::Hash for NgramKey {
 pub type NgramCachePart = HashMap<u32, i32>;
 pub type NgramCacheMap = HashMap<NgramKey, NgramCachePart>;
 
-pub fn ngram_cache_update(cache: &mut NgramCacheMap, ngram_min: usize, ngram_max: usize, inp: &[u32], nnew: usize) {
+pub fn ngram_cache_update(
+    cache: &mut NgramCacheMap,
+    ngram_min: usize,
+    ngram_max: usize,
+    inp: &[u32],
+    nnew: usize,
+) {
     let inp_size = inp.len();
     if inp_size < 2 || nnew == 0 {
         return;
@@ -824,7 +862,9 @@ pub fn ngram_cache_merge(target: &mut NgramCacheMap, add: &NgramCacheMap) {
 
 /// Save `cache` in `llama.cpp`'s `common_ngram_cache_save` binary format.
 pub fn ngram_cache_save(cache: &NgramCacheMap, path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let mut out = BufWriter::new(File::create(path)?);
@@ -859,14 +899,20 @@ pub fn ngram_cache_load_binary(bytes: &[u8]) -> anyhow::Result<NgramCacheMap> {
         }
         r.read_exact(&mut buf4)?;
         let ntokens = i32::from_le_bytes(buf4);
-        anyhow::ensure!(ntokens > 0 && ntokens <= 1_000_000, "invalid ntokens {ntokens} in binary ngram cache");
+        anyhow::ensure!(
+            ntokens > 0 && ntokens <= 1_000_000,
+            "invalid ntokens {ntokens} in binary ngram cache"
+        );
         let mut part = NgramCachePart::with_capacity(ntokens as usize);
         for _ in 0..ntokens {
             r.read_exact(&mut buf4)?;
             let tok = i32::from_le_bytes(buf4);
             r.read_exact(&mut buf4)?;
             let cnt = i32::from_le_bytes(buf4);
-            anyhow::ensure!(tok >= 0 && cnt > 0, "invalid token/count ({tok}, {cnt}) in binary ngram cache");
+            anyhow::ensure!(
+                tok >= 0 && cnt > 0,
+                "invalid token/count ({tok}, {cnt}) in binary ngram cache"
+            );
             part.insert(tok as u32, cnt);
         }
         cache.insert(NgramKey(key), part);
@@ -876,18 +922,29 @@ pub fn ngram_cache_load_binary(bytes: &[u8]) -> anyhow::Result<NgramCacheMap> {
 
 /// Load a lookup cache from `path`: tries `llama.cpp` binary format first, or if the file is valid UTF-8 text and a
 /// tokenizer is supplied, tokenizes the text corpus and extracts 1..=4 n-grams into the cache.
-pub fn ngram_cache_load(path: &Path, tok: Option<&crate::tokenizer::Tokenizer>) -> anyhow::Result<NgramCacheMap> {
+pub fn ngram_cache_load(
+    path: &Path,
+    tok: Option<&crate::tokenizer::Tokenizer>,
+) -> anyhow::Result<NgramCacheMap> {
     let bytes = std::fs::read(path)?;
     if bytes.is_empty() {
         return Ok(NgramCacheMap::new());
     }
-    if let Ok(cache) = ngram_cache_load_binary(&bytes) && !cache.is_empty() {
+    if let Ok(cache) = ngram_cache_load_binary(&bytes)
+        && !cache.is_empty()
+    {
         return Ok(cache);
     }
     if let (Ok(text), Some(tok)) = (std::str::from_utf8(&bytes), tok) {
         let ids = tok.encode(text)?;
         let mut cache = NgramCacheMap::new();
-        ngram_cache_update(&mut cache, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &ids, ids.len());
+        ngram_cache_update(
+            &mut cache,
+            LLAMA_NGRAM_MIN,
+            LLAMA_NGRAM_MAX,
+            &ids,
+            ids.len(),
+        );
         return Ok(cache);
     }
     ngram_cache_load_binary(&bytes)
@@ -900,7 +957,10 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
     }
     let mut pruned = 0usize;
     cache.retain(|key, part| {
-        let key_ok = key.0.iter().all(|&t| t == LLAMA_TOKEN_NULL || (t >= 0 && (t as usize) < n_vocab));
+        let key_ok = key
+            .0
+            .iter()
+            .all(|&t| t == LLAMA_TOKEN_NULL || (t >= 0 && (t as usize) < n_vocab));
         if !key_ok {
             pruned += part.len().max(1);
             return false;
@@ -935,7 +995,10 @@ pub struct NgramDrafter {
 }
 
 impl NgramDrafter {
-    pub fn new(cfg: NgramConfig, tok: Option<&crate::tokenizer::Tokenizer>) -> anyhow::Result<Self> {
+    pub fn new(
+        cfg: NgramConfig,
+        tok: Option<&crate::tokenizer::Tokenizer>,
+    ) -> anyhow::Result<Self> {
         let eos = tok.map(|t| t.eos_ids()).unwrap_or_default();
         let mut nc_static = match &cfg.lookup_cache_static {
             Some(p) => ngram_cache_load(p, tok)?,
@@ -988,7 +1051,13 @@ impl NgramDrafter {
         if self.cfg.lookup_cache_dynamic.is_some() {
             if self.cache_size < self.history.len() {
                 let nnew = self.history.len() - self.cache_size;
-                ngram_cache_update(&mut self.nc_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &self.history, nnew);
+                ngram_cache_update(
+                    &mut self.nc_context,
+                    LLAMA_NGRAM_MIN,
+                    LLAMA_NGRAM_MAX,
+                    &self.history,
+                    nnew,
+                );
                 self.cache_size = self.history.len();
             }
             if !self.nc_context.is_empty() {
@@ -1059,57 +1128,120 @@ impl NgramDrafter {
             let (res, mn) = match ty {
                 SpecType::None => (Vec::new(), 0),
                 SpecType::Suffix => {
-                    if self.short_cooldown == 0 { suffix_draft_with_order(&self.history, sampled, cap, &self.eos) } else { (Vec::new(), 0) }
+                    if self.short_cooldown == 0 {
+                        suffix_draft_with_order(&self.history, sampled, cap, &self.eos)
+                    } else {
+                        (Vec::new(), 0)
+                    }
                 }
                 SpecType::NgramSimple => {
-                    let mut r = ngram_simple_draft_eos(&self.history, sampled, self.cfg.size_n, self.cfg.size_m, cap, &self.eos);
+                    let mut r = ngram_simple_draft_eos(
+                        &self.history,
+                        sampled,
+                        self.cfg.size_n,
+                        self.cfg.size_m,
+                        cap,
+                        &self.eos,
+                    );
                     let mut mn = if r.is_empty() { 0 } else { self.cfg.size_n };
                     if r.is_empty() && self.short_cooldown == 0 {
                         if self.cfg.size_n > 6 {
-                            r = ngram_simple_draft_eos(&self.history, sampled, 6, self.cfg.size_m, cap, &self.eos);
-                            if !r.is_empty() { mn = 6; }
+                            r = ngram_simple_draft_eos(
+                                &self.history,
+                                sampled,
+                                6,
+                                self.cfg.size_m,
+                                cap,
+                                &self.eos,
+                            );
+                            if !r.is_empty() {
+                                mn = 6;
+                            }
                         }
                         if r.is_empty() && self.cfg.size_n > 4 {
-                            r = ngram_simple_draft_eos(&self.history, sampled, 4, self.cfg.size_m, cap.min(8), &self.eos);
-                            if !r.is_empty() { mn = 4; }
+                            r = ngram_simple_draft_eos(
+                                &self.history,
+                                sampled,
+                                4,
+                                self.cfg.size_m,
+                                cap.min(8),
+                                &self.eos,
+                            );
+                            if !r.is_empty() {
+                                mn = 4;
+                            }
                         }
                     }
                     (r, mn)
                 }
-                SpecType::NgramMapK => (self.map_k.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
-                SpecType::NgramMapK4v => (self.map_k4v.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
-                SpecType::NgramMod => (self.mod_state.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
+                SpecType::NgramMapK => (
+                    self.map_k
+                        .as_mut()
+                        .map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)),
+                    0,
+                ),
+                SpecType::NgramMapK4v => (
+                    self.map_k4v
+                        .as_mut()
+                        .map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)),
+                    0,
+                ),
+                SpecType::NgramMod => (
+                    self.mod_state
+                        .as_mut()
+                        .map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)),
+                    0,
+                ),
                 SpecType::NgramCache => {
                     let mut inp = self.history.clone();
                     inp.push(sampled);
                     if self.cache_size < inp.len() {
                         let nnew = inp.len() - self.cache_size;
-                        ngram_cache_update(&mut self.nc_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &inp, nnew);
+                        ngram_cache_update(
+                            &mut self.nc_context,
+                            LLAMA_NGRAM_MIN,
+                            LLAMA_NGRAM_MAX,
+                            &inp,
+                            nnew,
+                        );
                         self.cache_size = inp.len();
                     }
                     let exact = if self.short_cooldown == 0 {
-                        ngram_simple_draft_eos(&self.history, sampled, 6, self.cfg.size_m, cap, &self.eos)
+                        ngram_simple_draft_eos(
+                            &self.history,
+                            sampled,
+                            6,
+                            self.cfg.size_m,
+                            cap,
+                            &self.eos,
+                        )
                     } else {
                         Vec::new()
                     };
                     if !exact.is_empty() {
                         (exact, 6)
-                    } else if self.short_cooldown == 0 || !self.nc_static.is_empty() || !self.nc_dynamic.is_empty() {
+                    } else if self.short_cooldown == 0
+                        || !self.nc_static.is_empty()
+                        || !self.nc_dynamic.is_empty()
+                    {
                         let cache_cap = if self.nc_static.is_empty() && self.nc_dynamic.is_empty() {
                             cap.min(6)
                         } else {
                             cap
                         };
-                        (ngram_cache_draft(
-                            &self.history,
-                            sampled,
-                            cache_cap,
-                            2,
-                            LLAMA_NGRAM_MAX,
-                            &self.nc_context,
-                            &self.nc_dynamic,
-                            &self.nc_static,
-                        ), 0)
+                        (
+                            ngram_cache_draft(
+                                &self.history,
+                                sampled,
+                                cache_cap,
+                                2,
+                                LLAMA_NGRAM_MAX,
+                                &self.nc_context,
+                                &self.nc_dynamic,
+                                &self.nc_static,
+                            ),
+                            0,
+                        )
                     } else {
                         (Vec::new(), 0)
                     }
@@ -1243,14 +1375,25 @@ mod tests {
     #[test]
     fn ngram_cache_roundtrip_and_draft() {
         let mut cache = NgramCacheMap::new();
-        let seq = vec![10u32, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50];
+        let seq = vec![
+            10u32, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50,
+        ];
         ngram_cache_update(&mut cache, 1, 4, &seq, seq.len());
         let tmp = std::env::temp_dir().join("strata_test_ngram_cache.bin");
         ngram_cache_save(&cache, &tmp).unwrap();
         let loaded = ngram_cache_load(&tmp, None).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(cache.len(), loaded.len());
-        let draft = ngram_cache_draft(&[10, 20], 30, 4, 1, 4, &loaded, &NgramCacheMap::new(), &NgramCacheMap::new());
+        let draft = ngram_cache_draft(
+            &[10, 20],
+            30,
+            4,
+            1,
+            4,
+            &loaded,
+            &NgramCacheMap::new(),
+            &NgramCacheMap::new(),
+        );
         assert_eq!(draft, vec![40, 50, 10, 20]);
     }
 
@@ -1296,7 +1439,16 @@ mod tests {
         // DRAFT_MIN_SAMPLE_SIZE_LAX[2] (= 1), not index [1] (= 2).
         let seq = vec![10u32, 20, 30, 40];
         ngram_cache_update(&mut cache, 2, 4, &seq, seq.len());
-        let draft = ngram_cache_draft(&[10, 20], 30, 2, 2, 4, &cache, &NgramCacheMap::new(), &NgramCacheMap::new());
+        let draft = ngram_cache_draft(
+            &[10, 20],
+            30,
+            2,
+            2,
+            4,
+            &cache,
+            &NgramCacheMap::new(),
+            &NgramCacheMap::new(),
+        );
         assert_eq!(draft, vec![40]);
     }
 }

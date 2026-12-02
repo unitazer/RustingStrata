@@ -2,12 +2,12 @@
 //! Mirrors llama.cpp `src/models/qwen35moe.cpp`; this is the correctness oracle, not the fast path.
 
 use crate::config::{DFlashConfig, Eagle3Config, LayerKind, ModelConfig};
+use crate::cpu_moe::{self, Q8K};
 use crate::gguf::Gguf;
 use crate::ops;
-use crate::cpu_moe::{self, Q8K};
-use std::cell::OnceCell;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -41,14 +41,26 @@ impl Model<'_> {
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
     /// evictable page cache and is not counted, so models larger than RAM still load.
     pub fn ram_estimate(&self) -> usize {
-        let lora: usize = self.loras.iter().flat_map(|l| l.entries.values()).map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4).sum();
+        let lora: usize = self
+            .loras
+            .iter()
+            .flat_map(|l| l.entries.values())
+            .map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4)
+            .sum();
         let dm = self.draft_model.as_ref().map_or(0, |d| d.ram_estimate());
         self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm
     }
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -63,7 +75,11 @@ pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn {
+        k: Vec<f32>,
+        v: Vec<f32>,
+        ik: Vec<f32>,
+    },
 }
 
 pub struct State {
@@ -86,34 +102,68 @@ impl State {
                 conv: vec![0.0; (c.ssm_conv - 1) * channels],
                 s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
             },
-            LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+            LayerKind::Attn => LayerState::Attn {
+                k: Vec::new(),
+                v: Vec::new(),
+                ik: Vec::new(),
+            },
         }
     }
 
     /// Allocate per-layer runtime state for a contiguous absolute layer range `[start, end)`.
     pub fn layers_for_range(c: &ModelConfig, start: usize, end: usize) -> Vec<LayerState> {
-        assert!(start <= end && end <= c.n_layer, "layer range {start}..{end} out of bounds for {}", c.n_layer);
+        assert!(
+            start <= end && end <= c.n_layer,
+            "layer range {start}..{end} out of bounds for {}",
+            c.n_layer
+        );
         (start..end).map(|il| Self::layer_state(c, il)).collect()
     }
 
     pub fn new(c: &ModelConfig) -> State {
         let layers = (0..c.n_layer).map(|il| Self::layer_state(c, il)).collect();
-        let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        let ple = if c.n_embd_ple > 0 {
+            PLE_HIST * c.hc_n * c.n_embd
+        } else {
+            0
+        };
+        State {
+            layers,
+            pos: 0,
+            rope_pos: [0; 4],
+            ple_hist: vec![0.0; ple],
+            ple_prev: [-1, -1],
+        }
     }
 }
 
 /// MTP draft state: the KV cache of the nextn block.
 #[derive(Clone)]
-pub struct Mtp { pub kv: LayerState, pub pos: usize }
+pub struct Mtp {
+    pub kv: LayerState,
+    pub pos: usize,
+}
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp {
+        Mtp {
+            kv: LayerState::Attn {
+                k: Vec::new(),
+                v: Vec::new(),
+                ik: Vec::new(),
+            },
+            pos: 0,
+        }
+    }
 }
 
 impl<'a> Model<'a> {
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
-        if self.fast_matvec && t.cols % 256 == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.fast_matvec && t.cols % 256 == 0 {
+            cpu_moe::int_dot(t.ty)
+        } else {
+            None
+        }
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -124,22 +174,38 @@ impl<'a> Model<'a> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
         if let Some(dot) = self.integer_kernel(t) {
-            cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+            cpu_moe::matvec_q8k(
+                t,
+                activation.get_or_init(|| cpu_moe::quantize_q8k(x)),
+                &mut y,
+                dot,
+            );
         } else {
             t.matvec(x, &mut y);
         }
         y
     }
 
-    pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
+    pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> {
+        Self::load_with_lora(g, &[])
+    }
     pub fn load_with_lora(g: &'a Gguf, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
         Self::load_with_aux(g, None, loras)
     }
-    pub fn load_with_aux(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
+    pub fn load_with_aux(
+        g: &'a Gguf,
+        aux: Option<&'a Gguf>,
+        loras: &[(String, f32)],
+    ) -> anyhow::Result<Model<'a>> {
         Self::load_with_matvec(g, aux, loras, false)
     }
 
-    pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
+    pub fn load_with_matvec(
+        g: &'a Gguf,
+        aux: Option<&'a Gguf>,
+        loras: &[(String, f32)],
+        fast_matvec: bool,
+    ) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -150,7 +216,9 @@ impl<'a> Model<'a> {
         let is_standalone_draft = aux.is_some_and(|ag| {
             !ag.tensors.contains_key("fc.weight")
                 && !ag.tensors.contains_key("dflash.fc.weight")
-                && !ag.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer))
+                && !ag
+                    .tensors
+                    .contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer))
                 && ag.tensors.contains_key("token_embd.weight")
                 && ModelConfig::from_gguf(ag).is_ok()
         });
@@ -167,7 +235,10 @@ impl<'a> Model<'a> {
             );
             crate::say!(
                 "note: loaded standalone external draft model (arch={}, layers={}, embd={}, vocab={})",
-                dm.cfg.arch, dm.cfg.n_layer, dm.cfg.n_embd, dm.cfg.n_vocab
+                dm.cfg.arch,
+                dm.cfg.n_layer,
+                dm.cfg.n_embd,
+                dm.cfg.n_vocab
             );
             draft_model = Some(Box::new(dm));
         } else if cfg.n_nextn == 0 {
@@ -177,17 +248,46 @@ impl<'a> Model<'a> {
                 let wk = w.layer(il, "attn_k.weight")?;
                 let gate = w.layer(il, "ffn_gate.weight")?;
                 let out = w.layer(il, "eagle3.output.weight")?;
-                let n_head = ag.meta.get("eagle3.attention.head_count").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(cfg.n_head);
+                let n_head = ag
+                    .meta
+                    .get("eagle3.attention.head_count")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(cfg.n_head);
                 let head_dim = wq.rows / n_head.max(1);
                 let n_head_kv = (wk.rows / head_dim.max(1)).max(1);
                 let n_ff = gate.rows;
                 let draft_vocab = out.rows;
-                let n_rot = ag.meta.get("eagle3.rope.dimension_count").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(head_dim);
-                let rope_base = ag.meta.get("eagle3.rope.freq_base").and_then(|v| v.as_f32()).unwrap_or(cfg.rope_base);
-                let eps = ag.meta.get("eagle3.attention.layer_norm_rms_epsilon").and_then(|v| v.as_f32()).unwrap_or(cfg.eps);
-                let norm_before_residual = matches!(ag.meta.get("eagle3.norm_before_residual"), Some(crate::gguf::Value::Bool(true)));
-                let rope_neox = !matches!(ag.meta.get("eagle3.rope.neox"), Some(crate::gguf::Value::Bool(false)));
-                let extract_layers = match ag.meta.get("eagle3.target_layers").or_else(|| ag.meta.get("eagle3.extract_layers")).and_then(|v| v.as_arr()) {
+                let n_rot = ag
+                    .meta
+                    .get("eagle3.rope.dimension_count")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(head_dim);
+                let rope_base = ag
+                    .meta
+                    .get("eagle3.rope.freq_base")
+                    .and_then(|v| v.as_f32())
+                    .unwrap_or(cfg.rope_base);
+                let eps = ag
+                    .meta
+                    .get("eagle3.attention.layer_norm_rms_epsilon")
+                    .and_then(|v| v.as_f32())
+                    .unwrap_or(cfg.eps);
+                let norm_before_residual = matches!(
+                    ag.meta.get("eagle3.norm_before_residual"),
+                    Some(crate::gguf::Value::Bool(true))
+                );
+                let rope_neox = !matches!(
+                    ag.meta.get("eagle3.rope.neox"),
+                    Some(crate::gguf::Value::Bool(false))
+                );
+                let extract_layers = match ag
+                    .meta
+                    .get("eagle3.target_layers")
+                    .or_else(|| ag.meta.get("eagle3.extract_layers"))
+                    .and_then(|v| v.as_arr())
+                {
                     Some(arr) if arr.len() == 3 => {
                         let mut ls = [0usize; 3];
                         for (i, v) in arr.iter().enumerate() {
@@ -201,12 +301,22 @@ impl<'a> Model<'a> {
                     let n = t.dims[0] as usize;
                     anyhow::ensure!(n == draft_vocab, "d2t len {n} != draft_vocab {draft_vocab}");
                     let mut ids: Vec<i32> = match t.ty {
-                        26 => ag.raw_bytes(t, 4 * n)?.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect(),
-                        27 => ag.raw_bytes(t, 8 * n)?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as i32).collect(),
+                        26 => ag
+                            .raw_bytes(t, 4 * n)?
+                            .chunks_exact(4)
+                            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                            .collect(),
+                        27 => ag
+                            .raw_bytes(t, 8 * n)?
+                            .chunks_exact(8)
+                            .map(|b| i64::from_le_bytes(b.try_into().unwrap()) as i32)
+                            .collect(),
                         ty => anyhow::bail!("unsupported EAGLE3 d2t tensor type {ty}"),
                     };
                     if ids.windows(2).any(|w| w[0] >= w[1]) {
-                        for (i, v) in ids.iter_mut().enumerate() { *v += i as i32; }
+                        for (i, v) in ids.iter_mut().enumerate() {
+                            *v += i as i32;
+                        }
                     }
                     ids
                 } else {
@@ -214,8 +324,18 @@ impl<'a> Model<'a> {
                 };
                 cfg.n_nextn = 1;
                 cfg.eagle3 = Some(Eagle3Config {
-                    extract_layers, n_ff, n_head, n_head_kv, head_dim, n_rot, rope_base, eps,
-                    draft_vocab, norm_before_residual, rope_neox, d2t,
+                    extract_layers,
+                    n_ff,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    n_rot,
+                    rope_base,
+                    eps,
+                    draft_vocab,
+                    norm_before_residual,
+                    rope_neox,
+                    d2t,
                 });
                 crate::say!(
                     "note: loaded standalone EAGLE3 draft head (extract_layers={extract_layers:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff}, draft_vocab={draft_vocab})"
@@ -226,7 +346,8 @@ impl<'a> Model<'a> {
                 let f = |k: &str| ag.meta.get(k).and_then(|v| v.as_f32());
                 let n_layer = u("dflash.block_count").context("dflash.block_count")?;
                 let block_size = u("dflash.block_size").unwrap_or(16).max(2);
-                let mask_token_id = u("dflash.mask_token_id").context("dflash.mask_token_id")? as u32;
+                let mask_token_id =
+                    u("dflash.mask_token_id").context("dflash.mask_token_id")? as u32;
                 let n_embd = u("dflash.embedding_length").unwrap_or(cfg.n_embd);
                 let n_ff = u("dflash.feed_forward_length").context("dflash.feed_forward_length")?;
                 let n_head = u("dflash.attention.head_count").unwrap_or(cfg.n_head);
@@ -242,13 +363,34 @@ impl<'a> Model<'a> {
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
                 let selector_top_k = u("dflash.selector_top_k").unwrap_or(0);
-                let target_layer_ids = ag.meta.get("dflash.target_layers").and_then(|v| v.as_arr())
+                let target_layer_ids = ag
+                    .meta
+                    .get("dflash.target_layers")
+                    .and_then(|v| v.as_arr())
                     .context("dflash.target_layers")?
-                    .iter().map(|v| v.as_u64().map(|x| x as usize).context("bad dflash target layer")).collect::<anyhow::Result<Vec<_>>>()?;
-                anyhow::ensure!(target_layer_ids.iter().all(|&id| id < cfg.n_layer), "dflash target_layer_ids out of range for {} layers: {target_layer_ids:?}", cfg.n_layer);
-                let layer_swa = ag.meta.get("dflash.attention.sliding_window_pattern").and_then(|v| v.as_arr())
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|x| x as usize)
+                            .context("bad dflash target layer")
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                anyhow::ensure!(
+                    target_layer_ids.iter().all(|&id| id < cfg.n_layer),
+                    "dflash target_layer_ids out of range for {} layers: {target_layer_ids:?}",
+                    cfg.n_layer
+                );
+                let layer_swa = ag
+                    .meta
+                    .get("dflash.attention.sliding_window_pattern")
+                    .and_then(|v| v.as_arr())
                     .filter(|a| a.len() >= n_layer)
-                    .map(|a| a[..n_layer].iter().map(|v| v.as_u64().unwrap_or(0) != 0).collect())
+                    .map(|a| {
+                        a[..n_layer]
+                            .iter()
+                            .map(|v| v.as_u64().unwrap_or(0) != 0)
+                            .collect()
+                    })
                     .unwrap_or_else(|| vec![false; n_layer]);
                 cfg.dflash = Some(DFlashConfig {
                     target_layer_ids: target_layer_ids.clone(),
@@ -276,13 +418,21 @@ impl<'a> Model<'a> {
                     "note: loaded standalone DFlash{} draft model (layers={n_layer}, block={block_size}, mask={mask_token_id}, target_layers={target_layer_ids:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff})",
                     if selector_rank > 0 { "2" } else { "" }
                 );
-            } else if aux.is_some_and(|ag| ag.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer))) {
+            } else if aux.is_some_and(|ag| {
+                ag.tensors
+                    .contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer))
+            }) {
                 cfg.n_nextn = 1;
-                crate::say!("note: loaded standalone MTP draft head from companion GGUF (layer {})", cfg.n_layer);
+                crate::say!(
+                    "note: loaded standalone MTP draft head from companion GGUF (layer {})",
+                    cfg.n_layer
+                );
             }
         }
         if !w.validate(cfg.n_layer)? && cfg.n_nextn > 0 {
-            crate::say!("note: the MTP (nextn) layer has a quant type this engine does not support; loading without MTP");
+            crate::say!(
+                "note: the MTP (nextn) layer has a quant type this engine does not support; loading without MTP"
+            );
             cfg.n_nextn = 0;
         }
         let emb_t = w.get("token_embd.weight")?;
@@ -295,41 +445,87 @@ impl<'a> Model<'a> {
         let ple = if cfg.n_embd_ple > 0 {
             let p = |k: &str| format!("{}.ple.{k}", cfg.arch);
             let arr = |k: &str| -> anyhow::Result<Vec<u64>> {
-                g.get(&p(k))?.as_arr().with_context(|| p(k))?.iter().map(|v| v.as_u64().with_context(|| p(k))).collect()
+                g.get(&p(k))?
+                    .as_arr()
+                    .with_context(|| p(k))?
+                    .iter()
+                    .map(|v| v.as_u64().with_context(|| p(k)))
+                    .collect()
             };
-            let int = |k: &str| -> anyhow::Result<u64> { g.get(&p(k))?.as_u64().with_context(|| p(k)) };
+            let int =
+                |k: &str| -> anyhow::Result<u64> { g.get(&p(k))?.as_u64().with_context(|| p(k)) };
             let heads_per_ngram = int("heads_per_ngram")? as usize;
-            anyhow::ensure!(int("ngram_size")? == PLE_NGRAM as u64 && heads_per_ngram > 0
-                && int("conv_kernel")? == PLE_KERNEL as u64, "unsupported PLE geometry");
+            anyhow::ensure!(
+                int("ngram_size")? == PLE_NGRAM as u64
+                    && heads_per_ngram > 0
+                    && int("conv_kernel")? == PLE_KERNEL as u64,
+                "unsupported PLE geometry"
+            );
             let t = w.get("per_layer_token_embd.weight")?;
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let ple = Ple {
+                mult: arr("layer_multipliers")?,
+                off: arr("head_offsets")?,
+                vocab: arr("head_vocab_sizes")?,
+                eos: int("eos_token_id")? as i64,
+                heads_per_ngram,
+                direct,
+            };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
-            anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
-                && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
+            anyhow::ensure!(
+                ple.mult.len() == PLE_NGRAM
+                    && ple.off.len() == heads
+                    && ple.vocab.len() == heads
+                    && ple.vocab.iter().all(|&v| v > 0)
+                    && heads * cfg.n_embd_ple == cfg.n_embd,
+                "bad PLE metadata"
+            );
             Some(ple)
         } else {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec };
+        let mut m = Model {
+            cfg,
+            w,
+            loras: Vec::new(),
+            draft_model,
+            ple,
+            fast_matvec,
+        };
         m.apply_lora(loras)?;
         Ok(m)
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
         // Load everything before touching the current overlays, so a bad adapter leaves the model unchanged.
-        let loras: Vec<Lora> = specs.iter().map(|(path, scale)| load_lora(path, *scale)).collect::<anyhow::Result<_>>()?;
+        let loras: Vec<Lora> = specs
+            .iter()
+            .map(|(path, scale)| load_lora(path, *scale))
+            .collect::<anyhow::Result<_>>()?;
         // Routed-expert adapters are not baked (`bake_lora` checks the others): they index activations and the
         // residual row by their own dimensions at inference, so these must be the base tensor's.
         let ne = self.cfg.n_expert.max(1);
-        for (name, e) in loras.iter().flat_map(|l| &l.entries).filter(|(n, _)| n.ends_with("ffn_down_exps.weight")) {
+        for (name, e) in loras
+            .iter()
+            .flat_map(|l| &l.entries)
+            .filter(|(n, _)| n.ends_with("ffn_down_exps.weight"))
+        {
             let Ok(base) = self.w.get(name) else { continue };
-            anyhow::ensure!(e.in_dim == base.cols && e.out_dim * ne == base.rows && (e.n_expert == 1 || e.n_expert == ne),
-                "lora: target {name} is {}x{} with {ne} experts, adapter is {}x{} with {}", base.rows / ne, base.cols, e.out_dim, e.in_dim, e.n_expert);
+            anyhow::ensure!(
+                e.in_dim == base.cols
+                    && e.out_dim * ne == base.rows
+                    && (e.n_expert == 1 || e.n_expert == ne),
+                "lora: target {name} is {}x{} with {ne} experts, adapter is {}x{} with {}",
+                base.rows / ne,
+                base.cols,
+                e.out_dim,
+                e.in_dim,
+                e.n_expert
+            );
         }
         self.w.clear_baked();
         self.loras = loras;
@@ -340,8 +536,14 @@ impl<'a> Model<'a> {
     pub fn lora_delta(&self, name: &str, x: &[f32], y: &mut [f32], expert: Option<usize>) {
         for lora in &self.loras {
             if let Some(e) = lora.entries.get(name) {
-                let ei = if e.n_expert == 1 { 0 } else { expert.unwrap_or(0) };
-                if ei >= e.n_expert && e.n_expert > 1 { continue; }
+                let ei = if e.n_expert == 1 {
+                    0
+                } else {
+                    expert.unwrap_or(0)
+                };
+                if ei >= e.n_expert && e.n_expert > 1 {
+                    continue;
+                }
                 let a = &e.a[ei];
                 let b = &e.b[ei];
                 let rank = e.rank;
@@ -350,11 +552,19 @@ impl<'a> Model<'a> {
                 for r in 0..rank {
                     let mut s = 0f32;
                     for i in 0..in_dim {
-                        if i < x.len() { s += a[r * in_dim + i] * x[i]; }
+                        if i < x.len() {
+                            s += a[r * in_dim + i] * x[i];
+                        }
                     }
-                    let coef = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 * s } else { lora.scale * s };
+                    let coef = if lora.alpha > 0.0 {
+                        lora.scale * lora.alpha / rank as f32 * s
+                    } else {
+                        lora.scale * s
+                    };
                     for o in 0..out_dim {
-                        if o < y.len() { y[o] += coef * b[o * rank + r]; }
+                        if o < y.len() {
+                            y[o] += coef * b[o * rank + r];
+                        }
                     }
                 }
             }
@@ -364,7 +574,9 @@ impl<'a> Model<'a> {
     fn t(&self, il: usize, suffix: &str) -> Tensor<'a> {
         self.w.layer(il, suffix).unwrap_or_else(|e| panic!("{e:#}"))
     }
-    fn f(&self, il: usize, suffix: &str) -> Vec<f32> { self.t(il, suffix).to_f32() }
+    fn f(&self, il: usize, suffix: &str) -> Vec<f32> {
+        self.t(il, suffix).to_f32()
+    }
 
     pub fn embed(&self, token: u32) -> Vec<f32> {
         let mut x = vec![0f32; self.cfg.n_embd];
@@ -374,7 +586,9 @@ impl<'a> Model<'a> {
     }
 
     /// Run one token; returns logits over the vocabulary.
-    pub fn step(&self, st: &mut State, token: u32) -> Vec<f32> { self.step_h(st, token).0 }
+    pub fn step(&self, st: &mut State, token: u32) -> Vec<f32> {
+        self.step_h(st, token).0
+    }
 
     /// Run one token; returns logits and the last hidden state (before output_norm).
     pub fn step_h(&self, st: &mut State, token: u32) -> (Vec<f32>, Vec<f32>) {
@@ -384,24 +598,48 @@ impl<'a> Model<'a> {
 
     /// Feed a precomputed input embedding at explicit M-RoPE positions. `token` is used only by qwen4exp's PLE;
     /// pass the placeholder id for image tokens. The KV row still advances by one.
-    pub fn step_embed(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> Vec<f32> {
+    pub fn step_embed(
+        &self,
+        st: &mut State,
+        x: Vec<f32>,
+        rope_pos: [i32; 4],
+        token: u32,
+    ) -> Vec<f32> {
         self.step_embed_h(st, x, rope_pos, token).0
     }
 
-    pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
-        if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
-        if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
+    pub fn step_embed_h(
+        &self,
+        st: &mut State,
+        mut x: Vec<f32>,
+        rope_pos: [i32; 4],
+        token: u32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if self.cfg.hc_n > 0 {
+            return self.step_embed_hc(st, x, rope_pos, token);
+        }
+        if self.cfg.mhc_streams > 0 {
+            return self.step_embed_mhc(st, x, rope_pos);
+        }
         let kv_pos = st.pos;
         let n = self.cfg.n_layer;
         self.run_block_range(0, n, &mut x, &mut st.layers, kv_pos, rope_pos);
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
-        (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
+        (
+            self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()),
+            x,
+        )
     }
 
     /// SenseNova-Loop (`sensenova_loop`): shared-weight looped layers with manifold-constrained hyper-connections (mHC)
     /// and 20-step log-space Sinkhorn-Knopp doubly-stochastic stream mixing.
-    fn step_embed_mhc(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4]) -> (Vec<f32>, Vec<f32>) {
+    fn step_embed_mhc(
+        &self,
+        st: &mut State,
+        mut x: Vec<f32>,
+        rope_pos: [i32; 4],
+    ) -> (Vec<f32>, Vec<f32>) {
         let c = &self.cfg;
         let kv_pos = st.pos;
         let s = c.mhc_streams;
@@ -425,24 +663,44 @@ impl<'a> Model<'a> {
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
             branch = branch_f;
-            ops::rms_norm(&branch, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
-            let ffn_out = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+            ops::rms_norm(
+                &branch,
+                &self.f(il, "post_attention_norm.weight"),
+                c.eps,
+                &mut h,
+            );
+            let ffn_out = if c.is_moe_layer(il) {
+                self.moe(il, &h)
+            } else {
+                self.dense_ffn(il, &h)
+            };
             Self::mhc_merge(&mut r, &ffn_out, &post_f, &mix_f, s);
             if mk & 2 != 0 {
                 let inv_s = 1.0 / s as f32;
                 for i in 0..c.n_embd {
                     let mut sum = 0.0f32;
-                    for sc in 0..s { sum += r[sc * c.n_embd + i]; }
+                    for sc in 0..s {
+                        sum += r[sc * c.n_embd + i];
+                    }
                     x[i] = sum * inv_s;
                 }
             }
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
-        (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
+        (
+            self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()),
+            x,
+        )
     }
 
-    fn mhc_route(&self, il: usize, prefix: &str, r: &[f32], streams: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn mhc_route(
+        &self,
+        il: usize,
+        prefix: &str,
+        r: &[f32],
+        streams: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let n = self.cfg.n_embd;
         let sq_mean = r.iter().map(|&v| v * v).sum::<f32>() / (r.len().max(1) as f32);
         let scale = 1.0 / (sq_mean + 1e-6).sqrt();
@@ -450,12 +708,19 @@ impl<'a> Model<'a> {
         let w = self.t(il, &format!("{prefix}.weight"));
         let b = self.f(il, &format!("{prefix}.bias"));
         let mut logits = self.mv(&w, &norm);
-        for (l, &bi) in logits.iter_mut().zip(&b) { *l += bi; }
+        for (l, &bi) in logits.iter_mut().zip(&b) {
+            *l += bi;
+        }
         let pre: Vec<f32> = logits[..streams].iter().map(|&v| ops::sigmoid(v)).collect();
-        let post: Vec<f32> = logits[streams..2 * streams].iter().map(|&v| 2.0 * ops::sigmoid(v)).collect();
+        let post: Vec<f32> = logits[streams..2 * streams]
+            .iter()
+            .map(|&v| 2.0 * ops::sigmoid(v))
+            .collect();
         let mix = if logits.len() <= 2 * streams {
             let mut id = vec![0.0f32; streams * streams];
-            for i in 0..streams { id[i * streams + i] = 1.0; }
+            for i in 0..streams {
+                id[i * streams + i] = 1.0;
+            }
             id
         } else {
             let mut m = logits[2 * streams..2 * streams + streams * streams].to_vec();
@@ -464,15 +729,23 @@ impl<'a> Model<'a> {
                     let row = &mut m[r0 * streams..(r0 + 1) * streams];
                     let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let lse = mx + row.iter().map(|&v| (v - mx).exp()).sum::<f32>().ln();
-                    for v in row.iter_mut() { *v -= lse; }
+                    for v in row.iter_mut() {
+                        *v -= lse;
+                    }
                 }
                 for c0 in 0..streams {
                     let mut mx = f32::NEG_INFINITY;
-                    for r0 in 0..streams { mx = mx.max(m[r0 * streams + c0]); }
+                    for r0 in 0..streams {
+                        mx = mx.max(m[r0 * streams + c0]);
+                    }
                     let mut se = 0.0f32;
-                    for r0 in 0..streams { se += (m[r0 * streams + c0] - mx).exp(); }
+                    for r0 in 0..streams {
+                        se += (m[r0 * streams + c0] - mx).exp();
+                    }
                     let lse = mx + se.ln();
-                    for r0 in 0..streams { m[r0 * streams + c0] -= lse; }
+                    for r0 in 0..streams {
+                        m[r0 * streams + c0] -= lse;
+                    }
                 }
             }
             m.into_iter().map(f32::exp).collect()
@@ -506,12 +779,20 @@ impl<'a> Model<'a> {
     /// down to one vector, runs its block and writes the output back into every stream with a per-stream weight.
     /// Layers holding `ple_key` first add the per-layer n-gram embedding (PLE) to the stack. Returns the logits
     /// and the stack before the head's read (the MTP draft input). Mirrors original Strata's `Engine::enqueue` (llama.cpp qwen4exp.cpp).
-    fn step_embed_hc(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+    fn step_embed_hc(
+        &self,
+        st: &mut State,
+        x: Vec<f32>,
+        rope_pos: [i32; 4],
+        token: u32,
+    ) -> (Vec<f32>, Vec<f32>) {
         let c = &self.cfg;
         let mut r = x.repeat(c.hc_n);
         let emb = self.ple_embed(&mut st.ple_prev, token);
         for il in 0..c.n_layer {
-            if self.w.layer(il, "ple_key.weight").is_ok() { self.ple(il, &mut r, &emb, &mut st.ple_hist); }
+            if self.w.layer(il, "ple_key.weight").is_ok() {
+                self.ple(il, &mut r, &emb, &mut st.ple_hist);
+            }
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
@@ -535,10 +816,19 @@ impl<'a> Model<'a> {
         let t = |s: &str| self.w.get(&format!("{p}{s}.weight"));
         let mut xn = vec![0f32; r.len()];
         self.gnorm(r, &t("norm").unwrap().to_f32(), &mut xn);
-        let lo: Vec<f32> = self.mv(&t("down").unwrap(), &xn).into_iter().map(|v| ops::silu(v / hc)).collect();
+        let lo: Vec<f32> = self
+            .mv(&t("down").unwrap(), &xn)
+            .into_iter()
+            .map(|v| ops::silu(v / hc))
+            .collect();
         let mut mixed = vec![0f32; n];
-        for (i, g) in self.mv(&t("up").unwrap(), &lo).into_iter().enumerate() { mixed[i % n] += xn[i] * ops::sigmoid(g) / hc; }
-        (mixed, t("inject").map(|w| self.mv(&w, &xn)).unwrap_or_default())
+        for (i, g) in self.mv(&t("up").unwrap(), &lo).into_iter().enumerate() {
+            mixed[i % n] += xn[i] * ops::sigmoid(g) / hc;
+        }
+        (
+            mixed,
+            t("inject").map(|w| self.mv(&w, &xn)).unwrap_or_default(),
+        )
     }
 
     /// Hyper-connection write (`build_hc_combine`): stream c += out * 2 sigmoid(inject[c] / hc).
@@ -546,14 +836,20 @@ impl<'a> Model<'a> {
         let hc = inj.len() as f32;
         for (rc, &j) in r.chunks_exact_mut(out.len()).zip(inj) {
             let w = 2.0 * ops::sigmoid(j / hc);
-            for (a, b) in rc.iter_mut().zip(out) { *a += b * w; }
+            for (a, b) in rc.iter_mut().zip(out) {
+                *a += b * w;
+            }
         }
     }
 
     /// Per-stream RMSNorm of an hc_n x n_embd stack with an hc_n x n_embd gamma.
     fn gnorm(&self, x: &[f32], w: &[f32], out: &mut [f32]) {
         let n = self.cfg.n_embd;
-        for ((xc, wc), oc) in x.chunks_exact(n).zip(w.chunks_exact(n)).zip(out.chunks_exact_mut(n)) {
+        for ((xc, wc), oc) in x
+            .chunks_exact(n)
+            .zip(w.chunks_exact(n))
+            .zip(out.chunks_exact_mut(n))
+        {
             ops::rms_norm(xc, wc, self.cfg.eps, oc);
         }
     }
@@ -563,7 +859,9 @@ impl<'a> Model<'a> {
     /// every older one read as EOS. Advances `prev` (the last two tokens, -1 before the start).
     /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only).
     pub fn ple_rows(&self, prev: &mut [i64; 2], token: u32) -> Vec<u64> {
-        let Some(p) = &self.ple else { return Vec::new() };
+        let Some(p) = &self.ple else {
+            return Vec::new();
+        };
         let mut ctx = [token as i64; PLE_NGRAM];
         let mut cut = false;
         for s in 1..PLE_NGRAM {
@@ -575,8 +873,12 @@ impl<'a> Model<'a> {
         let mut rows = Vec::with_capacity(p.vocab.len());
         for n in 2..=PLE_NGRAM {
             let mut m = (ctx[0] as u64).wrapping_mul(p.mult[0]);
-            for j in 1..n { m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]); }
-            for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram { rows.push(m % p.vocab[h] + p.off[h]); }
+            for j in 1..n {
+                m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]);
+            }
+            for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram {
+                rows.push(m % p.vocab[h] + p.off[h]);
+            }
         }
         rows
     }
@@ -584,8 +886,13 @@ impl<'a> Model<'a> {
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
-        if rows.is_empty() { return Vec::new() }
-        let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let (table, d) = (
+            self.w.get("per_layer_token_embd.weight").unwrap(),
+            self.cfg.n_embd_ple,
+        );
         let mut emb = vec![0f32; self.cfg.n_embd];
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
         // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
@@ -593,7 +900,10 @@ impl<'a> Model<'a> {
         for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
             match direct.map(|f| f.read(r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
+                Some(Err(err)) => {
+                    crate::say!("PLE row {r}: {err}; read through the map");
+                    table.row(r as usize, e)
+                }
                 None => table.row(r as usize, e),
             }
         }
@@ -605,23 +915,42 @@ impl<'a> Model<'a> {
     fn ple(&self, il: usize, r: &mut [f32], emb: &[f32], hist: &mut [f32]) {
         let (n, d) = (self.cfg.n_embd, r.len());
         let mut key = vec![0f32; d];
-        self.gnorm(&self.mv(&self.t(il, "ple_key.weight"), emb), &self.f(il, "ple_norm_key.weight"), &mut key);
+        self.gnorm(
+            &self.mv(&self.t(il, "ple_key.weight"), emb),
+            &self.f(il, "ple_norm_key.weight"),
+            &mut key,
+        );
         let mut query = vec![0f32; d];
         self.gnorm(r, &self.f(il, "ple_norm_query.weight"), &mut query);
         let value = self.mv(&self.t(il, "ple_value.weight"), emb);
         let mut gated = vec![0f32; d];
         for (c, gc) in gated.chunks_exact_mut(n).enumerate() {
-            let s = key[c * n..(c + 1) * n].iter().zip(&query[c * n..(c + 1) * n]).map(|(a, b)| a * b).sum::<f32>() / (n as f32).sqrt();
-            let sign = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
+            let s = key[c * n..(c + 1) * n]
+                .iter()
+                .zip(&query[c * n..(c + 1) * n])
+                .map(|(a, b)| a * b)
+                .sum::<f32>()
+                / (n as f32).sqrt();
+            let sign = if s > 0.0 {
+                1.0
+            } else if s < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
             let gate = ops::sigmoid(sign * s.abs().max(1e-6).sqrt());
-            for (o, v) in gc.iter_mut().zip(&value) { *o = v * gate; }
+            for (o, v) in gc.iter_mut().zip(&value) {
+                *o = v * gate;
+            }
         }
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
         let kw = self.f(il, "ple_conv1d.weight"); // [channel][tap]
         for i in 0..d {
             let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
-            for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist[k * PLE_NGRAM * d + i]; }
+            for k in 0..PLE_KERNEL - 1 {
+                acc += kw[i * PLE_KERNEL + k] * hist[k * PLE_NGRAM * d + i];
+            }
             r[i] += gated[i] + ops::silu(acc);
         }
         hist.copy_within(d.., 0);
@@ -637,17 +966,29 @@ impl<'a> Model<'a> {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
-        for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
+        for (a, b) in x.iter_mut().zip(&mix) {
+            *a += b;
+        }
         ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
-        let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
-        for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
+        let ffn = if c.is_moe_layer(il) {
+            self.moe(il, &h)
+        } else {
+            self.dense_ffn(il, &h)
+        };
+        for (a, b) in x.iter_mut().zip(&ffn) {
+            *a += b;
+        }
     }
 
     /// Logits of the output head on rms_norm(x) with weights `norm`.
     fn head(&self, x: &[f32], norm: &[f32]) -> Vec<f32> {
         let mut h = vec![0f32; self.cfg.n_embd];
         ops::rms_norm(x, norm, self.cfg.eps, &mut h);
-        let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
+        let head = self
+            .w
+            .get("output.weight")
+            .or_else(|_| self.w.get("token_embd.weight"))
+            .unwrap();
         self.mv(&head, &h)
     }
 
@@ -733,13 +1074,20 @@ impl<'a> Model<'a> {
             for (i, il) in (start..end).enumerate() {
                 if self.w.layer(il, "ple_key.weight").is_ok() {
                     let emb = emb.with_context(|| format!("missing PLE emb for layer {il}"))?;
-                    anyhow::ensure!(emb.len() == self.cfg.n_embd, "PLE emb width {} != n_embd {}", emb.len(), self.cfg.n_embd);
+                    anyhow::ensure!(
+                        emb.len() == self.cfg.n_embd,
+                        "PLE emb width {} != n_embd {}",
+                        emb.len(),
+                        self.cfg.n_embd
+                    );
                     self.ple(il, x, emb, hist);
                 }
                 let (h, inj) = self.hc_read(x, &format!("blk.{il}.hc_attn_"));
                 let mix = match &mut layers[i] {
                     LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                    LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                    LayerState::Attn { k, v, ik } => {
+                        self.attention(il, &h, k, v, ik, kv_pos, rope_pos)
+                    }
                 };
                 Self::hc_write(x, &mix, &inj);
                 let (h, inj) = self.hc_read(x, &format!("blk.{il}.hc_ffn_"));
@@ -760,7 +1108,12 @@ impl<'a> Model<'a> {
     pub fn output_logits(&self, x: &[f32]) -> anyhow::Result<Vec<f32>> {
         if self.cfg.hc_n > 0 {
             let expected = self.cfg.hc_n * self.cfg.n_embd;
-            anyhow::ensure!(x.len() == expected, "HC output x width {} != hc_n*n_embd {}", x.len(), expected);
+            anyhow::ensure!(
+                x.len() == expected,
+                "HC output x width {} != hc_n*n_embd {}",
+                x.len(),
+                expected
+            );
             let (h, _) = self.hc_read(x, "output_hc_");
             return Ok(self.mv(&self.w.get("output.weight").unwrap(), &h));
         }
@@ -777,15 +1130,25 @@ impl<'a> Model<'a> {
     pub fn mtp_step(&self, ms: &mut Mtp, hid: &[f32], token: u32) -> (Vec<f32>, Vec<f32>) {
         let (c, il) = (&self.cfg, self.cfg.n_layer);
         let n = c.n_embd;
-        if c.hc_n > 0 { return self.mtp_step_hc(ms, hid, token); }
+        if c.hc_n > 0 {
+            return self.mtp_step_hc(ms, hid, token);
+        }
         let mut eh = vec![0f32; 2 * n];
-        ops::rms_norm(&self.embed(token), &self.f(il, "nextn.enorm.weight"), c.eps, &mut eh[..n]);
+        ops::rms_norm(
+            &self.embed(token),
+            &self.f(il, "nextn.enorm.weight"),
+            c.eps,
+            &mut eh[..n],
+        );
         ops::rms_norm(hid, &self.f(il, "nextn.hnorm.weight"), c.eps, &mut eh[n..]);
         let mut x = self.mv(&self.t(il, "nextn.eh_proj.weight"), &eh);
         let rope_pos = [ms.pos as i32; 4];
         self.block(il, &mut x, &mut ms.kv, ms.pos, rope_pos);
         ms.pos += 1;
-        (self.head(&x, &self.f(il, "nextn.shared_head_norm.weight")), x)
+        (
+            self.head(&x, &self.f(il, "nextn.shared_head_norm.weight")),
+            x,
+        )
     }
 
     fn project_streams(&self, proj: &Tensor, e: &[f32], hn: &[f32]) -> Vec<f32> {
@@ -818,14 +1181,25 @@ impl<'a> Model<'a> {
         let (c, il) = (&self.cfg, self.cfg.n_layer);
         let n = c.n_embd;
         let mut e = vec![0f32; n];
-        ops::rms_norm(&self.embed(token), &self.f(il, "nextn.enorm.weight"), c.eps, &mut e);
+        ops::rms_norm(
+            &self.embed(token),
+            &self.f(il, "nextn.enorm.weight"),
+            c.eps,
+            &mut e,
+        );
         let mut hn = vec![0f32; hid.len()];
         self.gnorm(hid, &self.f(il, "nextn.hnorm.weight"), &mut hn);
         let proj = self.t(il, "nextn.eh_proj.weight");
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-        let LayerState::Attn { k, v, ik } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        let LayerState::Attn { k, v, ik } = &mut ms.kv else {
+            unreachable!("the nextn block is an attention layer")
+        };
+        Self::hc_write(
+            &mut r,
+            &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]),
+            &inj,
+        );
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -842,17 +1216,27 @@ impl<'a> Model<'a> {
 
         let qkv = self.mv(&self.t(il, "attn_qkv.weight"), h);
         let z = self.mv(&self.t(il, "attn_gate.weight"), h);
-        let beta: Vec<f32> = self.mv(&self.t(il, "ssm_beta.weight"), h).into_iter().map(ops::sigmoid).collect();
+        let beta: Vec<f32> = self
+            .mv(&self.t(il, "ssm_beta.weight"), h)
+            .into_iter()
+            .map(ops::sigmoid)
+            .collect();
         let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
-        let g: Vec<f32> = self.mv(&self.t(il, "ssm_alpha.weight"), h).iter().enumerate()
-            .map(|(i, &al)| ops::softplus(al + dt_bias[i]) * a[i]).collect();
+        let g: Vec<f32> = self
+            .mv(&self.t(il, "ssm_alpha.weight"), h)
+            .iter()
+            .enumerate()
+            .map(|(i, &al)| ops::softplus(al + dt_bias[i]) * a[i])
+            .collect();
 
         // Causal depthwise conv over [state..., current], then SiLU.
         let w = self.f(il, "ssm_conv1d.weight");
         let mut y = vec![0f32; channels];
         for ch in 0..channels {
             let mut acc = 0.0;
-            for k in 0..kw - 1 { acc += conv[k * channels + ch] * w[ch * kw + k]; }
+            for k in 0..kw - 1 {
+                acc += conv[k * channels + ch] * w[ch * kw + k];
+            }
             acc += qkv[ch] * w[ch * kw + kw - 1];
             y[ch] = ops::silu(acc);
         }
@@ -861,30 +1245,50 @@ impl<'a> Model<'a> {
 
         let (q, rest) = y.split_at_mut(nk * dk);
         let (k, v) = rest.split_at_mut(nk * dk);
-        for hd in q.chunks_exact_mut(dk).chain(k.chunks_exact_mut(dk)) { ops::l2_norm(hd, c.eps); }
+        for hd in q.chunks_exact_mut(dk).chain(k.chunks_exact_mut(dk)) {
+            ops::l2_norm(hd, c.eps);
+        }
 
         let norm_w = self.f(il, "ssm_norm.weight");
         let scale = 1.0 / (dk as f32).sqrt();
         let mut out = vec![0f32; nv * dv];
         let mut o = vec![0f32; dv];
         for vh in 0..nv {
-            let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
-            let (qh, khv, vv) = (&q[kh * dk..(kh + 1) * dk], &k[kh * dk..(kh + 1) * dk], &v[vh * dv..(vh + 1) * dv]);
+            let kh = if c.k_interleave {
+                vh / (nv / nk)
+            } else {
+                vh % nk
+            };
+            let (qh, khv, vv) = (
+                &q[kh * dk..(kh + 1) * dk],
+                &k[kh * dk..(kh + 1) * dk],
+                &v[vh * dv..(vh + 1) * dv],
+            );
             let sm = &mut s[vh * dv * dk..(vh + 1) * dv * dk]; // row j (value dim) x col i (key dim)
             let decay = g[vh].exp();
-            for x in sm.iter_mut() { *x *= decay; }
+            for x in sm.iter_mut() {
+                *x *= decay;
+            }
             for j in 0..dv {
                 let row = &mut sm[j * dk..(j + 1) * dk];
                 let sk: f32 = row.iter().zip(khv).map(|(a, b)| a * b).sum();
                 let d = beta[vh] * (vv[j] - sk);
-                for (r, kk) in row.iter_mut().zip(khv) { *r += d * kk; }
+                for (r, kk) in row.iter_mut().zip(khv) {
+                    *r += d * kk;
+                }
                 o[j] = row.iter().zip(qh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
             }
             let oh = &mut out[vh * dv..(vh + 1) * dv];
             ops::rms_norm(&o, &norm_w, c.eps, oh);
             // qwen4exp gates with sigmoid(z), the others with silu(z)
-            let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
-            for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
+            let gate = if c.arch == "qwen4exp" {
+                ops::sigmoid
+            } else {
+                ops::silu
+            };
+            for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) {
+                *x *= gate(*zz);
+            }
         }
         self.mv(&self.t(il, "ssm_out.weight"), &out)
     }
@@ -892,7 +1296,9 @@ impl<'a> Model<'a> {
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
     fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
         match self.cfg.mrope_sections {
-            Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
+            Some(sections) => {
+                ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base)
+            }
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
         }
     }
@@ -902,18 +1308,38 @@ impl<'a> Model<'a> {
     /// position. Each complete block scores sum over heads of relu(q_h . k) / sqrt(head_dim); the top
     /// idx_top_k / QSA_POOL blocks (ties to the lower block) and the incomplete tail block are kept. Dense while
     /// there are no more complete blocks than that. Mirrors llama.cpp qwen4exp.cpp `build_qsa_sel`.
-    fn qsa(&self, il: usize, h: &[f32], ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4]) -> Option<Vec<usize>> {
+    fn qsa(
+        &self,
+        il: usize,
+        h: &[f32],
+        ik: &mut Vec<f32>,
+        pos: usize,
+        rope_pos: [i32; 4],
+    ) -> Option<Vec<usize>> {
         let c = &self.cfg;
         let (nh, d) = (c.idx_n_head, c.idx_head_dim);
-        if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return None; }
+        if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err()
+        {
+            return None;
+        }
         ik.extend_from_slice(&self.mv(&self.t(il, "indexer.k_proj.weight"), h));
         let (nb, top) = ((pos + 1) / QSA_POOL, c.idx_top_k / QSA_POOL);
-        if nb <= top { return None; }
-        let (qn, kn) = (self.f(il, "indexer.q_norm.weight"), self.f(il, "indexer.k_norm.weight"));
+        if nb <= top {
+            return None;
+        }
+        let (qn, kn) = (
+            self.f(il, "indexer.q_norm.weight"),
+            self.f(il, "indexer.k_norm.weight"),
+        );
         let qr = self.mv(&self.t(il, "indexer.q_proj.weight"), h);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
-            ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
+            ops::rms_norm(
+                &qr[i * d..(i + 1) * d],
+                &qn,
+                c.eps,
+                &mut q[i * d..(i + 1) * d],
+            );
             self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
         }
         let mut score = vec![0f32; nb];
@@ -921,20 +1347,39 @@ impl<'a> Model<'a> {
         for (b, s) in score.iter_mut().enumerate() {
             mean.fill(0.0);
             for t in b * QSA_POOL..(b + 1) * QSA_POOL {
-                for (m, x) in mean.iter_mut().zip(&ik[t * d..(t + 1) * d]) { *m += x / QSA_POOL as f32; }
+                for (m, x) in mean.iter_mut().zip(&ik[t * d..(t + 1) * d]) {
+                    *m += x / QSA_POOL as f32;
+                }
             }
             ops::rms_norm(&mean, &kn, c.eps, &mut k);
             self.rope(&mut k, b * QSA_POOL, [(b * QSA_POOL) as i32; 4]);
-            *s = q.chunks(d).map(|qh| qh.iter().zip(&k).map(|(a, b)| a * b).sum::<f32>().max(0.0)).sum::<f32>()
+            *s = q
+                .chunks(d)
+                .map(|qh| qh.iter().zip(&k).map(|(a, b)| a * b).sum::<f32>().max(0.0))
+                .sum::<f32>()
                 / (d as f32).sqrt();
         }
         let mut blocks = ops::top_k(&score, top);
         blocks.sort_unstable();
-        Some(blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect())
+        Some(
+            blocks
+                .iter()
+                .flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL)
+                .chain(nb * QSA_POOL..pos + 1)
+                .collect(),
+        )
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
-        -> Vec<f32> {
+    fn attention(
+        &self,
+        il: usize,
+        h: &[f32],
+        kc: &mut Vec<f32>,
+        vc: &mut Vec<f32>,
+        ik: &mut Vec<f32>,
+        pos: usize,
+        rope_pos: [i32; 4],
+    ) -> Vec<f32> {
         let c = &self.cfg;
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| {
             if c.swa.get(il).copied().unwrap_or(false) {
@@ -944,16 +1389,25 @@ impl<'a> Model<'a> {
             }
         });
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-        let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Vec::new() };
+        let sinks = if c.attn_sinks {
+            self.f(il, "attn_sinks.weight")
+        } else {
+            Vec::new()
+        };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
-        let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
+        let qs = if c.q_gate { 2 * hd } else { hd }; // per-head row of attn_q: query, then the gate if any
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
-        let (qn, kn) = (self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"));
+        let (qn, kn) = (
+            self.f(il, "attn_q_norm.weight"),
+            self.f(il, "attn_k_norm.weight"),
+        );
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
             ops::rms_norm(&qg[i * qs..i * qs + hd], &qn, c.eps, qh);
-            if use_rope { self.rope(qh, pos, rope_pos); }
+            if use_rope {
+                self.rope(qh, pos, rope_pos);
+            }
         }
         let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
         let v = self.mv(&self.t(il, "attn_v.weight"), h);
@@ -961,7 +1415,9 @@ impl<'a> Model<'a> {
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
             ops::rms_norm(&kraw[i * hd..(i + 1) * hd], &kn, c.eps, kh);
-            if use_rope { self.rope(kh, pos, rope_pos); }
+            if use_rope {
+                self.rope(kh, pos, rope_pos);
+            }
         }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(&v);
@@ -979,26 +1435,48 @@ impl<'a> Model<'a> {
             let oh = &mut out[i * hd..(i + 1) * hd];
             for (&t, p) in cells.iter().zip(&sc) {
                 let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                for (o, vv) in oh.iter_mut().zip(vt) {
+                    *o += p * vv;
+                }
             }
             if c.q_gate {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
-                for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
+                for (o, gg) in oh.iter_mut().zip(gate) {
+                    *o *= ops::sigmoid(*gg);
+                }
             }
         }
         self.mv(&self.t(il, "attn_output.weight"), &out)
     }
 
-    fn ffn(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, h: &[f32]) -> Vec<f32> {
+    fn ffn(
+        &self,
+        il: usize,
+        gate: &Tensor,
+        up: &Tensor,
+        down: &Tensor,
+        down_name: &str,
+        expert: Option<usize>,
+        h: &[f32],
+    ) -> Vec<f32> {
         // A routed expert of a Gyro file reads rotated inputs (`config::Hadamard`); the LoRA delta reads the plain ones.
         // The shared expert (also called with an expert index) reads plain inputs.
-        let rot = self.cfg.hadamard.as_ref().filter(|_| down_name == "ffn_down_exps.weight");
+        let rot = self
+            .cfg
+            .hadamard
+            .as_ref()
+            .filter(|_| down_name == "ffn_down_exps.weight");
         let hr = rot.map(|r| r.rotated(h));
         let h = hr.as_deref().unwrap_or(h);
         let activation = OnceCell::new();
         let mut a = self.mv_cached(gate, h, &activation);
-        for (x, u) in a.iter_mut().zip(self.mv_cached(up, h, &activation)) { *x = ops::silu(*x) * u; }
-        let mut y = match rot { Some(r) => self.mv(down, &r.rotated(&a)), None => self.mv(down, &a) };
+        for (x, u) in a.iter_mut().zip(self.mv_cached(up, h, &activation)) {
+            *x = ops::silu(*x) * u;
+        }
+        let mut y = match rot {
+            Some(r) => self.mv(down, &r.rotated(&a)),
+            None => self.mv(down, &a),
+        };
         if down_name == "ffn_down_exps.weight" {
             self.lora_delta(&format!("blk.{il}.{down_name}"), &a, &mut y, expert);
         }
@@ -1006,7 +1484,15 @@ impl<'a> Model<'a> {
     }
 
     fn dense_ffn(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        self.ffn(il, &self.t(il, "ffn_gate.weight"), &self.t(il, "ffn_up.weight"), &self.t(il, "ffn_down.weight"), "ffn_down.weight", None, h)
+        self.ffn(
+            il,
+            &self.t(il, "ffn_gate.weight"),
+            &self.t(il, "ffn_up.weight"),
+            &self.t(il, "ffn_down.weight"),
+            "ffn_down.weight",
+            None,
+            h,
+        )
     }
 
     fn moe(&self, il: usize, h: &[f32]) -> Vec<f32> {
@@ -1017,8 +1503,18 @@ impl<'a> Model<'a> {
                 Ok(sg) => ops::sigmoid(self.mv(&sg, h)[0]),
                 Err(_) => 1.0,
             };
-            let o = self.ffn(il, &self.t(il, "ffn_gate_shexp.weight"), &self.t(il, "ffn_up_shexp.weight"), &self.t(il, "ffn_down_shexp.weight"), "ffn_down_shexp.weight", Some(0), h);
-            for (a, b) in y.iter_mut().zip(o) { *a += s * b; }
+            let o = self.ffn(
+                il,
+                &self.t(il, "ffn_gate_shexp.weight"),
+                &self.t(il, "ffn_up_shexp.weight"),
+                &self.t(il, "ffn_down_shexp.weight"),
+                "ffn_down_shexp.weight",
+                Some(0),
+                h,
+            );
+            for (a, b) in y.iter_mut().zip(o) {
+                *a += s * b;
+            }
         }
         y
     }
@@ -1028,62 +1524,124 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut p = self.mv(&self.t(il, "ffn_gate_inp.weight"), h);
         if c.router_sigmoid {
-            for v in &mut p { *v = ops::sigmoid(*v); }
+            for v in &mut p {
+                *v = ops::sigmoid(*v);
+            }
         } else {
             ops::softmax(&mut p);
         }
         let top = ops::top_k(&p, c.n_expert_used);
         let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103515625e-5);
         let mut scale = 1.0 / sum;
-        if c.expert_weights_scale != 0.0 { scale *= c.expert_weights_scale; }
+        if c.expert_weights_scale != 0.0 {
+            scale *= c.expert_weights_scale;
+        }
         top.into_iter().map(|e| (e, p[e] * scale)).collect()
     }
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        let (gate, up, down) = (
+            self.t(il, "ffn_gate_exps.weight"),
+            self.t(il, "ffn_up_exps.weight"),
+            self.t(il, "ffn_down_exps.weight"),
+        );
         let n = self.cfg.n_expert;
         let mut y = vec![0f32; self.cfg.n_embd];
         for (e, w) in self.route(il, h) {
-            let o = self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
-            for (a, b) in y.iter_mut().zip(o) { *a += w * b; }
+            let o = self.ffn(
+                il,
+                &gate.expert(e, n),
+                &up.expert(e, n),
+                &down.expert(e, n),
+                "ffn_down_exps.weight",
+                Some(e),
+                h,
+            );
+            for (a, b) in y.iter_mut().zip(o) {
+                *a += w * b;
+            }
         }
         y
     }
 }
-
 
 pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
     use crate::quant::GgmlType;
     use crate::weights::Tensor;
     anyhow::ensure!(scale.is_finite(), "lora: {path}: scale must be finite");
     let g = Gguf::open(Path::new(path))?;
-    let alpha = g.meta.get("adapter.lora.alpha").and_then(|v| v.as_f32()).unwrap_or(0.0);
+    let alpha = g
+        .meta
+        .get("adapter.lora.alpha")
+        .and_then(|v| v.as_f32())
+        .unwrap_or(0.0);
     let mut bases = std::collections::BTreeSet::new();
     for name in g.tensors.keys() {
-        if let Some(b) = name.strip_suffix(".lora_a") { bases.insert(b.to_string()); }
-        if let Some(b) = name.strip_suffix(".lora_b") { bases.insert(b.to_string()); }
+        if let Some(b) = name.strip_suffix(".lora_a") {
+            bases.insert(b.to_string());
+        }
+        if let Some(b) = name.strip_suffix(".lora_b") {
+            bases.insert(b.to_string());
+        }
     }
     let mut entries = HashMap::new();
     for base in bases {
-        let a_info = g.tensors.get(&format!("{base}.lora_a")).context("missing lora_a")?;
-        let b_info = g.tensors.get(&format!("{base}.lora_b")).context("missing lora_b")?;
-        let a_t = Tensor { ty: GgmlType::from_u32(a_info.ty)?, cols: a_info.dims[0] as usize, rows: a_info.dims[1..].iter().product::<u64>() as usize, data: g.bytes(a_info), scale: 1.0 };
-        let b_t = Tensor { ty: GgmlType::from_u32(b_info.ty)?, cols: b_info.dims[0] as usize, rows: b_info.dims[1..].iter().product::<u64>() as usize, data: g.bytes(b_info), scale: 1.0 };
+        let a_info = g
+            .tensors
+            .get(&format!("{base}.lora_a"))
+            .context("missing lora_a")?;
+        let b_info = g
+            .tensors
+            .get(&format!("{base}.lora_b"))
+            .context("missing lora_b")?;
+        let a_t = Tensor {
+            ty: GgmlType::from_u32(a_info.ty)?,
+            cols: a_info.dims[0] as usize,
+            rows: a_info.dims[1..].iter().product::<u64>() as usize,
+            data: g.bytes(a_info),
+            scale: 1.0,
+        };
+        let b_t = Tensor {
+            ty: GgmlType::from_u32(b_info.ty)?,
+            cols: b_info.dims[0] as usize,
+            rows: b_info.dims[1..].iter().product::<u64>() as usize,
+            data: g.bytes(b_info),
+            scale: 1.0,
+        };
         let a_flat = a_t.to_f32();
         let b_flat = b_t.to_f32();
         let a_dims = &a_info.dims;
         let b_dims = &b_info.dims;
-        anyhow::ensure!(a_dims.len() >= 2 && b_dims.len() >= 2, "lora: {base}: rank or dimensions missing");
+        anyhow::ensure!(
+            a_dims.len() >= 2 && b_dims.len() >= 2,
+            "lora: {base}: rank or dimensions missing"
+        );
         let in_dim = a_dims[0] as usize;
         let rank = a_dims[1] as usize;
         let n_expert = *a_dims.get(2).unwrap_or(&1) as usize;
         let out_dim = b_dims[1] as usize;
-        anyhow::ensure!(rank > 0 && in_dim > 0 && out_dim > 0 && n_expert > 0, "lora: {base}: empty dimension");
-        anyhow::ensure!(b_dims[0] as usize == rank, "lora: {base}: lora_b rank {} != lora_a rank {rank}", b_dims[0]);
-        anyhow::ensure!(*b_dims.get(2).unwrap_or(&1) as usize == n_expert, "lora: {base}: expert count differs between lora_a and lora_b");
-        anyhow::ensure!(a_flat.len() >= n_expert * rank * in_dim, "lora: {base}: truncated lora_a");
-        anyhow::ensure!(b_flat.len() >= n_expert * out_dim * rank, "lora: {base}: truncated lora_b");
+        anyhow::ensure!(
+            rank > 0 && in_dim > 0 && out_dim > 0 && n_expert > 0,
+            "lora: {base}: empty dimension"
+        );
+        anyhow::ensure!(
+            b_dims[0] as usize == rank,
+            "lora: {base}: lora_b rank {} != lora_a rank {rank}",
+            b_dims[0]
+        );
+        anyhow::ensure!(
+            *b_dims.get(2).unwrap_or(&1) as usize == n_expert,
+            "lora: {base}: expert count differs between lora_a and lora_b"
+        );
+        anyhow::ensure!(
+            a_flat.len() >= n_expert * rank * in_dim,
+            "lora: {base}: truncated lora_a"
+        );
+        anyhow::ensure!(
+            b_flat.len() >= n_expert * out_dim * rank,
+            "lora: {base}: truncated lora_b"
+        );
         let mut a_experts = vec![vec![0f32; rank * in_dim]; n_expert];
         let mut b_experts = vec![vec![0f32; out_dim * rank]; n_expert];
         for e in 0..n_expert {
@@ -1096,16 +1654,33 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
                 }
             }
         }
-        entries.insert(base, LoraEntry { rank, in_dim, out_dim, n_expert, a: a_experts, b: b_experts });
+        entries.insert(
+            base,
+            LoraEntry {
+                rank,
+                in_dim,
+                out_dim,
+                n_expert,
+                a: a_experts,
+                b: b_experts,
+            },
+        );
     }
-    Ok(Lora { scale, alpha, entries })
+    Ok(Lora {
+        scale,
+        alpha,
+        entries,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+    fn w_str(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
 
     fn tiny_adapter(tag: &str) -> std::path::PathBuf {
         let (in_dim, rank, out_dim) = (4u64, 2u64, 3u64);
@@ -1117,15 +1692,22 @@ mod tests {
         w_str(&mut b, "adapter.lora.alpha");
         b.extend(6u32.to_le_bytes());
         b.extend(2.0f32.to_le_bytes());
-        for (name, dims) in [("blk.0.ffn_down_exps.weight.lora_a", [in_dim, rank, 1]), ("blk.0.ffn_down_exps.weight.lora_b", [rank, out_dim, 1])] {
+        for (name, dims) in [
+            ("blk.0.ffn_down_exps.weight.lora_a", [in_dim, rank, 1]),
+            ("blk.0.ffn_down_exps.weight.lora_b", [rank, out_dim, 1]),
+        ] {
             w_str(&mut b, name);
             b.extend(3u32.to_le_bytes());
-            for d in dims { b.extend(d.to_le_bytes()); }
-            b.extend(0u32.to_le_bytes());  // F32
+            for d in dims {
+                b.extend(d.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes()); // F32
             b.extend(off.to_le_bytes());
             off += (dims[0] * dims[1] * dims[2] * 4).next_multiple_of(32);
         }
-        while b.len() % 32 != 0 { b.push(0); }
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
         let a: Vec<f32> = (0..8).map(|i| i as f32).collect();
         let w: Vec<f32> = (0..6).map(|i| 10.0 + i as f32).collect();
         b.extend(a.iter().flat_map(|f| f.to_le_bytes()));
@@ -1150,23 +1732,42 @@ mod tests {
     /// A routed-expert adapter whose dimensions are not the base tensor's is refused (needs `STRATA_MODEL`, a MoE model).
     #[test]
     fn routed_expert_lora_dimensions_are_checked() {
-        let Some(m) = std::env::var_os("STRATA_MODEL").filter(|m| Path::new(m).exists()) else { return };
+        let Some(m) = std::env::var_os("STRATA_MODEL").filter(|m| Path::new(m).exists()) else {
+            return;
+        };
         let g = Gguf::open(Path::new(&m)).unwrap();
-        if !g.tensors.contains_key("blk.0.ffn_down_exps.weight") { return; }
+        if !g.tensors.contains_key("blk.0.ffn_down_exps.weight") {
+            return;
+        }
         let p = tiny_adapter("dims");
         let r = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 1.0)]);
         std::fs::remove_file(&p).ok();
-        let e = format!("{:#}", r.err().expect("a 3x4 adapter on the expert down matrix must be refused"));
-        assert!(e.contains("blk.0.ffn_down_exps.weight") && e.contains("adapter is 3x4"), "{e}");
+        let e = format!(
+            "{:#}",
+            r.err()
+                .expect("a 3x4 adapter on the expert down matrix must be refused")
+        );
+        assert!(
+            e.contains("blk.0.ffn_down_exps.weight") && e.contains("adapter is 3x4"),
+            "{e}"
+        );
     }
 
     #[test]
     fn load_eagle3_aux_config() {
         let (mut hdr, mut off) = (Vec::new(), 0u64);
-        let push_tensor = |h: &mut Vec<u8>, body: &mut Vec<u8>, off: &mut u64, name: &str, dims: &[u64], ty: u32, data: &[u8]| {
+        let push_tensor = |h: &mut Vec<u8>,
+                           body: &mut Vec<u8>,
+                           off: &mut u64,
+                           name: &str,
+                           dims: &[u64],
+                           ty: u32,
+                           data: &[u8]| {
             w_str(h, name);
             h.extend((dims.len() as u32).to_le_bytes());
-            for &d in dims { h.extend(d.to_le_bytes()); }
+            for &d in dims {
+                h.extend(d.to_le_bytes());
+            }
             h.extend(ty.to_le_bytes());
             h.extend((*off).to_le_bytes());
             body.extend_from_slice(data);
@@ -1176,9 +1777,21 @@ mod tests {
         };
         let mut body = Vec::new();
         let mut kvs = Vec::new();
-        let add_u32 = |b: &mut Vec<u8>, k: &str, v: u32| { w_str(b, k); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
-        let add_f32 = |b: &mut Vec<u8>, k: &str, v: f32| { w_str(b, k); b.extend(6u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
-        let add_str = |b: &mut Vec<u8>, k: &str, v: &str| { w_str(b, k); b.extend(8u32.to_le_bytes()); w_str(b, v); };
+        let add_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            w_str(b, k);
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        };
+        let add_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            w_str(b, k);
+            b.extend(6u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        };
+        let add_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            w_str(b, k);
+            b.extend(8u32.to_le_bytes());
+            w_str(b, v);
+        };
         // Build tiny target GGUF (`qwen3moe` with 1 layer, embd=4, n_vocab=8, nh=2, nkv=1, hd=2)
         add_str(&mut kvs, "general.architecture", "qwen3moe");
         add_u32(&mut kvs, "qwen3moe.block_count", 1);
@@ -1188,9 +1801,33 @@ mod tests {
         add_f32(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6);
         let z4 = vec![0u8; 4 * 4];
         let z4x8 = vec![0u8; 32 * 4];
-        push_tensor(&mut hdr, &mut body, &mut off, "token_embd.weight", &[4, 8], 0, &z4x8);
-        push_tensor(&mut hdr, &mut body, &mut off, "output_norm.weight", &[4], 0, &z4);
-        push_tensor(&mut hdr, &mut body, &mut off, "blk.0.attn_norm.weight", &[4], 0, &z4);
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "token_embd.weight",
+            &[4, 8],
+            0,
+            &z4x8,
+        );
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "output_norm.weight",
+            &[4],
+            0,
+            &z4,
+        );
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "blk.0.attn_norm.weight",
+            &[4],
+            0,
+            &z4,
+        );
         let mut tgt = Vec::new();
         tgt.extend(b"GGUF");
         tgt.extend(3u32.to_le_bytes());
@@ -1198,7 +1835,9 @@ mod tests {
         tgt.extend(6u64.to_le_bytes());
         tgt.extend(kvs);
         tgt.extend(hdr);
-        while tgt.len() % 32 != 0 { tgt.push(0); }
+        while tgt.len() % 32 != 0 {
+            tgt.push(0);
+        }
         tgt.extend(body);
 
         // Build tiny EAGLE3 aux GGUF (`draft_vocab=3`, draft `heads=2x4`, `kv=1`, `ff=6`, `d2t` relative `[0, 0, 5]` -> abs `[0, 1, 7]`)
@@ -1211,7 +1850,9 @@ mod tests {
         akvs.extend(9u32.to_le_bytes());
         akvs.extend(5u32.to_le_bytes());
         akvs.extend(3u64.to_le_bytes());
-        for v in [0i32, 0, 0] { akvs.extend(v.to_le_bytes()); }
+        for v in [0i32, 0, 0] {
+            akvs.extend(v.to_le_bytes());
+        }
         let fc_d = vec![0u8; 12 * 4 * 4];
         let norm_d = vec![0u8; 4 * 4];
         let qk_d = vec![0u8; 8 * 8 * 4];
@@ -1219,20 +1860,127 @@ mod tests {
         let o_d = vec![0u8; 8 * 4 * 4];
         let ff_d = vec![0u8; 4 * 6 * 4];
         let out_d = vec![0u8; 4 * 3 * 4];
-        let d2t_d: Vec<u8> = [0i64, 0, 5].into_iter().flat_map(|v| v.to_le_bytes()).collect();
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "fc.weight", &[12, 4], 0, &fc_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "output.weight", &[4, 3], 0, &out_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "output_norm.weight", &[4], 0, &norm_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_norm.weight", &[4], 0, &norm_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_norm_2.weight", &[4], 0, &norm_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.ffn_norm.weight", &[4], 0, &norm_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_q.weight", &[8, 8], 0, &qk_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_k.weight", &[8, 4], 0, &kv_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_v.weight", &[8, 4], 0, &kv_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.attn_output.weight", &[8, 4], 0, &o_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.ffn_gate.weight", &[4, 6], 0, &ff_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.ffn_up.weight", &[4, 6], 0, &ff_d);
-        push_tensor(&mut ahdr, &mut abody, &mut aoff, "blk.0.ffn_down.weight", &[6, 4], 0, &ff_d);
+        let d2t_d: Vec<u8> = [0i64, 0, 5]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "fc.weight",
+            &[12, 4],
+            0,
+            &fc_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "output.weight",
+            &[4, 3],
+            0,
+            &out_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "output_norm.weight",
+            &[4],
+            0,
+            &norm_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_norm.weight",
+            &[4],
+            0,
+            &norm_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_norm_2.weight",
+            &[4],
+            0,
+            &norm_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.ffn_norm.weight",
+            &[4],
+            0,
+            &norm_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_q.weight",
+            &[8, 8],
+            0,
+            &qk_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_k.weight",
+            &[8, 4],
+            0,
+            &kv_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_v.weight",
+            &[8, 4],
+            0,
+            &kv_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.attn_output.weight",
+            &[8, 4],
+            0,
+            &o_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.ffn_gate.weight",
+            &[4, 6],
+            0,
+            &ff_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.ffn_up.weight",
+            &[4, 6],
+            0,
+            &ff_d,
+        );
+        push_tensor(
+            &mut ahdr,
+            &mut abody,
+            &mut aoff,
+            "blk.0.ffn_down.weight",
+            &[6, 4],
+            0,
+            &ff_d,
+        );
         push_tensor(&mut ahdr, &mut abody, &mut aoff, "d2t", &[3], 27, &d2t_d);
         let mut aux = Vec::new();
         aux.extend(b"GGUF");
@@ -1241,7 +1989,9 @@ mod tests {
         aux.extend(4u64.to_le_bytes());
         aux.extend(akvs);
         aux.extend(ahdr);
-        while aux.len() % 32 != 0 { aux.push(0); }
+        while aux.len() % 32 != 0 {
+            aux.push(0);
+        }
         aux.extend(abody);
 
         let pt = std::env::temp_dir().join(format!("strata-e3-tgt-{}.gguf", std::process::id()));
@@ -1255,7 +2005,16 @@ mod tests {
         std::fs::remove_file(&pa).ok();
         let ec = m.cfg.eagle3.as_ref().expect("eagle3 config loaded");
         assert_eq!(m.cfg.n_nextn, 1);
-        assert_eq!((ec.n_head, ec.head_dim, ec.n_head_kv, ec.n_ff, ec.draft_vocab), (2, 4, 1, 6, 3));
+        assert_eq!(
+            (
+                ec.n_head,
+                ec.head_dim,
+                ec.n_head_kv,
+                ec.n_ff,
+                ec.draft_vocab
+            ),
+            (2, 4, 1, 6, 3)
+        );
         assert_eq!(ec.d2t, vec![0, 1, 7]);
     }
 
@@ -1266,10 +2025,18 @@ mod tests {
 
         // Build tiny target GGUF (`qwen3moe` 1 layer, embd=4, n_vocab=8, nh=2, nkv=1, hd=2)
         let (mut hdr, mut body, mut off) = (Vec::new(), Vec::new(), 0u64);
-        let push_tensor = |h: &mut Vec<u8>, b: &mut Vec<u8>, o: &mut u64, name: &str, dims: &[u64], ty: u32, data: &[u8]| {
+        let push_tensor = |h: &mut Vec<u8>,
+                           b: &mut Vec<u8>,
+                           o: &mut u64,
+                           name: &str,
+                           dims: &[u64],
+                           ty: u32,
+                           data: &[u8]| {
             w_str(h, name);
             h.extend((dims.len() as u32).to_le_bytes());
-            for &d in dims { h.extend(d.to_le_bytes()); }
+            for &d in dims {
+                h.extend(d.to_le_bytes());
+            }
             h.extend(ty.to_le_bytes());
             h.extend((*o).to_le_bytes());
             b.extend_from_slice(data);
@@ -1278,9 +2045,21 @@ mod tests {
             *o += (data.len() + pad) as u64;
         };
         let mut kvs = Vec::new();
-        let add_u32 = |b: &mut Vec<u8>, k: &str, v: u32| { w_str(b, k); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
-        let add_f32 = |b: &mut Vec<u8>, k: &str, v: f32| { w_str(b, k); b.extend(6u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
-        let add_str = |b: &mut Vec<u8>, k: &str, v: &str| { w_str(b, k); b.extend(8u32.to_le_bytes()); w_str(b, v); };
+        let add_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            w_str(b, k);
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        };
+        let add_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            w_str(b, k);
+            b.extend(6u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        };
+        let add_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            w_str(b, k);
+            b.extend(8u32.to_le_bytes());
+            w_str(b, v);
+        };
         add_str(&mut kvs, "general.architecture", "qwen3moe");
         add_u32(&mut kvs, "qwen3moe.block_count", 1);
         add_u32(&mut kvs, "qwen3moe.embedding_length", 4);
@@ -1289,9 +2068,33 @@ mod tests {
         add_f32(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6);
         let z4 = vec![0u8; 4 * 4];
         let z4x8 = vec![0u8; 32 * 4];
-        push_tensor(&mut hdr, &mut body, &mut off, "token_embd.weight", &[4, 8], 0, &z4x8);
-        push_tensor(&mut hdr, &mut body, &mut off, "output_norm.weight", &[4], 0, &z4);
-        push_tensor(&mut hdr, &mut body, &mut off, "blk.0.attn_norm.weight", &[4], 0, &z4);
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "token_embd.weight",
+            &[4, 8],
+            0,
+            &z4x8,
+        );
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "output_norm.weight",
+            &[4],
+            0,
+            &z4,
+        );
+        push_tensor(
+            &mut hdr,
+            &mut body,
+            &mut off,
+            "blk.0.attn_norm.weight",
+            &[4],
+            0,
+            &z4,
+        );
         let mut tgt = Vec::new();
         tgt.extend(b"GGUF");
         tgt.extend(3u32.to_le_bytes());
@@ -1299,7 +2102,9 @@ mod tests {
         tgt.extend(6u64.to_le_bytes());
         tgt.extend(kvs);
         tgt.extend(hdr);
-        while tgt.len() % 32 != 0 { tgt.push(0); }
+        while tgt.len() % 32 != 0 {
+            tgt.push(0);
+        }
         tgt.extend(body);
         let pt = dir.join("target.gguf");
         std::fs::write(&pt, &tgt).unwrap();
@@ -1320,21 +2125,75 @@ mod tests {
                 "draft_vocab_size": 3,
                 "eagle_aux_hidden_state_layer_ids": [0, 0, 0]
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
 
-        let d2t_bytes: Vec<u8> = [0i64, 0, 5].into_iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d2t_bytes: Vec<u8> = [0i64, 0, 5]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let st_specs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = vec![
             ("fc.weight", "BF16", vec![4, 12], vec![0u8; 4 * 12 * 2]),
-            ("midlayer.input_layernorm.weight", "BF16", vec![4], vec![0u8; 4 * 2]),
-            ("midlayer.hidden_norm.weight", "F32", vec![4], vec![0u8; 4 * 4]),
-            ("midlayer.self_attn.q_proj.weight", "BF16", vec![8, 8], vec![0u8; 8 * 8 * 2]),
-            ("midlayer.self_attn.k_proj.weight", "BF16", vec![4, 8], vec![0u8; 4 * 8 * 2]),
-            ("midlayer.self_attn.v_proj.weight", "BF16", vec![4, 8], vec![0u8; 4 * 8 * 2]),
-            ("midlayer.self_attn.o_proj.weight", "BF16", vec![4, 8], vec![0u8; 4 * 8 * 2]),
-            ("midlayer.post_attention_layernorm.weight", "F32", vec![4], vec![0u8; 4 * 4]),
-            ("midlayer.mlp.gate_proj.weight", "BF16", vec![6, 4], vec![0u8; 6 * 4 * 2]),
-            ("midlayer.mlp.up_proj.weight", "BF16", vec![6, 4], vec![0u8; 6 * 4 * 2]),
-            ("midlayer.mlp.down_proj.weight", "BF16", vec![4, 6], vec![0u8; 4 * 6 * 2]),
+            (
+                "midlayer.input_layernorm.weight",
+                "BF16",
+                vec![4],
+                vec![0u8; 4 * 2],
+            ),
+            (
+                "midlayer.hidden_norm.weight",
+                "F32",
+                vec![4],
+                vec![0u8; 4 * 4],
+            ),
+            (
+                "midlayer.self_attn.q_proj.weight",
+                "BF16",
+                vec![8, 8],
+                vec![0u8; 8 * 8 * 2],
+            ),
+            (
+                "midlayer.self_attn.k_proj.weight",
+                "BF16",
+                vec![4, 8],
+                vec![0u8; 4 * 8 * 2],
+            ),
+            (
+                "midlayer.self_attn.v_proj.weight",
+                "BF16",
+                vec![4, 8],
+                vec![0u8; 4 * 8 * 2],
+            ),
+            (
+                "midlayer.self_attn.o_proj.weight",
+                "BF16",
+                vec![4, 8],
+                vec![0u8; 4 * 8 * 2],
+            ),
+            (
+                "midlayer.post_attention_layernorm.weight",
+                "F32",
+                vec![4],
+                vec![0u8; 4 * 4],
+            ),
+            (
+                "midlayer.mlp.gate_proj.weight",
+                "BF16",
+                vec![6, 4],
+                vec![0u8; 6 * 4 * 2],
+            ),
+            (
+                "midlayer.mlp.up_proj.weight",
+                "BF16",
+                vec![6, 4],
+                vec![0u8; 6 * 4 * 2],
+            ),
+            (
+                "midlayer.mlp.down_proj.weight",
+                "BF16",
+                vec![4, 6],
+                vec![0u8; 4 * 6 * 2],
+            ),
             ("norm.weight", "F32", vec![4], vec![0u8; 4 * 4]),
             ("lm_head.weight", "BF16", vec![3, 4], vec![0u8; 3 * 4 * 2]),
             ("d2t", "I64", vec![3], d2t_bytes),
@@ -1359,15 +2218,29 @@ mod tests {
         std::fs::write(&st_path, &st_file).unwrap();
 
         let aux_gguf = dir.join("model.gguf");
-        crate::gguf::convert_safetensors_eagle3_to_gguf(&st_path, &cfg_path, &aux_gguf, 48).unwrap();
+        crate::gguf::convert_safetensors_eagle3_to_gguf(&st_path, &cfg_path, &aux_gguf, 48)
+            .unwrap();
 
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
         let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        let ec = m.cfg.eagle3.as_ref().expect("eagle3 config loaded from converted safetensors");
+        let ec = m
+            .cfg
+            .eagle3
+            .as_ref()
+            .expect("eagle3 config loaded from converted safetensors");
         assert_eq!(m.cfg.n_nextn, 1);
-        assert_eq!((ec.n_head, ec.head_dim, ec.n_head_kv, ec.n_ff, ec.draft_vocab), (2, 4, 1, 6, 3));
+        assert_eq!(
+            (
+                ec.n_head,
+                ec.head_dim,
+                ec.n_head_kv,
+                ec.n_ff,
+                ec.draft_vocab
+            ),
+            (2, 4, 1, 6, 3)
+        );
         assert_eq!(ec.d2t, vec![0, 1, 7]);
     }
 
@@ -1378,16 +2251,47 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut kvs = Vec::new();
-        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
-        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        let w_s = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| {
+            w_s(b, k);
+            b.extend(t.to_le_bytes());
+            b.extend(p);
+        };
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| {
+            let mut p = Vec::new();
+            w_s(&mut p, v);
+            w_kv(b, k, 8, &p);
+        };
         s(&mut kvs, "general.architecture", "qwen3");
         w_kv(&mut kvs, "qwen3.block_count", 4, &1u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.embedding_length", 4, &32u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.head_count", 4, &2u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.key_length", 4, &16u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.head_count",
+            4,
+            &2u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.head_count_kv",
+            4,
+            &1u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.key_length",
+            4,
+            &16u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.layer_norm_rms_epsilon",
+            6,
+            &1e-6f32.to_le_bytes(),
+        );
         let mut hdr = Vec::new();
         let mut body = Vec::new();
         for (name, dims, nb) in [
@@ -1397,11 +2301,15 @@ mod tests {
         ] {
             w_s(&mut hdr, name);
             hdr.extend((dims.len() as u32).to_le_bytes());
-            for d in dims { hdr.extend(d.to_le_bytes()); }
+            for d in dims {
+                hdr.extend(d.to_le_bytes());
+            }
             hdr.extend(0u32.to_le_bytes());
             hdr.extend((body.len() as u64).to_le_bytes());
             body.resize(body.len() + nb, 0);
-            while body.len() % 32 != 0 { body.push(0); }
+            while body.len() % 32 != 0 {
+                body.push(0);
+            }
         }
         let mut tgt = Vec::new();
         tgt.extend(b"GGUF");
@@ -1410,7 +2318,9 @@ mod tests {
         tgt.extend(7u64.to_le_bytes());
         tgt.extend(kvs);
         tgt.extend(hdr);
-        while tgt.len() % 32 != 0 { tgt.push(0); }
+        while tgt.len() % 32 != 0 {
+            tgt.push(0);
+        }
         tgt.extend(body);
         let pt = dir.join("target.gguf");
         std::fs::write(&pt, &tgt).unwrap();
@@ -1432,25 +2342,91 @@ mod tests {
                 "rms_norm_eps": 1e-6,
                 "rope_parameters": { "rope_theta": 10000000.0 }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
 
         let mut st_specs: Vec<(String, &str, Vec<u64>, Vec<u8>)> = vec![
-            ("fc.weight".into(), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]),
-            ("hidden_norm.weight".into(), "BF16", vec![32], vec![0u8; 32 * 2]),
+            (
+                "fc.weight".into(),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ),
+            (
+                "hidden_norm.weight".into(),
+                "BF16",
+                vec![32],
+                vec![0u8; 32 * 2],
+            ),
             ("norm.weight".into(), "BF16", vec![32], vec![0u8; 32 * 2]),
         ];
         for il in 0..2 {
-            st_specs.push((format!("layers.{il}.input_layernorm.weight"), "BF16", vec![32], vec![0u8; 32 * 2]));
-            st_specs.push((format!("layers.{il}.post_attention_layernorm.weight"), "BF16", vec![32], vec![0u8; 32 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.q_norm.weight"), "BF16", vec![16], vec![0u8; 16 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.k_norm.weight"), "BF16", vec![16], vec![0u8; 16 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.q_proj.weight"), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.k_proj.weight"), "BF16", vec![16, 32], vec![0u8; 16 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.v_proj.weight"), "BF16", vec![16, 32], vec![0u8; 16 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.self_attn.o_proj.weight"), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.mlp.gate_proj.weight"), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.mlp.up_proj.weight"), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]));
-            st_specs.push((format!("layers.{il}.mlp.down_proj.weight"), "BF16", vec![32, 32], vec![0u8; 32 * 32 * 2]));
+            st_specs.push((
+                format!("layers.{il}.input_layernorm.weight"),
+                "BF16",
+                vec![32],
+                vec![0u8; 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.post_attention_layernorm.weight"),
+                "BF16",
+                vec![32],
+                vec![0u8; 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.q_norm.weight"),
+                "BF16",
+                vec![16],
+                vec![0u8; 16 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.k_norm.weight"),
+                "BF16",
+                vec![16],
+                vec![0u8; 16 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.q_proj.weight"),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.k_proj.weight"),
+                "BF16",
+                vec![16, 32],
+                vec![0u8; 16 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.v_proj.weight"),
+                "BF16",
+                vec![16, 32],
+                vec![0u8; 16 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.self_attn.o_proj.weight"),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.mlp.gate_proj.weight"),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.mlp.up_proj.weight"),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ));
+            st_specs.push((
+                format!("layers.{il}.mlp.down_proj.weight"),
+                "BF16",
+                vec![32, 32],
+                vec![0u8; 32 * 32 * 2],
+            ));
         }
         let mut st_hdr = serde_json::Map::new();
         let mut st_body = Vec::new();
@@ -1475,17 +2451,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let df = m.cfg.dflash.as_ref().expect("dflash config loaded");
         assert_eq!(m.cfg.n_nextn, 0);
-        assert_eq!((df.n_layer, df.block_size, df.mask_token_id, df.n_embd, df.n_ff, df.n_head, df.n_head_kv, df.head_dim, df.sliding_window), (2, 16, 2, 32, 32, 2, 1, 16, 4096));
+        assert_eq!(
+            (
+                df.n_layer,
+                df.block_size,
+                df.mask_token_id,
+                df.n_embd,
+                df.n_ff,
+                df.n_head,
+                df.n_head_kv,
+                df.head_dim,
+                df.sliding_window
+            ),
+            (2, 16, 2, 32, 32, 2, 1, 16, 4096)
+        );
         assert_eq!(df.target_layer_ids, vec![0]);
         assert_eq!(df.layer_swa, vec![true, false]);
         // Metadata that disagrees with the tensors is refused before any GPU buffer is sized from it.
         crate::gpu_model::dflash_check(&m, df).unwrap();
         for bad in [
-            crate::config::DFlashConfig { n_ff: 16, ..df.clone() },
-            crate::config::DFlashConfig { head_dim: 8, n_rot: 8, ..df.clone() },
-            crate::config::DFlashConfig { n_embd: 16, ..df.clone() },
-            crate::config::DFlashConfig { conv_kernel_size: 3, ..df.clone() },
-            crate::config::DFlashConfig { mask_token_id: u32::MAX, ..df.clone() },
+            crate::config::DFlashConfig {
+                n_ff: 16,
+                ..df.clone()
+            },
+            crate::config::DFlashConfig {
+                head_dim: 8,
+                n_rot: 8,
+                ..df.clone()
+            },
+            crate::config::DFlashConfig {
+                n_embd: 16,
+                ..df.clone()
+            },
+            crate::config::DFlashConfig {
+                conv_kernel_size: 3,
+                ..df.clone()
+            },
+            crate::config::DFlashConfig {
+                mask_token_id: u32::MAX,
+                ..df.clone()
+            },
         ] {
             assert!(crate::gpu_model::dflash_check(&m, &bad).is_err());
         }
@@ -1498,18 +2503,69 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut kvs = Vec::new();
-        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
-        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        let w_s = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| {
+            w_s(b, k);
+            b.extend(t.to_le_bytes());
+            b.extend(p);
+        };
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| {
+            let mut p = Vec::new();
+            w_s(&mut p, v);
+            w_kv(b, k, 8, &p);
+        };
         s(&mut kvs, "general.architecture", "sensenova_loop");
-        w_kv(&mut kvs, "sensenova_loop.block_count", 4, &4u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.embedding_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.feed_forward_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.attention.head_count", 4, &1u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.attention.head_count_kv", 4, &1u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.attention.key_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
-        w_kv(&mut kvs, "sensenova_loop.mhc.streams", 4, &2u32.to_le_bytes());
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.block_count",
+            4,
+            &4u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.embedding_length",
+            4,
+            &64u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.feed_forward_length",
+            4,
+            &64u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.attention.head_count",
+            4,
+            &1u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.attention.head_count_kv",
+            4,
+            &1u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.attention.key_length",
+            4,
+            &64u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.attention.layer_norm_rms_epsilon",
+            6,
+            &1e-6f32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "sensenova_loop.mhc.streams",
+            4,
+            &2u32.to_le_bytes(),
+        );
         // recurrent_layers = [false, false, false, false]
         w_s(&mut kvs, "sensenova_loop.attention.recurrent_layers");
         kvs.extend(9u32.to_le_bytes());
@@ -1521,7 +2577,9 @@ mod tests {
         kvs.extend(9u32.to_le_bytes());
         kvs.extend(4u32.to_le_bytes());
         kvs.extend(4u64.to_le_bytes());
-        for v in [1u32, 2, 1, 2] { kvs.extend(v.to_le_bytes()); }
+        for v in [1u32, 2, 1, 2] {
+            kvs.extend(v.to_le_bytes());
+        }
 
         let mut hdr = Vec::new();
         let mut body = Vec::new();
@@ -1529,7 +2587,9 @@ mod tests {
         let mut add_t = |name: &str, dims: &[u64], scale: f32| {
             w_s(&mut hdr, name);
             hdr.extend((dims.len() as u32).to_le_bytes());
-            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            for &d in dims {
+                hdr.extend(d.to_le_bytes());
+            }
             hdr.extend(0u32.to_le_bytes()); // F32
             hdr.extend((body.len() as u64).to_le_bytes());
             let n: usize = dims.iter().product::<u64>() as usize;
@@ -1542,7 +2602,9 @@ mod tests {
                 body.extend_from_slice(&v.to_le_bytes());
             }
             seed += 1;
-            while body.len() % 32 != 0 { body.push(0); }
+            while body.len() % 32 != 0 {
+                body.push(0);
+            }
         };
         add_t("token_embd.weight", &[64, 8], 0.02);
         add_t("output_norm.weight", &[64], 0.0);
@@ -1573,7 +2635,9 @@ mod tests {
         gg.extend(11u64.to_le_bytes());
         gg.extend(kvs);
         gg.extend(hdr);
-        while gg.len() % 32 != 0 { gg.push(0); }
+        while gg.len() % 32 != 0 {
+            gg.push(0);
+        }
         gg.extend(body);
         let p = dir.join("snloop.gguf");
         std::fs::write(&p, &gg).unwrap();
@@ -1595,18 +2659,38 @@ mod tests {
             for &tok in &[1u32, 3, 2, 4] {
                 gpu_logits = gm.step(tok).unwrap();
             }
-            let max_err = cpu_logits.iter().zip(&gpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_err = cpu_logits
+                .iter()
+                .zip(&gpu_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             crate::say!("sensenova_loop decode vs cpu max_err = {max_err}");
-            assert!(max_err < 1e-2, "sensenova_loop CPU vs GPU decode max_err = {max_err} (cpu={cpu_logits:?}, gpu={gpu_logits:?})");
+            assert!(
+                max_err < 1e-2,
+                "sensenova_loop CPU vs GPU decode max_err = {max_err} (cpu={cpu_logits:?}, gpu={gpu_logits:?})"
+            );
 
             if let Ok(bk2) = crate::backend::open(None, 0) {
                 let mut gm_pf = crate::gpu_model::GpuModel::load(&m, bk2, 64, 64, 0, 0).unwrap();
                 gm_pf.short = 2;
                 let pf_logits = gm_pf.prefill(&[1u32, 3, 2, 4]).unwrap();
-                let max_err_pf = cpu_logits.iter().zip(&pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                let max_err_gpu = gpu_logits.iter().zip(&pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                crate::say!("sensenova_loop prefill vs cpu max_err = {max_err_pf}, prefill vs gpu_decode max_err = {max_err_gpu}");
-                assert!(max_err_pf < 1e-2, "sensenova_loop CPU vs GPU chunked prefill max_err = {max_err_pf} (cpu={cpu_logits:?}, pf={pf_logits:?})");
+                let max_err_pf = cpu_logits
+                    .iter()
+                    .zip(&pf_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_err_gpu = gpu_logits
+                    .iter()
+                    .zip(&pf_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                crate::say!(
+                    "sensenova_loop prefill vs cpu max_err = {max_err_pf}, prefill vs gpu_decode max_err = {max_err_gpu}"
+                );
+                assert!(
+                    max_err_pf < 1e-2,
+                    "sensenova_loop CPU vs GPU chunked prefill max_err = {max_err_pf} (cpu={cpu_logits:?}, pf={pf_logits:?})"
+                );
             }
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -1614,17 +2698,53 @@ mod tests {
 
     fn make_qwen3(path: &Path, seed_off: usize) {
         let mut kvs = Vec::new();
-        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
-        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        let w_s = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| {
+            w_s(b, k);
+            b.extend(t.to_le_bytes());
+            b.extend(p);
+        };
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| {
+            let mut p = Vec::new();
+            w_s(&mut p, v);
+            w_kv(b, k, 8, &p);
+        };
         s(&mut kvs, "general.architecture", "qwen3");
         w_kv(&mut kvs, "qwen3.block_count", 4, &1u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
-        w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        w_kv(
+            &mut kvs,
+            "qwen3.feed_forward_length",
+            4,
+            &64u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.head_count",
+            4,
+            &1u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.head_count_kv",
+            4,
+            &1u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.key_length",
+            4,
+            &64u32.to_le_bytes(),
+        );
+        w_kv(
+            &mut kvs,
+            "qwen3.attention.layer_norm_rms_epsilon",
+            6,
+            &1e-6f32.to_le_bytes(),
+        );
 
         let mut hdr = Vec::new();
         let mut body = Vec::new();
@@ -1632,16 +2752,24 @@ mod tests {
         let mut add_t = |name: &str, dims: &[u64], scale: f32| {
             w_s(&mut hdr, name);
             hdr.extend((dims.len() as u32).to_le_bytes());
-            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            for &d in dims {
+                hdr.extend(d.to_le_bytes());
+            }
             hdr.extend(0u32.to_le_bytes());
             hdr.extend((body.len() as u64).to_le_bytes());
             let n: usize = dims.iter().product::<u64>() as usize;
             for i in 0..n {
-                let v = if scale == 0.0 { 1.0f32 } else { (((seed * 29 + i * 13 + 3) % 89) as f32 - 44.0) * scale };
+                let v = if scale == 0.0 {
+                    1.0f32
+                } else {
+                    (((seed * 29 + i * 13 + 3) % 89) as f32 - 44.0) * scale
+                };
                 body.extend_from_slice(&v.to_le_bytes());
             }
             seed += 1;
-            while body.len() % 32 != 0 { body.push(0); }
+            while body.len() % 32 != 0 {
+                body.push(0);
+            }
         };
         add_t("token_embd.weight", &[64, 8], 0.02);
         add_t("output_norm.weight", &[64], 0.0);
@@ -1664,7 +2792,9 @@ mod tests {
         gg.extend(8u64.to_le_bytes());
         gg.extend(kvs);
         gg.extend(hdr);
-        while gg.len() % 32 != 0 { gg.push(0); }
+        while gg.len() % 32 != 0 {
+            gg.push(0);
+        }
         gg.extend(body);
         std::fs::write(path, &gg).unwrap();
     }
@@ -1672,28 +2802,58 @@ mod tests {
     #[test]
     fn cpu_projection_modes() {
         use crate::quant::GgmlType::{F16, F32, Q8_0};
-        let path = std::env::temp_dir().join(format!("strata_cpu_projection_{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("strata_cpu_projection_{}.gguf", std::process::id()));
         make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let adapter = tiny_adapter("cpu_projection");
-        let model = Model::load_with_matvec(&g, Some(&g), &[(adapter.display().to_string(), 1.0)], true).unwrap();
+        let model =
+            Model::load_with_matvec(&g, Some(&g), &[(adapter.display().to_string(), 1.0)], true)
+                .unwrap();
         assert!(model.fast_matvec && model.draft_model.as_ref().unwrap().fast_matvec);
         assert_eq!(model.loras.len(), 1);
         assert!(!Model::load(&g).unwrap().fast_matvec);
-        for (ty, cols) in [(F32, 256), (F16, 30), (Q8_0, 96), (Q8_0, 256), (Q8_0, 512), (Q8_0, 768)] {
+        for (ty, cols) in [
+            (F32, 256),
+            (F16, 30),
+            (Q8_0, 96),
+            (Q8_0, 256),
+            (Q8_0, 512),
+            (Q8_0, 768),
+        ] {
             let rows = 8;
             let mut data = vec![0; rows * ty.row_bytes(cols as u64)];
             match ty {
-                Q8_0 => for (i, b) in data.chunks_exact_mut(34).enumerate() {
-                    b[..2].copy_from_slice(&half::f16::from_f32(0.025).to_le_bytes());
-                    for (j, q) in b[2..].iter_mut().enumerate() { *q = ((i * 19 + j * 13) % 89) as u8; }
-                },
-                F16 => for b in data.chunks_exact_mut(2) { b.copy_from_slice(&half::f16::ONE.to_le_bytes()); },
-                F32 => for b in data.chunks_exact_mut(4) { b.copy_from_slice(&1f32.to_le_bytes()); },
+                Q8_0 => {
+                    for (i, b) in data.chunks_exact_mut(34).enumerate() {
+                        b[..2].copy_from_slice(&half::f16::from_f32(0.025).to_le_bytes());
+                        for (j, q) in b[2..].iter_mut().enumerate() {
+                            *q = ((i * 19 + j * 13) % 89) as u8;
+                        }
+                    }
+                }
+                F16 => {
+                    for b in data.chunks_exact_mut(2) {
+                        b.copy_from_slice(&half::f16::ONE.to_le_bytes());
+                    }
+                }
+                F32 => {
+                    for b in data.chunks_exact_mut(4) {
+                        b.copy_from_slice(&1f32.to_le_bytes());
+                    }
+                }
                 _ => unreachable!(),
             }
-            let t = Tensor { ty, cols, rows, data: &data, scale: 0.75 };
-            let x: Vec<f32> = (0..cols).map(|i| ((i * 31 % 193) as f32 - 90.0) / 97.0).collect();
+            let t = Tensor {
+                ty,
+                cols,
+                rows,
+                data: &data,
+                scale: 0.75,
+            };
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 31 % 193) as f32 - 90.0) / 97.0)
+                .collect();
             let cache = OnceCell::new();
             let got = model.mv_cached(&t, &x, &cache);
             let mut reference = vec![0.0; rows];
@@ -1703,7 +2863,9 @@ mod tests {
                 let up = Tensor { scale: 1.25, ..t };
                 assert_eq!(model.mv_cached(&up, &x, &cache), model.mv(&up, &x));
                 let peak = reference.iter().copied().map(f32::abs).fold(0.0, f32::max);
-                for (a, b) in got.iter().zip(&reference) { assert!((a - b).abs() < 0.01 * peak); }
+                for (a, b) in got.iter().zip(&reference) {
+                    assert!((a - b).abs() < 0.01 * peak);
+                }
             } else {
                 assert!(cache.get().is_none());
                 assert_eq!(got, reference);

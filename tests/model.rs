@@ -1,9 +1,16 @@
 mod common;
-use rusting_strata::{gguf::Gguf, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{
+    gguf::Gguf,
+    model::{Model, State},
+    ops,
+    tokenizer::Tokenizer,
+};
 
 #[test]
 fn greedy_continuation_is_sane() {
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -11,9 +18,16 @@ fn greedy_continuation_is_sane() {
     let mut st = State::new(&m.cfg);
     let mut logits = vec![];
     let t0 = std::time::Instant::now();
-    for &t in &ids { logits = m.step(&mut st, t); }
+    for &t in &ids {
+        logits = m.step(&mut st, t);
+    }
     let next = ops::argmax(&logits) as u32;
-    eprintln!("{} tokens in {:?}; next = {next} {:?}", ids.len(), t0.elapsed(), tok.decode(&[next]).unwrap());
+    eprintln!(
+        "{} tokens in {:?}; next = {next} {:?}",
+        ids.len(),
+        t0.elapsed(),
+        tok.decode(&[next]).unwrap()
+    );
     assert_eq!(tok.decode(&[next]).unwrap().trim(), "Paris");
 }
 
@@ -23,7 +37,9 @@ fn greedy_continuation_is_sane() {
 #[ignore]
 fn mtp_draft_acceptance() {
     use rusting_strata::model::Mtp;
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -32,14 +48,26 @@ fn mtp_draft_acceptance() {
     let (mut st, mut mtp, mut drafts) = (State::new(&m.cfg), Mtp::default(), vec![]);
     for i in 0..n_prompt + 24 {
         let (logits, x) = m.step_h(&mut st, ids[i]);
-        if i + 1 == ids.len() { ids.push(ops::argmax(&logits) as u32); }
+        if i + 1 == ids.len() {
+            ids.push(ops::argmax(&logits) as u32);
+        }
         drafts.push(ops::argmax(&m.mtp_step(&mut mtp, &x, ids[i + 1]).0) as u32);
     }
     // drafts[p] predicts ids[p + 2]; score generated tokens only.
-    let hits: Vec<bool> = (n_prompt - 2..drafts.len() - 1).map(|p| drafts[p] == ids[p + 2]).collect();
+    let hits: Vec<bool> = (n_prompt - 2..drafts.len() - 1)
+        .map(|p| drafts[p] == ids[p + 2])
+        .collect();
     let n_ok = hits.iter().filter(|&&b| b).count();
-    eprintln!("MTP acceptance {n_ok}/{} on {:?}", hits.len(), tok.decode(&ids[n_prompt..]).unwrap());
-    assert!(n_ok * 10 >= hits.len() * 6, "MTP acceptance {n_ok}/{}", hits.len());
+    eprintln!(
+        "MTP acceptance {n_ok}/{} on {:?}",
+        hits.len(),
+        tok.decode(&ids[n_prompt..]).unwrap()
+    );
+    assert!(
+        n_ok * 10 >= hits.len() * 6,
+        "MTP acceptance {n_ok}/{}",
+        hits.len()
+    );
 }
 
 const QWEN4EXP: &str = "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf";
@@ -49,29 +77,59 @@ const QWEN4EXP: &str = "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0
 #[test]
 fn qwen4exp_ple_rows() {
     let p = std::path::Path::new(QWEN4EXP);
-    if !p.exists() { return }
+    if !p.exists() {
+        return;
+    }
     let g = Gguf::open(p).unwrap();
     let m = Model::load(&g).unwrap();
     let mut st = State::new(&m.cfg);
-    let case = [(11, [-1, -1]), (22, [11, -1]), (33, [22, 11]), (44, [33, 22])];
-    let rows: Vec<u64> = case.iter().flat_map(|&(t, [old, new])| { st.ple_prev = [new, old]; m.ple_rows(&mut st.ple_prev, t) }).collect();
-    assert_eq!(&rows[..16], &[13555483, 24877159, 54278900, 63631058, 98394898, 117447587, 136774765, 157274238,
-        173487882, 192109366, 213364329, 236577563, 258758149, 262164274, 283572184, 312653920]);
-    assert_eq!(&rows[48..], &[12721672, 27113445, 44309803, 60385209, 97021817, 115900810, 134219364, 151977589,
-        161183764, 181257609, 201344488, 221596875, 241635416, 261674107, 281687144, 301751935]);
+    let case = [
+        (11, [-1, -1]),
+        (22, [11, -1]),
+        (33, [22, 11]),
+        (44, [33, 22]),
+    ];
+    let rows: Vec<u64> = case
+        .iter()
+        .flat_map(|&(t, [old, new])| {
+            st.ple_prev = [new, old];
+            m.ple_rows(&mut st.ple_prev, t)
+        })
+        .collect();
+    assert_eq!(
+        &rows[..16],
+        &[
+            13555483, 24877159, 54278900, 63631058, 98394898, 117447587, 136774765, 157274238,
+            173487882, 192109366, 213364329, 236577563, 258758149, 262164274, 283572184, 312653920
+        ]
+    );
+    assert_eq!(
+        &rows[48..],
+        &[
+            12721672, 27113445, 44309803, 60385209, 97021817, 115900810, 134219364, 151977589,
+            161183764, 181257609, 201344488, 221596875, 241635416, 261674107, 281687144, 301751935
+        ]
+    );
 }
 
 #[test]
 fn qwen4exp_greedy_paris() {
     let p = std::path::Path::new(QWEN4EXP);
-    if !p.exists() { return }
+    if !p.exists() {
+        return;
+    }
     let g = Gguf::open(p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut st = State::new(&m.cfg);
     let mut logits = vec![];
-    for t in tok.encode("The capital of France is").unwrap() { logits = m.step(&mut st, t); }
-    assert_eq!(tok.decode(&[ops::argmax(&logits) as u32]).unwrap().trim(), "Paris");
+    for t in tok.encode("The capital of France is").unwrap() {
+        logits = m.step(&mut st, t);
+    }
+    assert_eq!(
+        tok.decode(&[ops::argmax(&logits) as u32]).unwrap().trim(),
+        "Paris"
+    );
 }
 
 /// Flash-Next MTP drafter (companion GGUF, `blk.48`): the draft for position p + 2 against the main model's greedy
@@ -80,8 +138,13 @@ fn qwen4exp_greedy_paris() {
 #[ignore]
 fn qwen4exp_mtp_draft_acceptance() {
     use rusting_strata::model::Mtp;
-    let (p, d) = (std::path::Path::new(QWEN4EXP), std::path::Path::new("/mnt/ollama/qwen4exp/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"));
-    if !p.exists() || !d.exists() { return }
+    let (p, d) = (
+        std::path::Path::new(QWEN4EXP),
+        std::path::Path::new("/mnt/ollama/qwen4exp/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"),
+    );
+    if !p.exists() || !d.exists() {
+        return;
+    }
     let (g, ag) = (Gguf::open(p).unwrap(), Gguf::open(d).unwrap());
     let m = Model::load_with_aux(&g, Some(&ag), &[]).unwrap();
     assert_eq!(m.cfg.n_nextn, 1);
@@ -91,13 +154,25 @@ fn qwen4exp_mtp_draft_acceptance() {
     let (mut st, mut mtp, mut drafts) = (State::new(&m.cfg), Mtp::default(), vec![]);
     for i in 0..n_prompt + 16 {
         let (logits, x) = m.step_h(&mut st, ids[i]);
-        if i + 1 == ids.len() { ids.push(ops::argmax(&logits) as u32); }
+        if i + 1 == ids.len() {
+            ids.push(ops::argmax(&logits) as u32);
+        }
         drafts.push(ops::argmax(&m.mtp_step(&mut mtp, &x, ids[i + 1]).0) as u32);
     }
-    let hits: Vec<bool> = (n_prompt - 2..drafts.len() - 1).map(|p| drafts[p] == ids[p + 2]).collect();
+    let hits: Vec<bool> = (n_prompt - 2..drafts.len() - 1)
+        .map(|p| drafts[p] == ids[p + 2])
+        .collect();
     let n_ok = hits.iter().filter(|&&b| b).count();
-    eprintln!("MTP acceptance {n_ok}/{} on {:?}", hits.len(), tok.decode(&ids[n_prompt..]).unwrap());
-    assert!(n_ok * 10 >= hits.len() * 5, "MTP acceptance {n_ok}/{}", hits.len());
+    eprintln!(
+        "MTP acceptance {n_ok}/{} on {:?}",
+        hits.len(),
+        tok.decode(&ids[n_prompt..]).unwrap()
+    );
+    assert!(
+        n_ok * 10 >= hits.len() * 5,
+        "MTP acceptance {n_ok}/{}",
+        hits.len()
+    );
 }
 
 /// QSA sparse attention with top_k lowered to 8 cells (2 pooled blocks) so a short prompt runs sparse: the
@@ -108,7 +183,9 @@ fn qwen4exp_mtp_draft_acceptance() {
 #[test]
 fn qwen4exp_qsa_matches_llama() {
     let p = std::path::Path::new(QWEN4EXP);
-    if !p.exists() { return }
+    if !p.exists() {
+        return;
+    }
     let g = Gguf::open(p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
@@ -116,17 +193,34 @@ fn qwen4exp_qsa_matches_llama() {
     let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
         Once upon a time, in a small village").unwrap();
     assert_eq!(ids.len(), 29);
-    let want: [(u32, f32); 12] = [(85624, -0.179), (1881, -0.198), (19484, -0.395), (33002, -0.076), (321, -0.602),
-        (264, -0.573), (51924, -0.914), (14367, -0.006), (11, -0.012), (1017, -0.337), (11815, -0.018), (264, -0.31)];
+    let want: [(u32, f32); 12] = [
+        (85624, -0.179),
+        (1881, -0.198),
+        (19484, -0.395),
+        (33002, -0.076),
+        (321, -0.602),
+        (264, -0.573),
+        (51924, -0.914),
+        (14367, -0.006),
+        (11, -0.012),
+        (1017, -0.337),
+        (11815, -0.018),
+        (264, -0.31),
+    ];
     let mut st = State::new(&m.cfg);
     let mut logits = vec![];
-    for &t in &ids { logits = m.step(&mut st, t); }
+    for &t in &ids {
+        logits = m.step(&mut st, t);
+    }
     let mut err = 0f32;
     for (i, &(t, lp)) in want.iter().enumerate() {
         let mx = logits.iter().fold(f32::MIN, |a, &b| a.max(b));
         let lse = mx + logits.iter().map(|&x| (x - mx).exp()).sum::<f32>().ln();
         let got = logits[t as usize] - lse;
-        eprintln!("step {i}: token {t} logprob {got:.3} (llama.cpp {lp}), argmax {}", ops::argmax(&logits));
+        eprintln!(
+            "step {i}: token {t} logprob {got:.3} (llama.cpp {lp}), argmax {}",
+            ops::argmax(&logits)
+        );
         assert!((got - lp).abs() < 0.1, "step {i}: {got} vs {lp}");
         err += (got - lp).abs() / want.len() as f32;
         logits = m.step(&mut st, t);
@@ -140,36 +234,73 @@ fn cpu_range_executor_matches_full_model() {
     use rusting_strata::net::cpu_executor::CpuRangeExecutor;
     use rusting_strata::net::executor::{BoundaryBatch, StageExecutor};
     use rusting_strata::net::protocol::LayerRange;
-    let Some(p) = common::model_path() else { return };
+    let Some(p) = common::model_path() else {
+        return;
+    };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     if m.cfg.hc_n > 0 || m.cfg.mhc_streams > 0 || m.cfg.n_embd_ple > 0 {
-        eprintln!("SKIP: CPU range executor parity test supports normal (non-hc/mhc/PLE) models only");
+        eprintln!(
+            "SKIP: CPU range executor parity test supports normal (non-hc/mhc/PLE) models only"
+        );
         return;
     }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompt = tok.encode("The capital of France is").unwrap();
     let n_layer = m.cfg.n_layer;
     let split = n_layer / 2;
-    let ranges = [LayerRange { start: 0, end: split as u32 }, LayerRange { start: split as u32, end: n_layer as u32 }];
+    let ranges = [
+        LayerRange {
+            start: 0,
+            end: split as u32,
+        },
+        LayerRange {
+            start: split as u32,
+            end: n_layer as u32,
+        },
+    ];
 
     let mut st = State::new(&m.cfg);
     let mut full = Vec::new();
-    for &t in &prompt { full = m.step(&mut st, t); }
+    for &t in &prompt {
+        full = m.step(&mut st, t);
+    }
     let mut full_tokens = vec![ops::argmax(&full) as u32];
-    for _ in 0..7 { full.push(0.0); full = m.step(&mut st, *full_tokens.last().unwrap()); full_tokens.push(ops::argmax(&full) as u32); }
+    for _ in 0..7 {
+        full.push(0.0);
+        full = m.step(&mut st, *full_tokens.last().unwrap());
+        full_tokens.push(ops::argmax(&full) as u32);
+    }
     full_tokens.truncate(8);
 
-    let mut execs: Vec<CpuRangeExecutor<'_>> = ranges.iter().map(|r| CpuRangeExecutor::new(&m, r.clone(), 0).unwrap()).collect();
-    for (i, e) in execs.iter_mut().enumerate() { e.begin_request(1).unwrap(); let _ = i; }
+    let mut execs: Vec<CpuRangeExecutor<'_>> = ranges
+        .iter()
+        .map(|r| CpuRangeExecutor::new(&m, r.clone(), 0).unwrap())
+        .collect();
+    for (i, e) in execs.iter_mut().enumerate() {
+        e.begin_request(1).unwrap();
+        let _ = i;
+    }
     let mut seq = 0u64;
     let mut pos = 0u32;
     let mut got_tokens = Vec::new();
     let feed = prompt.clone();
     for _ in 0..8 {
         // prefill prompt tokens as needed, then decode generated
-        let token = if (pos as usize) < feed.len() { feed[pos as usize] } else { *got_tokens.last().unwrap() };
-        let mut b = BoundaryBatch::hidden(1, seq, 1, pos, m.cfg.n_embd as u32, LayerRange { start: 0, end: 0 }, m.embed(token));
+        let token = if (pos as usize) < feed.len() {
+            feed[pos as usize]
+        } else {
+            *got_tokens.last().unwrap()
+        };
+        let mut b = BoundaryBatch::hidden(
+            1,
+            seq,
+            1,
+            pos,
+            m.cfg.n_embd as u32,
+            LayerRange { start: 0, end: 0 },
+            m.embed(token),
+        );
         seq += 1;
         for e in &mut execs {
             e.import_boundary(&b).unwrap();
@@ -181,7 +312,12 @@ fn cpu_range_executor_matches_full_model() {
         let t = ops::argmax(&b.x) as u32;
         got_tokens.push(t);
         pos += 1;
-        if got_tokens.len() == 8 { break; }
+        if got_tokens.len() == 8 {
+            break;
+        }
     }
-    assert_eq!(got_tokens, full_tokens, "split CPU range execution diverged from full model");
+    assert_eq!(
+        got_tokens, full_tokens,
+        "split CPU range execution diverged from full model"
+    );
 }

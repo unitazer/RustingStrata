@@ -178,8 +178,9 @@ impl ClusterConfig {
 
     pub fn from_str_lenient(s: &str) -> anyhow::Result<Self> {
         let mut cfg = Self::from_json_str(s).or_else(|je| {
-            Self::from_toml_str(s)
-                .map_err(|te| anyhow::anyhow!("config must be valid JSON ({je:#}) or TOML ({te:#})"))
+            Self::from_toml_str(s).map_err(|te| {
+                anyhow::anyhow!("config must be valid JSON ({je:#}) or TOML ({te:#})")
+            })
         })?;
         cfg.normalize_discovery_defaults();
         cfg.validate_lenient().context("invalid network config")?;
@@ -226,7 +227,10 @@ impl ClusterConfig {
             .as_table()
             .ok_or_else(|| anyhow::anyhow!("TOML config must be a table"))?
             .clone();
-        if table.get("nodes").is_some() || table.get("cluster_id").is_some() || table.get("version").is_some() {
+        if table.get("nodes").is_some()
+            || table.get("cluster_id").is_some()
+            || table.get("version").is_some()
+        {
             let mut normalized = toml::Value::Table(table);
             normalize_toml_minimal(&mut normalized)?;
             let cfg: Self = normalized
@@ -267,20 +271,39 @@ impl ClusterConfig {
     }
 
     pub fn validate_lenient(&self) -> anyhow::Result<()> {
-        ensure!(self.version == CONFIG_VERSION, "unsupported config version {}", self.version);
-        ensure!(!self.cluster_id.trim().is_empty(), "cluster_id must not be empty");
-        ensure!(!self.nodes.is_empty(), "cluster must declare at least one node");
+        ensure!(
+            self.version == CONFIG_VERSION,
+            "unsupported config version {}",
+            self.version
+        );
+        ensure!(
+            !self.cluster_id.trim().is_empty(),
+            "cluster_id must not be empty"
+        );
+        ensure!(
+            !self.nodes.is_empty(),
+            "cluster must declare at least one node"
+        );
         let mut node_ids = BTreeSet::new();
         for node in &self.nodes {
             node.validate()
                 .with_context(|| format!("node {}", node.node_id))?;
-            ensure!(node_ids.insert(node.node_id.as_str()), "duplicate node_id {}", node.node_id);
+            ensure!(
+                node_ids.insert(node.node_id.as_str()),
+                "duplicate node_id {}",
+                node.node_id
+            );
         }
         let mut model_ids = BTreeSet::new();
         for model in &self.models {
-            model.validate_lenient()
+            model
+                .validate_lenient()
                 .with_context(|| format!("model {}", model.model_id))?;
-            ensure!(model_ids.insert(model.model_id.as_str()), "duplicate model_id {}", model.model_id);
+            ensure!(
+                model_ids.insert(model.model_id.as_str()),
+                "duplicate model_id {}",
+                model.model_id
+            );
         }
         self.scheduler.validate()?;
         self.transport.validate()?;
@@ -597,7 +620,10 @@ impl Default for ModelSpec {
 
 impl ModelSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(!self.model_id.trim().is_empty(), "model_id must not be empty");
+        ensure!(
+            !self.model_id.trim().is_empty(),
+            "model_id must not be empty"
+        );
         ensure!(!self.arch.trim().is_empty(), "arch must not be empty");
         ensure!(self.n_layer > 0, "n_layer must be > 0");
         ensure!(self.n_embd > 0, "n_embd must be > 0");
@@ -605,7 +631,10 @@ impl ModelSpec {
     }
 
     pub fn validate_lenient(&self) -> anyhow::Result<()> {
-        ensure!(!self.model_id.trim().is_empty(), "model_id must not be empty");
+        ensure!(
+            !self.model_id.trim().is_empty(),
+            "model_id must not be empty"
+        );
         if self.arch != "auto" {
             ensure!(!self.arch.trim().is_empty(), "arch must not be empty");
         }
@@ -615,6 +644,53 @@ impl ModelSpec {
         }
         Ok(())
     }
+}
+
+fn default_balancing_mode() -> BalancingMode {
+    // Safe default: no observation-driven actuation and no apply.
+    BalancingMode::Disabled
+}
+
+fn default_phase_mode() -> PhaseMode {
+    PhaseMode::DecodeOnly
+}
+
+fn default_min_improvement_pct() -> f32 {
+    0.10
+}
+
+fn default_max_move_layers_per_step() -> u32 {
+    1
+}
+
+fn default_hysteresis_pct() -> f32 {
+    0.05
+}
+
+fn default_regression_window() -> u32 {
+    3
+}
+
+fn default_revert_on_regression() -> bool {
+    true
+}
+
+/// Controls whether pipeline balancing observes or applies moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalancingMode {
+    Disabled,
+    Observe,
+    Conservative,
+}
+
+/// Which request phase(s) balancing decisions may consider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseMode {
+    DecodeOnly,
+    PrefillOnly,
+    Separate,
 }
 
 /// Scheduler thresholds and policy knobs.
@@ -647,6 +723,27 @@ pub struct SchedulerConfig {
     pub io_stall_high: f32,
     #[serde(default = "default_mmap_fault_high")]
     pub mmap_fault_high: u64,
+    /// Pipeline balancing actuation mode. Default is Disabled for safety.
+    #[serde(default = "default_balancing_mode")]
+    pub balancing_mode: BalancingMode,
+    /// Which phase(s) balancing should consider for actuation decisions.
+    #[serde(default = "default_phase_mode")]
+    pub phase_mode: PhaseMode,
+    /// Minimum predicted improvement required to apply a move.
+    #[serde(default = "default_min_improvement_pct")]
+    pub min_improvement_pct: f32,
+    /// Maximum contiguous layers to move in a single rebalance step.
+    #[serde(default = "default_max_move_layers_per_step")]
+    pub max_move_layers_per_step: u32,
+    /// Extra improvement required to reverse a recent move.
+    #[serde(default = "default_hysteresis_pct")]
+    pub hysteresis_pct: f32,
+    /// Number of post-move evaluation windows before regression decision.
+    #[serde(default = "default_regression_window")]
+    pub regression_window: u32,
+    /// Whether to revert a move when post-move regression is detected.
+    #[serde(default = "default_revert_on_regression")]
+    pub revert_on_regression: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -662,6 +759,13 @@ impl Default for SchedulerConfig {
             recompute_prefer_ratio: None,
             io_stall_high: default_io_stall_high(),
             mmap_fault_high: default_mmap_fault_high(),
+            balancing_mode: default_balancing_mode(),
+            phase_mode: default_phase_mode(),
+            min_improvement_pct: default_min_improvement_pct(),
+            max_move_layers_per_step: default_max_move_layers_per_step(),
+            hysteresis_pct: default_hysteresis_pct(),
+            regression_window: default_regression_window(),
+            revert_on_regression: default_revert_on_regression(),
         }
     }
 }
@@ -693,6 +797,19 @@ impl SchedulerConfig {
             self.io_stall_high.is_finite() && (0.0..=1.0).contains(&self.io_stall_high),
             "io_stall_high must be finite and in [0,1]"
         );
+        ensure!(
+            self.min_improvement_pct.is_finite() && (0.0..=1.0).contains(&self.min_improvement_pct),
+            "min_improvement_pct must be finite and in [0,1]"
+        );
+        ensure!(
+            self.max_move_layers_per_step > 0,
+            "max_move_layers_per_step must be > 0"
+        );
+        ensure!(
+            self.hysteresis_pct.is_finite() && (0.0..=1.0).contains(&self.hysteresis_pct),
+            "hysteresis_pct must be finite and in [0,1]"
+        );
+        ensure!(self.regression_window > 0, "regression_window must be > 0");
         Ok(())
     }
 }
@@ -772,7 +889,9 @@ fn sanitize_node_id(address: &str, idx: usize) -> String {
 }
 
 fn normalize_toml_minimal(root: &mut toml::Value) -> anyhow::Result<()> {
-    let Some(table) = root.as_table_mut() else { return Ok(()); };
+    let Some(table) = root.as_table_mut() else {
+        return Ok(());
+    };
 
     if let Some(cluster) = table.remove("cluster") {
         if let Some(ct) = cluster.as_table() {
@@ -792,12 +911,18 @@ fn normalize_toml_minimal(root: &mut toml::Value) -> anyhow::Result<()> {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("model");
-                    mt.insert("model_id".to_string(), toml::Value::String(stem.to_string()));
+                    mt.insert(
+                        "model_id".to_string(),
+                        toml::Value::String(stem.to_string()),
+                    );
                 }
             }
-            mt.entry("arch".to_string()).or_insert(toml::Value::String("auto".to_string()));
-            mt.entry("n_layer".to_string()).or_insert(toml::Value::Integer(1));
-            mt.entry("n_embd".to_string()).or_insert(toml::Value::Integer(1));
+            mt.entry("arch".to_string())
+                .or_insert(toml::Value::String("auto".to_string()));
+            mt.entry("n_layer".to_string())
+                .or_insert(toml::Value::Integer(1));
+            mt.entry("n_embd".to_string())
+                .or_insert(toml::Value::Integer(1));
         }
     }
 
@@ -810,24 +935,52 @@ fn normalize_toml_minimal(root: &mut toml::Value) -> anyhow::Result<()> {
                         toml::Value::String(addr) => {
                             let mut nt = toml::map::Map::new();
                             nt.insert("address".to_string(), toml::Value::String(addr.clone()));
-                            nt.insert("node_id".to_string(), toml::Value::String(sanitize_node_id(addr, i)));
-                            if i == 0 && !arr.iter().any(|n| n.as_table().and_then(|t| t.get("role")).and_then(|r| r.as_str()) == Some("head")) {
-                                nt.insert("role".to_string(), toml::Value::String("head".to_string()));
+                            nt.insert(
+                                "node_id".to_string(),
+                                toml::Value::String(sanitize_node_id(addr, i)),
+                            );
+                            if i == 0
+                                && !arr.iter().any(|n| {
+                                    n.as_table()
+                                        .and_then(|t| t.get("role"))
+                                        .and_then(|r| r.as_str())
+                                        == Some("head")
+                                })
+                            {
+                                nt.insert(
+                                    "role".to_string(),
+                                    toml::Value::String("head".to_string()),
+                                );
                             } else {
-                                nt.insert("role".to_string(), toml::Value::String("worker".to_string()));
+                                nt.insert(
+                                    "role".to_string(),
+                                    toml::Value::String("worker".to_string()),
+                                );
                             }
                             out.push(toml::Value::Table(nt));
                         }
                         toml::Value::Table(t) => {
                             let mut nt = t.clone();
-                            let addr = nt.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let addr = nt
+                                .get("address")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             if !nt.contains_key("node_id") {
-                                let id = nt.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                let id = nt
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
                                     .unwrap_or_else(|| sanitize_node_id(&addr, i));
                                 nt.insert("node_id".to_string(), toml::Value::String(id));
                             }
                             if !nt.contains_key("role") {
-                                nt.insert("role".to_string(), toml::Value::String(if i == 0 { "head" } else { "worker" }.to_string()));
+                                nt.insert(
+                                    "role".to_string(),
+                                    toml::Value::String(
+                                        if i == 0 { "head" } else { "worker" }.to_string(),
+                                    ),
+                                );
                             }
                             out.push(toml::Value::Table(nt));
                         }
@@ -848,22 +1001,34 @@ fn normalize_toml_minimal(root: &mut toml::Value) -> anyhow::Result<()> {
                         if let Some(id) = mt.remove("id") {
                             mt.insert("model_id".to_string(), id);
                         } else {
-                            mt.insert("model_id".to_string(), toml::Value::String(format!("model-{i}")));
+                            mt.insert(
+                                "model_id".to_string(),
+                                toml::Value::String(format!("model-{i}")),
+                            );
                         }
                     }
-                    mt.entry("arch".to_string()).or_insert(toml::Value::String("auto".to_string()));
-                    mt.entry("n_layer".to_string()).or_insert(toml::Value::Integer(1));
-                    mt.entry("n_embd".to_string()).or_insert(toml::Value::Integer(1));
+                    mt.entry("arch".to_string())
+                        .or_insert(toml::Value::String("auto".to_string()));
+                    mt.entry("n_layer".to_string())
+                        .or_insert(toml::Value::Integer(1));
+                    mt.entry("n_embd".to_string())
+                        .or_insert(toml::Value::Integer(1));
                 }
             }
         }
     }
 
     if !table.contains_key("scheduler") {
-        table.insert("scheduler".to_string(), toml::Value::Table(toml::map::Map::new()));
+        table.insert(
+            "scheduler".to_string(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
     }
     if !table.contains_key("transport") {
-        table.insert("transport".to_string(), toml::Value::Table(toml::map::Map::new()));
+        table.insert(
+            "transport".to_string(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
     }
 
     Ok(())
@@ -988,6 +1153,76 @@ mod tests {
         cfg.scheduler.memory_pressure_high = 0.90;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("watermarks"), "{err}");
+    }
+
+    #[test]
+    fn scheduler_balancing_defaults_are_safe() {
+        let s = SchedulerConfig::default();
+        assert_eq!(s.balancing_mode, BalancingMode::Disabled);
+        assert_eq!(s.phase_mode, PhaseMode::DecodeOnly);
+        assert!((s.min_improvement_pct - 0.10).abs() < 1e-6);
+        assert_eq!(s.max_move_layers_per_step, 1);
+        assert!((s.hysteresis_pct - 0.05).abs() < 1e-6);
+        assert_eq!(s.regression_window, 3);
+        assert!(s.revert_on_regression);
+        s.validate().expect("default scheduler validates");
+    }
+
+    #[test]
+    fn scheduler_balancing_fields_serde_default() {
+        let json = r#"{
+            "interval_ms": 1000,
+            "rebalance_cooldown_ms": 5000,
+            "memory_pressure_high": 0.9,
+            "memory_pressure_low": 0.75,
+            "rtt_jitter_high_us": 50000,
+            "loss_high_ppm": 10000,
+            "allow_decode_step_rebalance": false,
+            "io_stall_high": 0.2,
+            "mmap_fault_high": 256
+        }"#;
+        let s: SchedulerConfig = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(s.balancing_mode, BalancingMode::Disabled);
+        assert_eq!(s.phase_mode, PhaseMode::DecodeOnly);
+        assert_eq!(s.max_move_layers_per_step, 1);
+        assert_eq!(s.regression_window, 3);
+        s.validate().expect("deserialized scheduler validates");
+    }
+
+    #[test]
+    fn scheduler_balancing_validation_rejects_bad_values() {
+        let mut s = SchedulerConfig::default();
+        s.min_improvement_pct = 1.5;
+        assert!(
+            s.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("min_improvement_pct")
+        );
+        s = SchedulerConfig::default();
+        s.max_move_layers_per_step = 0;
+        assert!(
+            s.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_move_layers_per_step")
+        );
+        s = SchedulerConfig::default();
+        s.hysteresis_pct = -0.1;
+        assert!(
+            s.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("hysteresis_pct")
+        );
+        s = SchedulerConfig::default();
+        s.regression_window = 0;
+        assert!(
+            s.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("regression_window")
+        );
     }
 
     #[test]

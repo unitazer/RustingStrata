@@ -52,51 +52,91 @@ pub struct RaonConfig {
 impl RaonConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Self> {
         let k = |s: &str| format!("{ARCH}.{s}");
-        let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
+        let u = |s: &str| -> anyhow::Result<usize> {
+            Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize)
+        };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
         let arr_u = |s: &str| -> anyhow::Result<Vec<u64>> {
-            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().with_context(|| k(s))).collect()
+            g.get(&k(s))?
+                .as_arr()
+                .with_context(|| k(s))?
+                .iter()
+                .map(|v| v.as_u64().with_context(|| k(s)))
+                .collect()
         };
 
         let n_layer = u("block_count")?;
         let n_embd = u("embedding_length")?;
         let n_head = u("attention.head_count")?;
         let head_count_kv = arr_u("attention.head_count_kv")?;
-        ensure!(head_count_kv.len() == n_layer, "raon1.attention.head_count_kv len {} != {n_layer}", head_count_kv.len());
+        ensure!(
+            head_count_kv.len() == n_layer,
+            "raon1.attention.head_count_kv len {} != {n_layer}",
+            head_count_kv.len()
+        );
         let mut is_rda = Vec::with_capacity(n_layer);
         let mut n_rda = 0usize;
         for (i, &kv) in head_count_kv.iter().enumerate() {
-            ensure!(kv == 0 || kv == 1, "raon1 layer {i} head_count_kv must be 0 (RDA) or 1 (MLA), got {kv}");
+            ensure!(
+                kv == 0 || kv == 1,
+                "raon1 layer {i} head_count_kv must be 0 (RDA) or 1 (MLA), got {kv}"
+            );
             is_rda.push(kv == 0);
-            if kv == 0 { n_rda += 1; }
+            if kv == 0 {
+                n_rda += 1;
+            }
         }
-        ensure!(n_rda > 0 && n_rda < n_layer, "raon1 requires both RDA and MLA layers (got {n_rda}/{n_layer} RDA)");
+        ensure!(
+            n_rda > 0 && n_rda < n_layer,
+            "raon1 requires both RDA and MLA layers (got {n_rda}/{n_layer} RDA)"
+        );
 
         let d_conv = u("ssm.conv_kernel")?;
         ensure!(d_conv == 4, "raon1 ssm.conv_kernel must be 4, got {d_conv}");
         let dt_rank = u("ssm.time_step_rank")?;
         let rda_hd = u("kda.head_dim")?;
-        ensure!(matches!(rda_hd, 16 | 32 | 64 | 128), "unsupported raon1 kda.head_dim {rda_hd}");
-        let gate_lower_bound = g.meta.get(&k("kda.gate_lower_bound")).and_then(Value::as_f32).filter(|v| v.is_finite());
+        ensure!(
+            matches!(rda_hd, 16 | 32 | 64 | 128),
+            "unsupported raon1 kda.head_dim {rda_hd}"
+        );
+        let gate_lower_bound = g
+            .meta
+            .get(&k("kda.gate_lower_bound"))
+            .and_then(Value::as_f32)
+            .filter(|v| v.is_finite());
 
         let q_lora_rank = u("attention.q_lora_rank")?;
         let kv_lora_rank = u("attention.kv_lora_rank")?;
         let qk_rope_hd = u("rope.dimension_count")?;
         let mla_key_len = u("attention.key_length_mla")?;
         let mla_val_len = u("attention.value_length_mla")?;
-        ensure!(mla_key_len > qk_rope_hd, "raon1 MLA key_len {mla_key_len} <= rope dim {qk_rope_hd}");
+        ensure!(
+            mla_key_len > qk_rope_hd,
+            "raon1 MLA key_len {mla_key_len} <= rope dim {qk_rope_hd}"
+        );
 
         let hc = u("hyper_connection.count")?;
-        ensure!((2..=8).contains(&hc), "raon1 hyper_connection.count {hc} not in 2..=8");
+        ensure!(
+            (2..=8).contains(&hc),
+            "raon1 hyper_connection.count {hc} not in 2..=8"
+        );
         let n_dense = u("leading_dense_block_count")?;
-        ensure!(n_dense <= n_layer, "raon1 leading_dense_block_count {n_dense} > {n_layer}");
+        ensure!(
+            n_dense <= n_layer,
+            "raon1 leading_dense_block_count {n_dense} > {n_layer}"
+        );
         let exp_norm = match g.get(&k("expert_weights_norm"))? {
             Value::Bool(b) => *b,
             v => v.as_u64().with_context(|| k("expert_weights_norm"))? != 0,
         };
         let n_ff_exp = match g.get(&k("expert_feed_forward_length"))? {
-            Value::Arr(a) => a.first().and_then(Value::as_u64).context("empty expert_feed_forward_length")? as usize,
-            v => v.as_u64().with_context(|| k("expert_feed_forward_length"))? as usize,
+            Value::Arr(a) => a
+                .first()
+                .and_then(Value::as_u64)
+                .context("empty expert_feed_forward_length")? as usize,
+            v => v
+                .as_u64()
+                .with_context(|| k("expert_feed_forward_length"))? as usize,
         };
 
         let mut effort_names = Vec::new();
@@ -104,34 +144,68 @@ impl RaonConfig {
         let mut effort_default = None;
         let mut effort_layers = vec![false; n_layer];
         if let Some(alpha_v) = g.meta.get(&k("reasoning_effort.alpha")) {
-            effort_alpha = alpha_v.as_arr().context("reasoning_effort.alpha")?.iter()
+            effort_alpha = alpha_v
+                .as_arr()
+                .context("reasoning_effort.alpha")?
+                .iter()
                 .map(|v| v.as_f32().context("reasoning_effort.alpha entry"))
                 .collect::<anyhow::Result<_>>()?;
             effort_names = if let Some(nv) = g.meta.get(&k("reasoning_effort.names")) {
-                nv.as_arr().context("reasoning_effort.names")?.iter()
-                    .map(|v| v.as_str().map(str::to_string).context("reasoning_effort.names entry"))
+                nv.as_arr()
+                    .context("reasoning_effort.names")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .context("reasoning_effort.names entry")
+                    })
                     .collect::<anyhow::Result<_>>()?
             } else {
                 vec!["low".into(), "medium".into(), "high".into()]
             };
-            ensure!(effort_names.len() == effort_alpha.len() && !effort_alpha.is_empty(), "raon1 reasoning_effort mismatch");
-            if let Some(dv) = g.meta.get(&k("reasoning_effort.default")).and_then(Value::as_str) {
+            ensure!(
+                effort_names.len() == effort_alpha.len() && !effort_alpha.is_empty(),
+                "raon1 reasoning_effort mismatch"
+            );
+            if let Some(dv) = g
+                .meta
+                .get(&k("reasoning_effort.default"))
+                .and_then(Value::as_str)
+            {
                 effort_default = effort_names.iter().position(|s| s == dv);
             }
             for il in arr_u("reasoning_effort.layers")? {
                 let il = il as usize;
-                ensure!(il >= n_dense && il < n_layer, "raon1 reasoning_effort layer {il} out of MoE range");
+                ensure!(
+                    il >= n_dense && il < n_layer,
+                    "raon1 reasoning_effort layer {il} out of MoE range"
+                );
                 effort_layers[il] = true;
             }
         }
 
         let (n_expert, n_used) = (u("expert_count")?, u("expert_used_count")?);
-        ensure!(n_embd > 0 && n_head > 0 && dt_rank > 0 && q_lora_rank > 0 && kv_lora_rank > 0, "raon1 has a zero dimension");
-        ensure!(n_dense == n_layer || (1..=n_expert).contains(&n_used), "raon1 expert_used_count {n_used} not in 1..={n_expert}");
-        let n_vocab = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?.dims[1] as usize;
+        ensure!(
+            n_embd > 0 && n_head > 0 && dt_rank > 0 && q_lora_rank > 0 && kv_lora_rank > 0,
+            "raon1 has a zero dimension"
+        );
+        ensure!(
+            n_dense == n_layer || (1..=n_expert).contains(&n_used),
+            "raon1 expert_used_count {n_used} not in 1..={n_expert}"
+        );
+        let n_vocab = g
+            .tensors
+            .get("token_embd.weight")
+            .context("missing token_embd.weight")?
+            .dims[1] as usize;
         Ok(RaonConfig {
             n_layer,
-            n_ctx: crate::ctx_limit(g.meta.get(&k("context_length")).and_then(Value::as_u64).map_or(32768, |v| v as usize)),
+            n_ctx: crate::ctx_limit(
+                g.meta
+                    .get(&k("context_length"))
+                    .and_then(Value::as_u64)
+                    .map_or(32768, |v| v as usize),
+            ),
             n_embd,
             n_vocab,
             n_head,

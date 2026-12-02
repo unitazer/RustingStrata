@@ -44,9 +44,16 @@ struct MarkovW2Gpu {
 
 enum MarkovHead {
     /// Legacy Unsloth DSpark: projects `latent` (`[rank]`) to hidden space (`[n_embd]`), adds `h_row`, then runs target LM head.
-    HiddenOut { weight: Mat<'static>, bias: Vec<f32> },
+    HiddenOut {
+        weight: Mat<'static>,
+        bias: Vec<f32>,
+    },
     /// Mainline llama.cpp DSpark: adds low-rank logit delta `markov_w2 @ latent + bias` onto batched target LM head logits.
-    Logits { w2: Mat<'static>, bias: Vec<f32>, gpu: std::sync::OnceLock<Option<MarkovW2Gpu>> },
+    Logits {
+        w2: Mat<'static>,
+        bias: Vec<f32>,
+        gpu: std::sync::OnceLock<Option<MarkovW2Gpu>>,
+    },
 }
 
 pub struct DsparkDrafter {
@@ -81,15 +88,28 @@ pub struct DsparkDrafter {
 }
 
 fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
-    let t = g.tensors.get(name).with_context(|| format!("dspark: missing tensor {name}"))?;
+    let t = g
+        .tensors
+        .get(name)
+        .with_context(|| format!("dspark: missing tensor {name}"))?;
     let rows = t.dims[1..].iter().product::<u64>() as usize;
-    Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows, cols: t.dims[0] as usize, cpu: true, gpu: None, scale: 1.0 })
+    Ok(Mat {
+        data: g.bytes(t),
+        ty: GgmlType::from_u32(t.ty)?,
+        rows,
+        cols: t.dims[0] as usize,
+        cpu: true,
+        gpu: None,
+        scale: 1.0,
+    })
 }
 
 fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let m = host_mat(g, name)?;
     let mut v = vec![0f32; m.rows * m.cols];
-    for (r, row) in v.chunks_exact_mut(m.cols).enumerate() { m.row_into(r, row); }
+    for (r, row) in v.chunks_exact_mut(m.cols).enumerate() {
+        m.row_into(r, row);
+    }
     Ok(v)
 }
 
@@ -100,8 +120,14 @@ impl DsparkDrafter {
         // as the struct and is dropped after all `Mat<'static>` slices that point into it.
         let g_ref: &'static Gguf = unsafe { &*(&*g as *const Gguf) };
         let arch = g_ref.get("general.architecture")?.as_str().unwrap_or("");
-        ensure!(arch == "dflash", "{}: expected architecture 'dflash', got '{arch}'", path.display());
-        let u = |k: &str| -> Result<usize> { Ok(g_ref.get(k)?.as_u64().with_context(|| k.to_string())? as usize) };
+        ensure!(
+            arch == "dflash",
+            "{}: expected architecture 'dflash', got '{arch}'",
+            path.display()
+        );
+        let u = |k: &str| -> Result<usize> {
+            Ok(g_ref.get(k)?.as_u64().with_context(|| k.to_string())? as usize)
+        };
         let f = |k: &str| -> Result<f32> { g_ref.get(k)?.as_f32().with_context(|| k.to_string()) };
 
         let n_layer = u("dflash.block_count")?;
@@ -124,9 +150,20 @@ impl DsparkDrafter {
                 other => other.as_u64().unwrap_or(0) != 0,
             })
             .collect();
-        ensure!(swa.len() == n_layer, "dspark: sliding_window_pattern len {} != {n_layer}", swa.len());
-        let tl_arr = g_ref.get("dflash.target_layers")?.as_arr().context("dflash.target_layers")?;
-        ensure!(tl_arr.len() == 4, "dspark: expected 4 target_layers, got {}", tl_arr.len());
+        ensure!(
+            swa.len() == n_layer,
+            "dspark: sliding_window_pattern len {} != {n_layer}",
+            swa.len()
+        );
+        let tl_arr = g_ref
+            .get("dflash.target_layers")?
+            .as_arr()
+            .context("dflash.target_layers")?;
+        ensure!(
+            tl_arr.len() == 4,
+            "dspark: expected 4 target_layers, got {}",
+            tl_arr.len()
+        );
         let mut target_layers = [0usize; 4];
         for (i, v) in tl_arr.iter().enumerate() {
             target_layers[i] = v.as_u64().context("dflash.target_layers entry")? as usize;
@@ -136,17 +173,30 @@ impl DsparkDrafter {
         let rank = markov_w1.cols;
         let fuse = if g_ref.tensors.contains_key("dspark_fuse.weight") {
             let f = f32s(g_ref, "dspark_fuse.weight")?;
-            ensure!(f.len() == 4 * (n_layer + 1), "dspark_fuse.weight len {} != {}", f.len(), 4 * (n_layer + 1));
+            ensure!(
+                f.len() == 4 * (n_layer + 1),
+                "dspark_fuse.weight len {} != {}",
+                f.len(),
+                4 * (n_layer + 1)
+            );
             f
         } else {
             let mut f = Vec::with_capacity(4 * (n_layer + 1));
             for il in 0..n_layer {
                 let row = f32s(g_ref, &format!("blk.{il}.ctx_mix.weight"))?;
-                ensure!(row.len() == 4, "blk.{il}.ctx_mix.weight len {} != 4", row.len());
+                ensure!(
+                    row.len() == 4,
+                    "blk.{il}.ctx_mix.weight len {} != 4",
+                    row.len()
+                );
                 f.extend_from_slice(&row);
             }
             let row = f32s(g_ref, "markov_ctx_mix.weight")?;
-            ensure!(row.len() == 4, "markov_ctx_mix.weight len {} != 4", row.len());
+            ensure!(
+                row.len() == 4,
+                "markov_ctx_mix.weight len {} != 4",
+                row.len()
+            );
             f.extend_from_slice(&row);
             f
         };
@@ -161,15 +211,35 @@ impl DsparkDrafter {
             None
         };
         let mask_embd = f32s(g_ref, "mask_embd.weight")?;
-        ensure!(mask_embd.len() >= n_embd && mask_embd.len() % n_embd == 0, "dspark: mask_embd.weight len {} is not rows of {n_embd}", mask_embd.len());
+        ensure!(
+            mask_embd.len() >= n_embd && mask_embd.len() % n_embd == 0,
+            "dspark: mask_embd.weight len {} is not rows of {n_embd}",
+            mask_embd.len()
+        );
         let output_norm = f32s(g_ref, "output_norm.weight")?;
         let joint_proj = host_mat(g_ref, "joint_proj.weight")?;
         let joint_proj_b = f32s(g_ref, "joint_proj.bias")?;
         let markov_head = if g_ref.tensors.contains_key("markov_w2.weight") {
-            let (w2, bias) = (host_mat(g_ref, "markov_w2.weight")?, f32s(g_ref, "markov_w2.bias")?);
-            ensure!(w2.cols == rank, "dspark: markov_w2.weight has {} columns, markov_w1 gives rank {rank}", w2.cols);
-            ensure!(bias.len() == w2.rows, "dspark: markov_w2.bias len {} != {} rows of markov_w2.weight", bias.len(), w2.rows);
-            MarkovHead::Logits { w2, bias, gpu: std::sync::OnceLock::new() }
+            let (w2, bias) = (
+                host_mat(g_ref, "markov_w2.weight")?,
+                f32s(g_ref, "markov_w2.bias")?,
+            );
+            ensure!(
+                w2.cols == rank,
+                "dspark: markov_w2.weight has {} columns, markov_w1 gives rank {rank}",
+                w2.cols
+            );
+            ensure!(
+                bias.len() == w2.rows,
+                "dspark: markov_w2.bias len {} != {} rows of markov_w2.weight",
+                bias.len(),
+                w2.rows
+            );
+            MarkovHead::Logits {
+                w2,
+                bias,
+                gpu: std::sync::OnceLock::new(),
+            }
         } else {
             MarkovHead::HiddenOut {
                 weight: host_mat(g_ref, "dspark_hidden_out.weight")?,
@@ -256,7 +326,14 @@ impl DsparkDrafter {
 
     /// Mix the 4 target layer features (`[4][nt][n_embd]`) for `keep` tokens (`0..keep`) using row `row` of `dspark_fuse`
     /// and RMS-normalize each token with `norm_w`.
-    fn mix_features(&self, keep: usize, nt: usize, target_feats: &[f32], row: usize, norm_w: &[f32]) -> Vec<f32> {
+    fn mix_features(
+        &self,
+        keep: usize,
+        nt: usize,
+        target_feats: &[f32],
+        row: usize,
+        norm_w: &[f32],
+    ) -> Vec<f32> {
         let n = self.n_embd;
         let mut w = self.fuse[row * 4..(row + 1) * 4].to_vec();
         crate::ops::softmax(&mut w);
@@ -266,7 +343,9 @@ impl DsparkDrafter {
             for k in 0..4 {
                 let wk = w[k];
                 let src = &target_feats[(k * nt + t) * n..(k * nt + t + 1) * n];
-                for (m, &s) in mixed.iter_mut().zip(src) { *m += wk * s; }
+                for (m, &s) in mixed.iter_mut().zip(src) {
+                    *m += wk * s;
+                }
             }
             rms_norm_w(&mixed, norm_w, self.eps, dst);
         });
@@ -276,9 +355,20 @@ impl DsparkDrafter {
     /// Inject the first `keep` tokens (`pos0 .. pos0 + keep`) of a target batch (`nt` tokens, `target_feats` `[4][nt][n_embd]`)
     /// into the DSpark KV cache and `committed_context`.
     pub fn inject_subset(&mut self, pos0: usize, keep: usize, nt: usize, target_feats: &[f32]) {
-        if keep == 0 { return; }
-        let (n, kw, hd, nkv) = (self.n_embd, self.n_head_kv * self.head_dim, self.head_dim, self.n_head_kv);
-        assert_eq!(target_feats.len(), 4 * nt * n, "dspark: invalid target_feats size");
+        if keep == 0 {
+            return;
+        }
+        let (n, kw, hd, nkv) = (
+            self.n_embd,
+            self.n_head_kv * self.head_dim,
+            self.head_dim,
+            self.n_head_kv,
+        );
+        assert_eq!(
+            target_feats.len(),
+            4 * nt * n,
+            "dspark: invalid target_feats size"
+        );
         self.truncate(pos0);
         for il in 0..self.n_layer {
             let ctx = self.mix_features(keep, nt, target_feats, il, &self.layers[il].dflare_norm);
@@ -309,12 +399,25 @@ impl DsparkDrafter {
 
     /// Draft up to `max_draft` (`<= 7`) tokens starting after `anchor_tok` (which will sit at `pos0`).
     /// Uses `committed_context[pos0 - 1]` and the committed KV cache `[0..pos0]`.
-    pub fn draft(&self, target: &mut Inkling2Model, anchor_tok: u32, pos0: usize, max_draft: usize) -> Vec<u32> {
+    pub fn draft(
+        &self,
+        target: &mut Inkling2Model,
+        anchor_tok: u32,
+        pos0: usize,
+        max_draft: usize,
+    ) -> Vec<u32> {
         let count = max_draft.min(self.block_size.saturating_sub(1));
         if count == 0 || pos0 == 0 || pos0 > self.kv_len {
             return Vec::new();
         }
-        let (bs, n, nh, nkv, hd, nf) = (self.block_size, self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.n_ff);
+        let (bs, n, nh, nkv, hd, nf) = (
+            self.block_size,
+            self.n_embd,
+            self.n_head,
+            self.n_head_kv,
+            self.head_dim,
+            self.n_ff,
+        );
         let (qd, kw, group) = (nh * hd, nkv * hd, nh / nkv);
         let scale = 1.0 / (hd as f32).sqrt();
 
@@ -329,7 +432,11 @@ impl DsparkDrafter {
         }
         let per_pos_mask = self.mask_embd.len() >= (bs - 1) * n;
         for i in 1..bs {
-            let src = if per_pos_mask { &self.mask_embd[(i - 1) * n..i * n] } else { &self.mask_embd[..n] };
+            let src = if per_pos_mask {
+                &self.mask_embd[(i - 1) * n..i * n]
+            } else {
+                &self.mask_embd[..n]
+            };
             inp[i * n..(i + 1) * n].copy_from_slice(src);
         }
 
@@ -338,7 +445,12 @@ impl DsparkDrafter {
         for il in 0..self.n_layer {
             let l = &self.layers[il];
             for i in 0..bs {
-                rms_norm_w(&inp[i * n..(i + 1) * n], &l.attn_norm, self.eps, &mut h[i * n..(i + 1) * n]);
+                rms_norm_w(
+                    &inp[i * n..(i + 1) * n],
+                    &l.attn_norm,
+                    self.eps,
+                    &mut h[i * n..(i + 1) * n],
+                );
             }
             let qkv = matvec_rows_sets(&[(l.wq, 0), (l.wk, 0), (l.wv, 0)], &h, bs);
             let (q_slice, kv_slice) = qkv.split_at(bs * qd);
@@ -368,7 +480,11 @@ impl DsparkDrafter {
             });
 
             // Non-causal attention: every query in 0..bs sees committed KV in `[first..pos0]` plus all `0..bs` block keys.
-            let first = if l.swa { pos0.saturating_sub(self.n_swa) } else { 0 };
+            let first = if l.swa {
+                pos0.saturating_sub(self.n_swa)
+            } else {
+                0
+            };
             let n_ctx = pos0 - first;
             let n_tot = n_ctx + bs;
             let kc = &self.k_cache[il][first * kw..pos0 * kw];
@@ -391,34 +507,54 @@ impl DsparkDrafter {
                 for s in 0..n_ctx {
                     let v_vec = &vc[s * kw + kh * hd..s * kw + (kh + 1) * hd];
                     let w = scores[s];
-                    for (a, &b) in oh.iter_mut().zip(v_vec) { *a += w * b; }
+                    for (a, &b) in oh.iter_mut().zip(v_vec) {
+                        *a += w * b;
+                    }
                 }
                 for s in 0..bs {
                     let v_vec = &v_blk[s * kw + kh * hd..s * kw + (kh + 1) * hd];
                     let w = scores[n_ctx + s];
-                    for (a, &b) in oh.iter_mut().zip(v_vec) { *a += w * b; }
+                    for (a, &b) in oh.iter_mut().zip(v_vec) {
+                        *a += w * b;
+                    }
                 }
             });
 
             let attn_rows: Vec<&[f32]> = attn.chunks_exact(qd).collect();
             let attn_out = matvec_rows(&l.wo, &attn_rows);
-            for (a, &b) in inp.iter_mut().zip(&attn_out) { *a += b; }
+            for (a, &b) in inp.iter_mut().zip(&attn_out) {
+                *a += b;
+            }
 
             for i in 0..bs {
-                rms_norm_w(&inp[i * n..(i + 1) * n], &l.ffn_norm, self.eps, &mut h[i * n..(i + 1) * n]);
+                rms_norm_w(
+                    &inp[i * n..(i + 1) * n],
+                    &l.ffn_norm,
+                    self.eps,
+                    &mut h[i * n..(i + 1) * n],
+                );
             }
             let gu = matvec_rows_sets(&[(l.ffn_gate, 0), (l.ffn_up, 0)], &h, bs);
             let (gate_s, up_s) = gu.split_at(bs * nf);
             let mut act = gate_s.to_vec();
-            act.par_iter_mut().zip(up_s).for_each(|(g, &u)| *g = crate::ops::silu(*g) * u);
+            act.par_iter_mut()
+                .zip(up_s)
+                .for_each(|(g, &u)| *g = crate::ops::silu(*g) * u);
             let act_rows: Vec<&[f32]> = act.chunks_exact(nf).collect();
             let down = matvec_rows(&l.ffn_down, &act_rows);
-            for (a, &b) in inp.iter_mut().zip(&down) { *a += b; }
+            for (a, &b) in inp.iter_mut().zip(&down) {
+                *a += b;
+            }
         }
 
         let mut hidden = vec![0.0f32; bs * n];
         for i in 0..bs {
-            rms_norm_w(&inp[i * n..(i + 1) * n], &self.output_norm, self.eps, &mut hidden[i * n..(i + 1) * n]);
+            rms_norm_w(
+                &inp[i * n..(i + 1) * n],
+                &self.output_norm,
+                self.eps,
+                &mut hidden[i * n..(i + 1) * n],
+            );
         }
 
         // 3. Chained Markov RNN Head across draft positions `1..=count`.
@@ -445,7 +581,9 @@ impl DsparkDrafter {
             joint_in[r..2 * r].copy_from_slice(prev_embd);
             joint_in[2 * r..2 * r + n].copy_from_slice(h_row);
             self.joint_proj.matvec(joint_in, joint);
-            for (v, &b) in joint.iter_mut().zip(&self.joint_proj_b) { *v += b; }
+            for (v, &b) in joint.iter_mut().zip(&self.joint_proj_b) {
+                *v += b;
+            }
             for k in 0..r {
                 let gate = crate::ops::sigmoid(joint[k]);
                 let cand = joint[r + k].tanh();
@@ -459,7 +597,15 @@ impl DsparkDrafter {
                 let mut corr = vec![0.0f32; n];
                 for step in 0..count {
                     let h_row = &hidden[(step + 1) * n..(step + 2) * n];
-                    markov_step(prev, h_row, &mut state, &mut prev_embd, &mut joint_in, &mut joint, &mut latent);
+                    markov_step(
+                        prev,
+                        h_row,
+                        &mut state,
+                        &mut prev_embd,
+                        &mut joint_in,
+                        &mut joint,
+                        &mut latent,
+                    );
                     weight.matvec(&latent, &mut corr);
                     for ((c, &b), &h_v) in corr.iter_mut().zip(bias).zip(h_row) {
                         *c = *c + b + h_v;
@@ -476,16 +622,21 @@ impl DsparkDrafter {
                     let dm = crate::deepseek::mat::dev::get()?;
                     let d = dm.lock().ok()?;
                     let be = &*d.parts[0].be;
-                    let w2_gpu = be.upload(&crate::weights::Tensor {
-                        ty: w2.ty,
-                        rows: w2.rows,
-                        cols: w2.cols,
-                        data: w2.data,
-                        scale: w2.scale,
-                    }).ok()?;
+                    let w2_gpu = be
+                        .upload(&crate::weights::Tensor {
+                            ty: w2.ty,
+                            rows: w2.rows,
+                            cols: w2.cols,
+                            data: w2.data,
+                            scale: w2.scale,
+                        })
+                        .ok()?;
                     let bias_buf = be.alloc(bias.len() * 4).ok()?;
                     be.put(bias, &bias_buf, 0).ok()?;
-                    Some(MarkovW2Gpu { w2: w2_gpu, bias: bias_buf })
+                    Some(MarkovW2Gpu {
+                        w2: w2_gpu,
+                        bias: bias_buf,
+                    })
                 });
                 let mut use_gpu = gpu_w2.is_some()
                     && target.lm_head_batch_gpu(&hidden[n..(1 + count) * n], count);
@@ -496,18 +647,36 @@ impl DsparkDrafter {
 
                 for step in 0..count {
                     let h_row = &hidden[(step + 1) * n..(step + 2) * n];
-                    markov_step(prev, h_row, &mut state, &mut prev_embd, &mut joint_in, &mut joint, &mut latent);
+                    markov_step(
+                        prev,
+                        h_row,
+                        &mut state,
+                        &mut prev_embd,
+                        &mut joint_in,
+                        &mut joint,
+                        &mut latent,
+                    );
                     if use_gpu {
                         let g = gpu_w2.as_ref().unwrap();
-                        if let Some(id) = target.markov_w2_argmax_gpu(&g.w2, g.bias.addr(), bias.len(), &latent, step) {
+                        if let Some(id) = target.markov_w2_argmax_gpu(
+                            &g.w2,
+                            g.bias.addr(),
+                            bias.len(),
+                            &latent,
+                            step,
+                        ) {
                             prev = id;
                             drafts.push(prev);
                             continue;
                         }
                         use_gpu = false;
                     }
-                    let base_all = cpu_base.get_or_insert_with(|| target.lm_head_batch_cpu(&hidden[n..(1 + count) * n], count));
-                    if delta.is_empty() { delta.resize(w2.rows, 0.0); }
+                    let base_all = cpu_base.get_or_insert_with(|| {
+                        target.lm_head_batch_cpu(&hidden[n..(1 + count) * n], count)
+                    });
+                    if delta.is_empty() {
+                        delta.resize(w2.rows, 0.0);
+                    }
                     w2.matvec(&latent, &mut delta);
                     let base = &base_all[step * n_vocab..(step + 1) * n_vocab];
                     let (mut best_i, mut best_v) = (0usize, f32::NEG_INFINITY);

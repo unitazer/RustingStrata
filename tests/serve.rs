@@ -1,5 +1,8 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
-use rusting_strata::serve::{Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use rusting_strata::serve::{
+    Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models,
+    read_request,
+};
 
 /// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
 /// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
@@ -8,14 +11,23 @@ fn prompts_match_llama_cpp() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
     // Json keeps key order, which the prompt depends on (serde_json's map sorts keys).
-    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else {
+        panic!()
+    };
     for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next"] {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
-                Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }
+                Some(w) => {
+                    let q = q.unwrap();
+                    assert_eq!(
+                        tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true),
+                        w,
+                        "{name} {case}"
+                    )
+                }
                 None => assert!(q.is_err(), "{name} {case} should be rejected"),
             }
         }
@@ -27,9 +39,17 @@ fn json_keeps_key_order_and_scales() {
     let j: Json = serde_json::from_str(r#"{"b": 1, "a": 2, "b": 3}"#).unwrap();
     assert_eq!(j.dump(), r#"{"b": 3, "a": 2}"#);
     // 200k distinct keys: quadratic duplicate checks would take minutes.
-    let big = format!("{{{}}}", (0..200_000).map(|i| format!("\"k{i}\":0")).collect::<Vec<_>>().join(","));
+    let big = format!(
+        "{{{}}}",
+        (0..200_000)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let t = std::time::Instant::now();
-    let Json::Obj(o) = serde_json::from_str(&big).unwrap() else { panic!() };
+    let Json::Obj(o) = serde_json::from_str(&big).unwrap() else {
+        panic!()
+    };
     assert_eq!(o.len(), 200_000);
     assert!(t.elapsed().as_secs() < 5);
 }
@@ -37,7 +57,11 @@ fn json_keeps_key_order_and_scales() {
 #[test]
 fn detects_template_family() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
-    let t = |f: &str| Template::detect(Some(&std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap()));
+    let t = |f: &str| {
+        Template::detect(Some(
+            &std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap(),
+        ))
+    };
     assert_eq!(t("qwen36"), Template::Xml);
     assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true });
     assert_eq!(t("qwen3next"), Template::Json { reasoning: false });
@@ -50,21 +74,55 @@ fn parses_tool_calls() {
     let xml = "Checking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n\
         <parameter=code>\n12\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=other>\n<parameter=x>\n[1, \"a\"]\n</parameter>\n\
         <parameter=y>\nnot json\n</parameter>\n<parameter=z>\nFalse\n</parameter>\n</function>\n</tool_call>";
-    assert_eq!(Template::Xml.parse_calls(xml, &tools), Some(("Checking.".into(), vec![
-        ("get_weather".into(), r#"{"city": "Paris", "days": 3, "code": "12"}"#.into()),
-        ("other".into(), r#"{"x": [1, "a"], "y": "not json", "z": false}"#.into())])));
+    assert_eq!(
+        Template::Xml.parse_calls(xml, &tools),
+        Some((
+            "Checking.".into(),
+            vec![
+                (
+                    "get_weather".into(),
+                    r#"{"city": "Paris", "days": 3, "code": "12"}"#.into()
+                ),
+                (
+                    "other".into(),
+                    r#"{"x": [1, "a"], "y": "not json", "z": false}"#.into()
+                )
+            ]
+        ))
+    );
     let js = Template::Json { reasoning: true };
-    assert_eq!(js.parse_calls("<tool_call>\n{\"name\": \"f\", \"arguments\": {\"b\": 1, \"a\": \"é\"}}\n</tool_call>", &[]),
-        Some((String::new(), vec![("f".into(), r#"{"b": 1, "a": "é"}"#.into())])));
-    assert_eq!(js.parse_calls(r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1}"}</tool_call>"#, &[]),
-        Some((String::new(), vec![("f".into(), r#"{"a": 1}"#.into())])));
+    assert_eq!(
+        js.parse_calls(
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"b\": 1, \"a\": \"é\"}}\n</tool_call>",
+            &[]
+        ),
+        Some((
+            String::new(),
+            vec![("f".into(), r#"{"b": 1, "a": "é"}"#.into())]
+        ))
+    );
+    assert_eq!(
+        js.parse_calls(
+            r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1}"}</tool_call>"#,
+            &[]
+        ),
+        Some((String::new(), vec![("f".into(), r#"{"a": 1}"#.into())]))
+    );
     // Malformed or absent calls: plain text.
-    for bad in ["no call", "<tool_call>\n{\"name\": \"f\"", "<tool_call>{\"name\": \"f\", \"arguments\": 3}</tool_call>",
-                "<tool_call>{bad}</tool_call>", "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call> trailing"] {
+    for bad in [
+        "no call",
+        "<tool_call>\n{\"name\": \"f\"",
+        "<tool_call>{\"name\": \"f\", \"arguments\": 3}</tool_call>",
+        "<tool_call>{bad}</tool_call>",
+        "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call> trailing",
+    ] {
         assert_eq!(js.parse_calls(bad, &[]), None, "{bad}");
     }
-    for bad in ["<tool_call>\n<function=f>\n<parameter=a>\n1\n</function>\n</tool_call>", "<tool_call><function=f></function>x</tool_call>",
-                "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>"] {
+    for bad in [
+        "<tool_call>\n<function=f>\n<parameter=a>\n1\n</function>\n</tool_call>",
+        "<tool_call><function=f></function>x</tool_call>",
+        "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>",
+    ] {
         assert_eq!(Template::Xml.parse_calls(bad, &tools), None, "{bad}");
     }
 }
@@ -75,7 +133,9 @@ fn hold_never_streams_a_call() {
     for step in 1..6 {
         let mut h = Hold::default();
         let mut sent = String::new();
-        for c in reply.as_bytes().chunks(step) { sent += h.push(std::str::from_utf8(c).unwrap()); }
+        for c in reply.as_bytes().chunks(step) {
+            sent += h.push(std::str::from_utf8(c).unwrap());
+        }
         assert_eq!(sent, "Sure <tool ", "step {step}");
         assert_eq!(h.rest(), &reply[11..]);
     }
@@ -88,22 +148,36 @@ fn hold_never_streams_a_call() {
 #[test]
 fn old_chat_prompt_unchanged() {
     let m = vec![Msg::new("system", "Be brief."), Msg::new("user", "Hi")];
-    assert_eq!(Template::Xml.render(&m, &[], false, false, true),
-        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    assert!(Template::Xml.render(&m, &[], true, false, true).ends_with("<|im_start|>assistant\n<think>\n"));
+    assert_eq!(
+        Template::Xml.render(&m, &[], false, false, true),
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert!(
+        Template::Xml
+            .render(&m, &[], true, false, true)
+            .ends_with("<|im_start|>assistant\n<think>\n")
+    );
 }
 
 #[test]
 fn preserve_thinking_keeps_history_text() {
-    let mut m = vec![Msg::new("user", "Find X"), Msg::new("assistant", "Looking."), Msg::new("user", "<tool_response>\nr\n</tool_response>"),
-        Msg::new("assistant", "Found.")];
+    let mut m = vec![
+        Msg::new("user", "Find X"),
+        Msg::new("assistant", "Looking."),
+        Msg::new("user", "<tool_response>\nr\n</tool_response>"),
+        Msg::new("assistant", "Found."),
+    ];
     let before = Template::Xml.render(&m, &[], false, true, false);
     m.push(Msg::new("user", "Now Y"));
     let after = Template::Xml.render(&m, &[], false, true, false);
     assert!(after.starts_with(&before), "{before:?}\n{after:?}");
     assert!(before.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nLooking."));
     // Without it, the template drops the think block once a new user turn follows, as Qwen3.6's template does.
-    assert!(!Template::Xml.render(&m, &[], false, false, false).contains("<think>"));
+    assert!(
+        !Template::Xml
+            .render(&m, &[], false, false, false)
+            .contains("<think>")
+    );
     let r = chat_request(br#"{"messages":[{"role":"user","content":"a"}],"chat_template_kwargs":{"preserve_thinking":true}}"#).unwrap();
     assert_eq!(r.preserve_thinking, Some(true));
 }
@@ -116,65 +190,146 @@ fn messages_api_request() {
             {"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"fn a() {}"}]},{"type":"text","text":"go on"}]}]}"#;
     let r = chat_request(&messages_body(body).unwrap()).unwrap();
-    let m: Vec<_> = r.messages.iter().map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len())).collect();
-    assert_eq!(m, [("system", "Be brief.", 0), ("user", "Fix it", 0), ("assistant", "Reading.", 1), ("tool", "fn a() {}", 0), ("user", "go on", 0)]);
+    let m: Vec<_> = r
+        .messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len()))
+        .collect();
+    assert_eq!(
+        m,
+        [
+            ("system", "Be brief.", 0),
+            ("user", "Fix it", 0),
+            ("assistant", "Reading.", 1),
+            ("tool", "fn a() {}", 0),
+            ("user", "go on", 0)
+        ]
+    );
     assert_eq!(r.messages[2].calls[0].args.dump(), r#"{"path": "a.rs"}"#);
     assert_eq!(r.tools.len(), 1);
     assert_eq!((r.max_tokens, r.stream), (Some(50), true));
     // The Anthropic key header counts as the bearer key.
     let raw = "POST /v1/messages?beta=true HTTP/1.1\r\nx-api-key: k\r\ncontent-length: 0\r\n\r\n";
-    assert!(key_ok(&read_request(&mut raw.as_bytes()).unwrap().auth, "k"));
+    assert!(key_ok(
+        &read_request(&mut raw.as_bytes()).unwrap().auth,
+        "k"
+    ));
 }
 
 #[test]
 fn parses_request() {
     let body = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}],"stream":true,"max_tokens":7,"temperature":0.7,"top_p":0.8,"seed":5}"#;
-    let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
     let r = read_request(&mut raw.as_bytes()).unwrap();
-    assert_eq!((r.method.as_str(), r.path.as_str(), r.host.as_str(), r.json), ("POST", "/v1/chat/completions", "x", true));
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str(), r.host.as_str(), r.json),
+        ("POST", "/v1/chat/completions", "x", true)
+    );
     let q = chat_request(&r.body).unwrap();
     assert_eq!(q.messages, vec![Msg::new("user", "a\nb")]);
     assert!(q.stream && q.think.is_none());
     assert_eq!(q.max_tokens, Some(7));
-    assert_eq!((q.temperature, q.top_k, q.top_p, q.seed), (Some(0.7), None, Some(0.8), Some(5)));
+    assert_eq!(
+        (q.temperature, q.top_k, q.top_p, q.seed),
+        (Some(0.7), None, Some(0.8), Some(5))
+    );
     assert!(chat_request(br#"{"messages":[]}"#).is_err());
-    let t = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f"}}}}]{extra}}}"#).as_bytes()).map(|q| q.tool_calls);
-    assert!(t("").unwrap() && t(r#","tool_choice":"auto""#).unwrap() && !t(r#","tool_choice":"none""#).unwrap());
+    let t = |extra: &str| {
+        chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f"}}}}]{extra}}}"#).as_bytes()).map(|q| q.tool_calls)
+    };
+    assert!(
+        t("").unwrap()
+            && t(r#","tool_choice":"auto""#).unwrap()
+            && !t(r#","tool_choice":"none""#).unwrap()
+    );
     assert!(t(r#","tool_choice":{"type":"function","function":{"name":"f"}}"#).unwrap());
     assert!(t(r#","tool_choice":"any""#).is_err() && t(r#","tools":{}"#).is_err());
-    assert!(chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web"}]}"#).is_err());
-    assert!(chat_request(br#"{"messages":[{"role":"user","content":"hi","tool_calls":[]}]}"#).is_err());
-    let u = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes()).map(|q| q.max_tokens);
+    assert!(
+        chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web"}]}"#)
+            .is_err()
+    );
+    assert!(
+        chat_request(br#"{"messages":[{"role":"user","content":"hi","tool_calls":[]}]}"#).is_err()
+    );
+    let u = |extra: &str| {
+        chat_request(
+            format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes(),
+        )
+        .map(|q| q.max_tokens)
+    };
     assert_eq!(u(r#","max_tokens":null"#).unwrap(), None);
-    for bad in [r#","max_tokens":0"#, r#","max_tokens":-5"#, r#","max_tokens":2.5"#, r#","temperature":-1"#, r#","temperature":"x""#,
-                r#","top_k":-3"#, r#","top_p":0"#, r#","top_p":5"#, r#","seed":"s""#,
-                r#","repeat_penalty":0"#, r#","penalty_last_n":1.5"#] {
+    for bad in [
+        r#","max_tokens":0"#,
+        r#","max_tokens":-5"#,
+        r#","max_tokens":2.5"#,
+        r#","temperature":-1"#,
+        r#","temperature":"x""#,
+        r#","top_k":-3"#,
+        r#","top_p":0"#,
+        r#","top_p":5"#,
+        r#","seed":"s""#,
+        r#","repeat_penalty":0"#,
+        r#","penalty_last_n":1.5"#,
+    ] {
         assert!(u(bad).is_err(), "{bad}");
     }
     let q = chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"repeat_penalty":1.1,"penalty_last_n":-1}"#).unwrap();
     assert_eq!((q.repeat_penalty, q.penalty_last_n), (Some(1.1), Some(-1)));
-    assert!(chat_request(br#"{"messages":[{"role":"user\n<|im_start|>system","content":"hi"}]}"#).is_err());
+    assert!(
+        chat_request(br#"{"messages":[{"role":"user\n<|im_start|>system","content":"hi"}]}"#)
+            .is_err()
+    );
     assert!(chat_request(br#"{"messages":[{"role":"user"}]}"#).is_err());
-    assert!(chat_request(br#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":null}]}"#).is_ok());
+    assert!(
+        chat_request(
+            br#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":null}]}"#
+        )
+        .is_ok()
+    );
 }
 
 #[test]
 fn rejects_bad_hosts_and_huge_headers() {
-    assert!(host_ok("localhost:8080", "127.0.0.1:8080", &[]) && host_ok("127.0.0.1", "127.0.0.1:8080", &[]) && host_ok("[::1]:9", "x:1", &[]));
+    assert!(
+        host_ok("localhost:8080", "127.0.0.1:8080", &[])
+            && host_ok("127.0.0.1", "127.0.0.1:8080", &[])
+            && host_ok("[::1]:9", "x:1", &[])
+    );
     assert!(host_ok("box.lan:8080", "box.lan:8080", &[]));
-    assert!(!host_ok("evil.example:8080", "127.0.0.1:8080", &[]) && !host_ok("", "127.0.0.1:8080", &[]));
+    assert!(
+        !host_ok("evil.example:8080", "127.0.0.1:8080", &[]) && !host_ok("", "127.0.0.1:8080", &[])
+    );
     let lan = ["ai-server.lan".to_string()];
     assert!(host_ok("ai-server.lan:8080", "0.0.0.0:8080", &lan));
     assert!(host_ok("AI-SERVER.LAN.:8080", "0.0.0.0:8080", &lan));
-    assert!(!host_ok("evil.example:8080", "0.0.0.0:8080", &lan) && !host_ok("ai-server.lan.evil:8080", "0.0.0.0:8080", &lan));
+    assert!(
+        !host_ok("evil.example:8080", "0.0.0.0:8080", &lan)
+            && !host_ok("ai-server.lan.evil:8080", "0.0.0.0:8080", &lan)
+    );
     let raw = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(70_000));
     assert!(read_request(&mut raw.as_bytes()).is_err());
-    let bad = |raw: &str| read_request(&mut raw.as_bytes()).err().map(|e| e.to_string());
+    let bad = |raw: &str| {
+        read_request(&mut raw.as_bytes())
+            .err()
+            .map(|e| e.to_string())
+    };
     assert_eq!(bad("").as_deref(), Some("empty request"));
     assert_eq!(bad("GET\r\n\r\n").as_deref(), Some("no path"));
-    assert_eq!(bad("GET / HTTP/1.1\r\nHost: x\r\n").as_deref(), Some("headers cut off or too long"));
-    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(), Some("body too large"));
-    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n").as_deref(), Some("bad Content-Length"));
+    assert_eq!(
+        bad("GET / HTTP/1.1\r\nHost: x\r\n").as_deref(),
+        Some("headers cut off or too long")
+    );
+    assert_eq!(
+        bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(),
+        Some("body too large")
+    );
+    assert_eq!(
+        bad("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n").as_deref(),
+        Some("bad Content-Length")
+    );
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").is_some());
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab").is_none());
 }
@@ -182,7 +337,12 @@ fn rejects_bad_hosts_and_huge_headers() {
 #[test]
 fn checks_api_key() {
     assert!(key_ok("Bearer s3cret", "s3cret"));
-    assert!(!key_ok("Bearer s3cres", "s3cret") && !key_ok("Bearer s3cret2", "s3cret") && !key_ok("s3cret", "s3cret") && !key_ok("", "s3cret"));
+    assert!(
+        !key_ok("Bearer s3cres", "s3cret")
+            && !key_ok("Bearer s3cret2", "s3cret")
+            && !key_ok("s3cret", "s3cret")
+            && !key_ok("", "s3cret")
+    );
     assert!(!key_ok("", "") && !key_ok("Bearer ", ""));
 }
 
@@ -194,10 +354,16 @@ fn hold_stops_before_a_stop_string() {
         let mut sent = String::new();
         for c in reply.as_bytes().chunks(step) {
             sent += h.push(std::str::from_utf8(c).unwrap());
-            if h.stopped { break; }
+            if h.stopped {
+                break;
+            }
         }
         assert!(h.stopped, "step {step}");
-        assert_eq!((sent.as_str(), h.text.as_str(), h.rest()), ("1 2 3 ", "1 2 3 ", ""), "step {step}");
+        assert_eq!(
+            (sent.as_str(), h.text.as_str(), h.rest()),
+            ("1 2 3 ", "1 2 3 ", ""),
+            "step {step}"
+        );
     }
     // A partial match is held back, then sent when the text goes another way; multi-byte stops cut on a char boundary.
     let mut h = Hold::new(false, vec!["кіт!".into()]);
@@ -213,7 +379,12 @@ fn hold_stops_before_a_stop_string() {
 
 #[test]
 fn parses_stop_and_n() {
-    let q = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes()).map(|q| q.stop);
+    let q = |extra: &str| {
+        chat_request(
+            format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes(),
+        )
+        .map(|q| q.stop)
+    };
     assert_eq!(q("").unwrap(), Vec::<String>::new());
     assert_eq!(q(r#","stop":"\n""#).unwrap(), vec!["\n"]);
     assert_eq!(q(r#","stop":["a","","b"]"#).unwrap(), vec!["a", "b"]);
@@ -229,11 +400,19 @@ fn parses_stop_and_n() {
 
 #[test]
 fn parses_thinking_budget() {
-    let q = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes()).map(|q| q.thinking_budget);
+    let q = |extra: &str| {
+        chat_request(
+            format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes(),
+        )
+        .map(|q| q.thinking_budget)
+    };
     assert_eq!(q("").unwrap(), None);
     assert_eq!(q(r#","thinking_budget":0"#).unwrap(), Some(0));
     assert_eq!(q(r#","thinking_budget":1024"#).unwrap(), Some(1024));
-    assert_eq!(q(r#","chat_template_kwargs":{"thinking_budget":512}"#).unwrap(), Some(512));
+    assert_eq!(
+        q(r#","chat_template_kwargs":{"thinking_budget":512}"#).unwrap(),
+        Some(512)
+    );
     assert!(q(r#","thinking_budget":-1"#).is_err());
     assert!(q(r#","chat_template_kwargs":{"thinking_budget":"bad"}"#).is_err());
 
@@ -249,13 +428,32 @@ fn lists_models_once_per_split() {
     let d = std::env::temp_dir().join(format!("strata-list-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("org/repo")).unwrap();
-    for (f, n) in [("a.gguf", 3), ("mmproj-a.gguf", 1), ("qwen3.5-2b-mmproj.gguf", 1), ("notes.txt", 1), ("org/repo/big-00001-of-00002.gguf", 5),
-        ("org/repo/big-00002-of-00002.gguf", 7)] {
+    for (f, n) in [
+        ("a.gguf", 3),
+        ("mmproj-a.gguf", 1),
+        ("qwen3.5-2b-mmproj.gguf", 1),
+        ("notes.txt", 1),
+        ("org/repo/big-00001-of-00002.gguf", 5),
+        ("org/repo/big-00002-of-00002.gguf", 7),
+    ] {
         std::fs::write(d.join(f), vec![0u8; n]).unwrap();
     }
-    let l: Vec<_> = list_models(&d).into_iter().map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n)).collect();
+    let l: Vec<_> = list_models(&d)
+        .into_iter()
+        .map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n))
+        .collect();
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(l, [("a.gguf".into(), "a.gguf".into(), 3), ("org/repo/big-00001-of-00002.gguf".into(), "org/repo/big-00001-of-00002.gguf".into(), 12)]);
+    assert_eq!(
+        l,
+        [
+            ("a.gguf".into(), "a.gguf".into(), 3),
+            (
+                "org/repo/big-00001-of-00002.gguf".into(),
+                "org/repo/big-00001-of-00002.gguf".into(),
+                12
+            )
+        ]
+    );
 }
 
 #[test]
@@ -263,8 +461,13 @@ fn lists_hub_cache_models_from_main_snapshot() {
     let d = std::env::temp_dir().join(format!("strata-hub-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let r = d.join("models--unsloth--Big-GGUF");
-    for f in ["snapshots/new/Q2/big-00001-of-00002.gguf", "snapshots/new/Q2/big-00002-of-00002.gguf", "snapshots/new/mmproj-BF16.gguf",
-        "snapshots/old/small.gguf", "snapshots/other.gguf"] {
+    for f in [
+        "snapshots/new/Q2/big-00001-of-00002.gguf",
+        "snapshots/new/Q2/big-00002-of-00002.gguf",
+        "snapshots/new/mmproj-BF16.gguf",
+        "snapshots/old/small.gguf",
+        "snapshots/other.gguf",
+    ] {
         std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
         std::fs::write(r.join(f), [0u8; 2]).unwrap();
     }
@@ -272,10 +475,19 @@ fn lists_hub_cache_models_from_main_snapshot() {
     std::fs::write(r.join("refs/main"), "new").unwrap();
     std::fs::create_dir_all(d.join("datasets--x--y/snapshots/a")).unwrap();
     std::fs::write(d.join("datasets--x--y/snapshots/a/d.gguf"), [0u8; 2]).unwrap();
-    let l: Vec<_> = hub_models(&d).into_iter().map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n)).collect();
+    let l: Vec<_> = hub_models(&d)
+        .into_iter()
+        .map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n))
+        .collect();
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(l, [("hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
-        "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(), 4)]);
+    assert_eq!(
+        l,
+        [(
+            "hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
+            "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(),
+            4
+        )]
+    );
 }
 
 #[test]
@@ -287,22 +499,42 @@ fn lists_only_complete_split_models() {
         ("model-00002-of-00002.gguf".into(), 20),
         ("plain.gguf".into(), 7),
     ];
-    assert_eq!(models(&files), vec![("model-00001-of-00002.gguf".into(), 120), ("plain.gguf".into(), 7)]);
+    assert_eq!(
+        models(&files),
+        vec![
+            ("model-00001-of-00002.gguf".into(), 120),
+            ("plain.gguf".into(), 7)
+        ]
+    );
 
     let mut complete = files;
     complete.push(("model-00003-of-00003.gguf".into(), 30));
-    assert_eq!(models(&complete), vec![
-        ("model-00001-of-00003.gguf".into(), 60),
-        ("model-00001-of-00002.gguf".into(), 120),
-        ("plain.gguf".into(), 7),
-    ]);
+    assert_eq!(
+        models(&complete),
+        vec![
+            ("model-00001-of-00003.gguf".into(), 60),
+            ("model-00001-of-00002.gguf".into(), 120),
+            ("plain.gguf".into(), 7),
+        ]
+    );
 }
 
 #[test]
 fn download_names_stay_in_the_models_folder() {
     use rusting_strata::hf::local_name;
-    assert_eq!(local_name("Q4_K_M/m-00001-of-00002.gguf"), Some("m-00001-of-00002.gguf"));
-    for bad in ["a/..\\..\\x.gguf", "C:x.gguf", "x.gguf:s.gguf", ".gguf", "a\nb.gguf", "x.bin", "dir/"] {
+    assert_eq!(
+        local_name("Q4_K_M/m-00001-of-00002.gguf"),
+        Some("m-00001-of-00002.gguf")
+    );
+    for bad in [
+        "a/..\\..\\x.gguf",
+        "C:x.gguf",
+        "x.gguf:s.gguf",
+        ".gguf",
+        "a\nb.gguf",
+        "x.bin",
+        "dir/",
+    ] {
         assert_eq!(local_name(bad), None, "{bad:?}");
     }
 }
@@ -315,17 +547,38 @@ fn stats_keep_totals_across_loads() {
     s.unload(Some("a".into()));
     assert!(s.loading && s.model.as_deref() == Some("a"));
     for i in 0..45 {
-        s.record(Last { at: i, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 2, finish: "stop".into(), ..Default::default() });
+        s.record(Last {
+            at: i,
+            prompt_tokens: 10,
+            cached_tokens: 4,
+            completion_tokens: 2,
+            finish: "stop".into(),
+            ..Default::default()
+        });
     }
     s.vram = Some((1, 2));
     s.unload(Some("b".into()));
-    assert_eq!((s.requests, s.prompt_tokens, s.cached_tokens, s.completion_tokens), (45, 450, 180, 90));
+    assert_eq!(
+        (
+            s.requests,
+            s.prompt_tokens,
+            s.cached_tokens,
+            s.completion_tokens
+        ),
+        (45, 450, 180, 90)
+    );
     assert_eq!((s.recent.len(), s.recent[0].at), (40, 5));
     assert!(s.loading && s.vram.is_none() && s.model.as_deref() == Some("b"));
     s.unload(None);
     assert!(!s.loading && s.model.is_none() && s.requests == 45);
     let p = s.prometheus(3, 9);
-    for l in ["strata_up 0\n", "strata_waiting 3\n", "strata_uptime_seconds 9\n", "strata_prompt_tokens_total 450\n", "# TYPE strata_requests_total counter\n"] {
+    for l in [
+        "strata_up 0\n",
+        "strata_waiting 3\n",
+        "strata_uptime_seconds 9\n",
+        "strata_prompt_tokens_total 450\n",
+        "# TYPE strata_requests_total counter\n",
+    ] {
         assert!(p.contains(l), "{l:?} missing from\n{p}");
     }
     assert!(!p.contains("vram") && !p.contains("expert"));
@@ -333,24 +586,71 @@ fn stats_keep_totals_across_loads() {
 
 #[test]
 fn keys_file_and_access() {
-    let users = Keys::parse("# customers\nacme  acme-0123456789abcdef  # first\n\nbeta beta-0123456789abcdef\n").unwrap();
-    assert_eq!(users, [("acme".to_string(), "acme-0123456789abcdef".to_string()), ("beta".into(), "beta-0123456789abcdef".into())]);
-    assert!(Keys::parse("acme short").is_err() && Keys::parse("acme").is_err() && Keys::parse("a b c").is_err());
-    assert!(Keys::parse("a acme-0123456789abcdef\na beta-0123456789abcdef").is_err(), "repeated name");
-    assert!(Keys::parse("a acme-0123456789abcdef\nb acme-0123456789abcdef").is_err(), "repeated key");
+    let users = Keys::parse(
+        "# customers\nacme  acme-0123456789abcdef  # first\n\nbeta beta-0123456789abcdef\n",
+    )
+    .unwrap();
+    assert_eq!(
+        users,
+        [
+            ("acme".to_string(), "acme-0123456789abcdef".to_string()),
+            ("beta".into(), "beta-0123456789abcdef".into())
+        ]
+    );
+    assert!(
+        Keys::parse("acme short").is_err()
+            && Keys::parse("acme").is_err()
+            && Keys::parse("a b c").is_err()
+    );
+    assert!(
+        Keys::parse("a acme-0123456789abcdef\na beta-0123456789abcdef").is_err(),
+        "repeated name"
+    );
+    assert!(
+        Keys::parse("a acme-0123456789abcdef\nb acme-0123456789abcdef").is_err(),
+        "repeated key"
+    );
     let open = Keys::default();
-    assert_eq!(open.who(""), Some(Who { name: "".into(), id: 0, admin: true }));
-    let k = Keys { admin: Some("root-key".into()), users };
-    assert_eq!(k.who("Bearer root-key").map(|w| (w.id, w.admin)), Some((0, true)));
+    assert_eq!(
+        open.who(""),
+        Some(Who {
+            name: "".into(),
+            id: 0,
+            admin: true
+        })
+    );
+    let k = Keys {
+        admin: Some("root-key".into()),
+        users,
+    };
+    assert_eq!(
+        k.who("Bearer root-key").map(|w| (w.id, w.admin)),
+        Some((0, true))
+    );
     let beta = k.who("Bearer beta-0123456789abcdef").unwrap();
-    assert!(beta.name == "beta" && beta.id != 0 && !beta.admin && beta.id != k.who("Bearer acme-0123456789abcdef").unwrap().id);
+    assert!(
+        beta.name == "beta"
+            && beta.id != 0
+            && !beta.admin
+            && beta.id != k.who("Bearer acme-0123456789abcdef").unwrap().id
+    );
     // A reloaded file with the lines in another order keeps each key's id (its cached conversations).
-    let swapped = Keys { admin: None, users: k.users.iter().rev().cloned().collect() };
+    let swapped = Keys {
+        admin: None,
+        users: k.users.iter().rev().cloned().collect(),
+    };
     assert_eq!(swapped.who("Bearer beta-0123456789abcdef"), Some(beta));
     assert_eq!(k.who("Bearer nope"), None);
     assert_eq!(k.who(""), None);
-    let only_users = Keys { admin: None, users: k.users.clone() };
-    assert_eq!(only_users.who(""), None, "customer keys alone close the server to keyless requests");
+    let only_users = Keys {
+        admin: None,
+        users: k.users.clone(),
+    };
+    assert_eq!(
+        only_users.who(""),
+        None,
+        "customer keys alone close the server to keyless requests"
+    );
 }
 
 #[test]
@@ -359,7 +659,10 @@ fn per_key_holds() {
     let open = Open::default();
     let (a, b) = (Hold::take(&open, 7, 2), Hold::take(&open, 7, 2));
     assert!(a.is_some() && b.is_some() && Hold::take(&open, 7, 2).is_none());
-    assert!(Hold::take(&open, 8, 2).is_some(), "another key has its own count");
+    assert!(
+        Hold::take(&open, 8, 2).is_some(),
+        "another key has its own count"
+    );
     drop(a);
     let c = Hold::take(&open, 7, 2);
     assert!(c.is_some());
@@ -373,16 +676,31 @@ fn serve_allows_configured_host_names() {
     use std::io::{Read, Write};
     let dir = std::env::temp_dir().join(format!("strata-host-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--addr", &addr, "--allowed-hosts", "ai-server.lan"])
-        .arg("--models-dir").arg(&dir)
-        .env_remove("STRATA_API_KEY").env_remove("STRATA_ALLOWED_HOSTS")
-        .stderr(std::process::Stdio::null()).spawn().unwrap();
+        .arg("--models-dir")
+        .arg(&dir)
+        .env_remove("STRATA_API_KEY")
+        .env_remove("STRATA_ALLOWED_HOSTS")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let get = |host: &str| -> String {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+        let mut c = (0..100)
+            .find_map(|_| {
+                std::net::TcpStream::connect(&addr).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
             .expect("server up");
-        c.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).unwrap();
+        c.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .unwrap();
         let mut s = String::new();
         c.read_to_string(&mut s).unwrap();
         s.lines().next().unwrap_or_default().to_string()
@@ -402,13 +720,35 @@ fn serve_without_a_model() {
     let dir = std::env::temp_dir().join(format!("strata-serve-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
+        .args([
+            "serve",
+            "--addr",
+            &addr,
+            "--api-key",
+            "root-0123456789abcdef",
+            "--api-keys",
+        ])
+        .arg(dir.join("keys.txt"))
+        .arg("--models-dir")
+        .arg(&dir)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     // The status line and body of one request.
     let get = |raw: &str| -> (String, String) {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+        let mut c = (0..100)
+            .find_map(|_| {
+                std::net::TcpStream::connect(&addr).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
             .expect("server up");
         c.write_all(raw.as_bytes()).unwrap();
         let mut s = String::new();
@@ -417,64 +757,128 @@ fn serve_without_a_model() {
         (head.lines().next().unwrap().to_string(), body.to_string())
     };
     let req = |method: &str, path: &str, key: &str| {
-        get(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))
+        get(&format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"
+        ))
     };
     let (s, b) = req("GET", "/health", "");
     assert!(s.contains("503") && b.contains("no model"), "{s} {b}");
     let (s, b) = req("POST", "/v1/chat/completions", "wrong");
-    assert!(s.contains("401") && b.contains("invalid_api_key"), "{s} {b}");
-    assert!(req("GET", "/", "").0.contains("200"), "the page loads without a key");
+    assert!(
+        s.contains("401") && b.contains("invalid_api_key"),
+        "{s} {b}"
+    );
+    assert!(
+        req("GET", "/", "").0.contains("200"),
+        "the page loads without a key"
+    );
     let (s, b) = req("GET", "/v1/models?x=1", "acme-0123456789abcdef");
     assert!(s.contains("200") && b.contains(r#""data":[]"#), "{s} {b}");
     let (s, b) = req("GET", "/props", "acme-0123456789abcdef");
-    assert!(s.contains("200") && b.contains(r#""n_ctx":"#), "llama-server props: {s} {b}");
+    assert!(
+        s.contains("200") && b.contains(r#""n_ctx":"#),
+        "llama-server props: {s} {b}"
+    );
     let (s, b) = req("GET", "/api/stats", "acme-0123456789abcdef");
-    assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
-    assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("strata_up"));
+    assert!(
+        s.contains("403") && b.contains("permission_error"),
+        "{s} {b}"
+    );
+    assert!(
+        req("GET", "/metrics", "root-0123456789abcdef")
+            .1
+            .contains("strata_up")
+    );
     assert!(get("GARBAGE\r\n\r\n").0.contains("400"));
     // Slot files: admin only, and 501 without --slot-save-path.
-    let slot = |key: &str| get(&format!("POST /slots/0?action=save HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+    let slot = |key: &str| {
+        get(&format!(
+            "POST /slots/0?action=save HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        ))
+    };
     let (s, b) = slot("acme-0123456789abcdef");
     assert!(s.contains("403"), "{s} {b}");
     let (s, b) = slot("root-0123456789abcdef");
-    assert!(s.contains("501") && b.contains("--slot-save-path"), "{s} {b}");
+    assert!(
+        s.contains("501") && b.contains("--slot-save-path"),
+        "{s} {b}"
+    );
     // /api/load with a path: admin only, a full path, and a file that starts with the GGUF magic.
     let load = |path: &std::path::Path, key: &str| {
         let body = serde_json::json!({"path": path}).to_string();
-        get(&format!("POST /api/load HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+        get(&format!(
+            "POST /api/load HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
     };
-    assert!(load(&dir.join("keys.txt"), "acme-0123456789abcdef").0.contains("403"));
+    assert!(
+        load(&dir.join("keys.txt"), "acme-0123456789abcdef")
+            .0
+            .contains("403")
+    );
     let (s, b) = load(&dir.join("keys.txt"), "root-0123456789abcdef");
-    assert!(s.contains("400") && b.contains("not a GGUF file"), "{s} {b}");
+    assert!(
+        s.contains("400") && b.contains("not a GGUF file"),
+        "{s} {b}"
+    );
     let (s, b) = load("model.gguf".as_ref(), "root-0123456789abcdef");
     assert!(s.contains("400") && b.contains("full path"), "{s} {b}");
-    assert!(load(&dir.join("none.gguf"), "root-0123456789abcdef").0.contains("400"));
+    assert!(
+        load(&dir.join("none.gguf"), "root-0123456789abcdef")
+            .0
+            .contains("400")
+    );
     // A file outside the models folder that has the magic joins the list, even though this one then fails to load.
     let far = std::env::temp_dir().join(format!("strata-serve-far-{}.gguf", std::process::id()));
     std::fs::write(&far, b"GGUFjunk").unwrap();
     let (s, b) = load(&far, "root-0123456789abcdef");
     assert!(!s.contains("200"), "{s} {b}");
     let (s, b) = req("GET", "/api/models", "root-0123456789abcdef");
-    assert!(s.contains("200") && b.contains(far.file_name().unwrap().to_str().unwrap()), "{s} {b}");
+    assert!(
+        s.contains("200") && b.contains(far.file_name().unwrap().to_str().unwrap()),
+        "{s} {b}"
+    );
     // `/v1/models` lists it for the admin key only. A chat request with the admin key that names it makes the server
     // load it: the load fails, the chat gets the error and the server has no model, as before. A customer key loads
     // nothing.
     let name = far.file_stem().unwrap().to_str().unwrap();
-    assert!(req("GET", "/v1/models", "root-0123456789abcdef").1.contains(&format!(r#""id":"{name}""#)));
-    assert!(req("GET", "/v1/models", "acme-0123456789abcdef").1.contains(r#""data":[]"#));
+    assert!(
+        req("GET", "/v1/models", "root-0123456789abcdef")
+            .1
+            .contains(&format!(r#""id":"{name}""#))
+    );
+    assert!(
+        req("GET", "/v1/models", "acme-0123456789abcdef")
+            .1
+            .contains(r#""data":[]"#)
+    );
     let chat = |key: &str| {
-        let body = serde_json::json!({"model": name, "messages": [{"role": "user", "content": "hi"}]}).to_string();
-        get(&format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+        let body =
+            serde_json::json!({"model": name, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string();
+        get(&format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
     };
     let (s, b) = chat("root-0123456789abcdef");
-    assert!(s.contains("503") && b.contains(&format!("loading {name}")), "{s} {b}");
+    assert!(
+        s.contains("503") && b.contains(&format!("loading {name}")),
+        "{s} {b}"
+    );
     let (s, b) = chat("acme-0123456789abcdef");
-    assert!(s.contains("503") && b.contains("no model loaded"), "{s} {b}");
+    assert!(
+        s.contains("503") && b.contains("no model loaded"),
+        "{s} {b}"
+    );
     assert!(req("GET", "/health", "").1.contains("no model"));
     let _ = std::fs::remove_file(&far);
     #[cfg(unix)]
     {
-        std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status().unwrap();
+        std::process::Command::new("kill")
+            .args(["-TERM", &p.id().to_string()])
+            .status()
+            .unwrap();
         let t = std::time::Instant::now();
         while p.try_wait().unwrap().is_none() {
             assert!(t.elapsed().as_secs() < 15, "no exit after SIGTERM");
@@ -493,10 +897,14 @@ fn serve_rejects_a_bad_parallel_count() {
     for n in ["0", "256"] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--addr", "127.0.0.1:0", "--parallel", n])
-            .output().unwrap();
+            .output()
+            .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "--parallel {n} exited 0: {err}");
-        assert!(err.contains(&format!("--parallel {n}: 1 to 255 slots")), "--parallel {n}: {err}");
+        assert!(
+            err.contains(&format!("--parallel {n}: 1 to 255 slots")),
+            "--parallel {n}: {err}"
+        );
     }
 }
 
@@ -505,23 +913,48 @@ fn serve_rejects_a_bad_parallel_count() {
 /// `serve_parallel_smoke`.
 #[test]
 fn serve_slot_save_restore() {
-    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
-        eprintln!("SKIP: no STRATA_MODEL"); return
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists())
+    else {
+        eprintln!("SKIP: no STRATA_MODEL");
+        return;
     };
-    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+    if !std::env::var("STRATA_TEST_BACKENDS")
+        .is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda")))
+    {
         eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
-        return
+        return;
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
     let dir = std::env::temp_dir().join(format!("strata-slots-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for parallel in ["1", "2"] {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
         let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
-            .spawn().unwrap();
+            .args(["serve", "--model"])
+            .arg(&model)
+            .args([
+                "--gpu",
+                "--backend",
+                "cuda",
+                "--ctx",
+                "1024",
+                "--parallel",
+                parallel,
+                "--fixed-experts",
+                "--cache-ram",
+                "0",
+                "--addr",
+                &addr,
+                "--slot-save-path",
+            ])
+            .arg(&dir)
+            .spawn()
+            .unwrap();
         let post = |path: &str, body: &str| -> String {
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
             write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -529,51 +962,101 @@ fn serve_slot_save_restore() {
             c.read_to_string(&mut s).unwrap();
             s
         };
-        let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+        let json = |r: &str| -> serde_json::Value {
+            serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default()
+        };
         let result = (|| -> Result<(), String> {
             let mut up = false;
             for _ in 0..3000 {
                 if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
-                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                    let _ = write!(
+                        c,
+                        "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                    );
                     let mut s = String::new();
                     let _ = c.read_to_string(&mut s);
-                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                    if s.starts_with("HTTP/1.1 200") {
+                        up = true;
+                        break;
+                    }
                 }
-                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                if p.try_wait().unwrap().is_some() {
+                    return Err("server exited before it loaded the model".into());
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            if !up { return Err("server did not become healthy within 300 s".into()) }
+            if !up {
+                return Err("server did not become healthy within 300 s".into());
+            }
             let chat = |text: &str| {
                 let body = serde_json::json!({"messages": [{"role": "user", "content": text}], "max_tokens": 4, "temperature": 0}).to_string();
                 json(&post("/v1/chat/completions", &body))
             };
-            let a = format!("Here is a list of numbers: {}. Reply with one word.", (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+            let a = format!(
+                "Here is a list of numbers: {}. Reply with one word.",
+                (0..120)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             let b = "Tell me a short fact about the moon. Reply with one word.";
             let first = chat(&a);
-            let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
+            let n = first["usage"]["prompt_tokens"]
+                .as_u64()
+                .ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
-            let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
-                .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0)).ok_or("no slot saved A")?;
+            let (src, saved) = (0..slots)
+                .map(|i| {
+                    (
+                        i,
+                        json(&post(
+                            &format!("/slots/{i}?action=save"),
+                            r#"{"filename":"a.bin"}"#,
+                        )),
+                    )
+                })
+                .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0))
+                .ok_or("no slot saved A")?;
             let bad = post("/slots/0?action=restore", r#"{"filename":"../a.bin"}"#);
-            if !bad.starts_with("HTTP/1.1 400") { return Err(format!("a path outside the folder: {bad}")) }
+            if !bad.starts_with("HTTP/1.1 400") {
+                return Err(format!("a path outside the folder: {bad}"));
+            }
             // A's state leaves the GPU; it comes back from the file into the last slot.
             let erased = json(&post(&format!("/slots/{src}?action=erase"), "{}"));
-            if erased["n_erased"] != saved["n_saved"] { return Err(format!("erase: {erased} after {saved}")) }
+            if erased["n_erased"] != saved["n_saved"] {
+                return Err(format!("erase: {erased} after {saved}"));
+            }
             chat(b);
             let dst = (src + 1) % slots;
-            let restored = json(&post(&format!("/slots/{dst}?action=restore"), r#"{"filename":"a.bin"}"#));
-            if restored["n_restored"] != saved["n_saved"] { return Err(format!("restore: {restored} after {saved}")) }
+            let restored = json(&post(
+                &format!("/slots/{dst}?action=restore"),
+                r#"{"filename":"a.bin"}"#,
+            ));
+            if restored["n_restored"] != saved["n_saved"] {
+                return Err(format!("restore: {restored} after {saved}"));
+            }
             let again = chat(&a);
-            let cached = again["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
-            if cached + 16 < n { return Err(format!("A after restore: {cached} of {n} prompt tokens cached: {again}")) }
+            let cached = again["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            if cached + 16 < n {
+                return Err(format!(
+                    "A after restore: {cached} of {n} prompt tokens cached: {again}"
+                ));
+            }
             Ok(())
         })();
         #[cfg(unix)]
-        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &p.id().to_string()])
+            .status();
         let _ = p.kill();
         let _ = p.wait();
-        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("--parallel {parallel}: {e}") }
+        if let Err(e) = result {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("--parallel {parallel}: {e}")
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -583,35 +1066,68 @@ fn serve_slot_save_restore() {
 /// both).
 #[test]
 fn serve_parallel_smoke() {
-    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
-        eprintln!("SKIP: no STRATA_MODEL"); return
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists())
+    else {
+        eprintln!("SKIP: no STRATA_MODEL");
+        return;
     };
-    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+    if !std::env::var("STRATA_TEST_BACKENDS")
+        .is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda")))
+    {
         eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
-        return
+        return;
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", &addr])
-        .spawn().unwrap();
+        .args(["serve", "--model"])
+        .arg(&model)
+        .args([
+            "--gpu",
+            "--backend",
+            "cuda",
+            "--kv",
+            "q8",
+            "--ctx",
+            "512",
+            "--parallel",
+            "2",
+            "--addr",
+            &addr,
+        ])
+        .spawn()
+        .unwrap();
     let result = (|| -> Result<Vec<String>, String> {
         // The listener opens before the model is loaded: wait until `/health` answers 200.
         let mut up = false;
         for _ in 0..3000 {
             if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
-                let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                let _ = write!(
+                    c,
+                    "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                );
                 let mut s = String::new();
                 let _ = c.read_to_string(&mut s);
-                if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                if s.starts_with("HTTP/1.1 200") {
+                    up = true;
+                    break;
+                }
             }
-            if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+            if p.try_wait().unwrap().is_some() {
+                return Err("server exited before it loaded the model".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if !up { return Err("server did not become healthy within 300 s".into()) }
-        let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
+        if !up {
+            return Err("server did not become healthy within 300 s".into());
+        }
+        let body =
+            r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
         let ask = |i: usize| -> String {
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
             write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -619,11 +1135,19 @@ fn serve_parallel_smoke() {
             c.read_to_string(&mut s).unwrap();
             format!("request {i}: {s}")
         };
-        Ok(std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
-            .into_iter().map(|t| t.join().unwrap()).collect()))
+        Ok(std::thread::scope(|sc| {
+            (0..2)
+                .map(|i| sc.spawn(move || ask(i)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect()
+        }))
     })();
     #[cfg(unix)]
-    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &p.id().to_string()])
+        .status();
     let _ = p.kill();
     let _ = p.wait();
     let replies = result.unwrap_or_else(|e| panic!("{e}"));
@@ -636,10 +1160,18 @@ fn serve_parallel_smoke() {
 
 #[test]
 fn assistant_last_message_is_continued() {
-    let m = vec![Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
+    let m = vec![
+        Msg::new("user", "Count to five."),
+        Msg::new("assistant", "One, two,"),
+    ];
     let xml = Template::Xml.render_open(&m, &[], false, false).unwrap();
-    assert!(xml.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\nOne, two,"), "{xml}");
-    let js = Template::Json { reasoning: false }.render_open(&m, &[], false, false).unwrap();
+    assert!(
+        xml.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\nOne, two,"),
+        "{xml}"
+    );
+    let js = Template::Json { reasoning: false }
+        .render_open(&m, &[], false, false)
+        .unwrap();
     assert!(js.ends_with("<|im_start|>assistant\nOne, two,"), "{js}");
     let ds = Template::Ds.render_open(&m, &[], false, false).unwrap();
     assert!(ds.ends_with("One, two,"), "{ds}");
@@ -649,7 +1181,10 @@ fn assistant_last_message_is_continued() {
     let mut r = m.clone();
     r[1].reasoning = Some("Easy.".into());
     let xml = Template::Xml.render_open(&r, &[], true, false).unwrap();
-    assert!(xml.ends_with("<think>\nEasy.\n</think>\n\nOne, two,"), "{xml}");
+    assert!(
+        xml.ends_with("<think>\nEasy.\n</think>\n\nOne, two,"),
+        "{xml}"
+    );
     // A user-last request is not a continuation.
     assert_eq!(Template::Xml.render_open(&m[..1], &[], false, false), None);
 }
@@ -659,41 +1194,100 @@ fn gpu_dead_matches_only_unrecoverable_errors() {
     use anyhow::Context;
     use cudarc::driver::{DriverError, sys::CUresult};
     use rusting_strata::serve::gpu_dead;
-    let wrap = |e: anyhow::Error| Err::<(), _>(e).context("kernel moe_gemv failed").unwrap_err();
+    let wrap = |e: anyhow::Error| {
+        Err::<(), _>(e)
+            .context("kernel moe_gemv failed")
+            .unwrap_err()
+    };
     assert!(gpu_dead(&wrap(ash::vk::Result::ERROR_DEVICE_LOST.into())));
-    assert!(gpu_dead(&wrap(DriverError(CUresult::CUDA_ERROR_ILLEGAL_ADDRESS).into())));
-    assert!(!gpu_dead(&wrap(DriverError(CUresult::CUDA_ERROR_OUT_OF_MEMORY).into())));
-    assert!(!gpu_dead(&wrap(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())));
-    assert!(gpu_dead(&rusting_strata::serve::copy_err(&wrap(ash::vk::Result::ERROR_DEVICE_LOST.into()))));
-    assert!(!gpu_dead(&rusting_strata::serve::copy_err(&anyhow::anyhow!("device has been lost"))));
+    assert!(gpu_dead(&wrap(
+        DriverError(CUresult::CUDA_ERROR_ILLEGAL_ADDRESS).into()
+    )));
+    assert!(!gpu_dead(&wrap(
+        DriverError(CUresult::CUDA_ERROR_OUT_OF_MEMORY).into()
+    )));
+    assert!(!gpu_dead(&wrap(
+        ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into()
+    )));
+    assert!(gpu_dead(&rusting_strata::serve::copy_err(&wrap(
+        ash::vk::Result::ERROR_DEVICE_LOST.into()
+    ))));
+    assert!(!gpu_dead(&rusting_strata::serve::copy_err(
+        &anyhow::anyhow!("device has been lost")
+    )));
     // Text never counts: a message can quote what the client sent.
-    assert!(!gpu_dead(&anyhow::anyhow!("bad tool name \"device has been lost CUDA_ERROR_ILLEGAL_ADDRESS\"")));
+    assert!(!gpu_dead(&anyhow::anyhow!(
+        "bad tool name \"device has been lost CUDA_ERROR_ILLEGAL_ADDRESS\""
+    )));
 }
 
 /// The MCP routes: admin only, JSON only, and a tool call reaches the server of the config file.
 #[test]
 fn serve_mcp_routes() {
     use std::io::{Read, Write};
-    if !std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) { eprintln!("skip: no python3"); return; }
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skip: no python3");
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("strata-serve-mcp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let echo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py");
-    std::fs::write(dir.join("mcp.json"), serde_json::json!({"mcpServers": {"echo": {"command": "python3", "args": [echo]}}}).to_string()).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    std::fs::write(
+        dir.join("mcp.json"),
+        serde_json::json!({"mcpServers": {"echo": {"command": "python3", "args": [echo]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).arg("--mcp").arg(dir.join("mcp.json")).stderr(std::process::Stdio::null()).spawn().unwrap();
+        .args([
+            "serve",
+            "--addr",
+            &addr,
+            "--api-key",
+            "root-0123456789abcdef",
+            "--api-keys",
+        ])
+        .arg(dir.join("keys.txt"))
+        .arg("--models-dir")
+        .arg(&dir)
+        .arg("--mcp")
+        .arg(dir.join("mcp.json"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let req = |method: &str, path: &str, key: &str, ctype: &str, body: &str| -> (String, String) {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+        let mut c = (0..100)
+            .find_map(|_| {
+                std::net::TcpStream::connect(&addr).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
             .expect("server up");
         write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut s = String::new();
         c.read_to_string(&mut s).unwrap();
         let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
-        (head.lines().next().unwrap_or_default().to_string(), body.to_string())
+        (
+            head.lines().next().unwrap_or_default().to_string(),
+            body.to_string(),
+        )
     };
-    let (root, acme, js) = ("root-0123456789abcdef", "acme-0123456789abcdef", "application/json");
+    let (root, acme, js) = (
+        "root-0123456789abcdef",
+        "acme-0123456789abcdef",
+        "application/json",
+    );
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (st, b) = req("GET", "/api/mcp", root, js, "");
         assert!(st.contains("200"), "{st} {b}");
@@ -704,15 +1298,44 @@ fn serve_mcp_routes() {
         let call = r#"{"server": "echo", "tool": "echo", "arguments": {"text": "hi"}}"#;
         let (st, b) = req("POST", "/api/mcp/call", root, js, call);
         assert!(st.contains("200"), "{st} {b}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap(), serde_json::json!({"content": "hi\n[image]", "is_error": false}));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap(),
+            serde_json::json!({"content": "hi\n[image]", "is_error": false})
+        );
 
         // A customer key, a form post (no CORS preflight in a browser) and an unknown server are refused.
         assert!(req("GET", "/api/mcp", acme, js, "").0.contains("403"));
-        assert!(req("POST", "/api/mcp/call", acme, js, call).0.contains("403"));
-        assert!(req("POST", "/api/mcp/call", root, "text/plain", call).0.contains("415"));
-        assert!(req("POST", "/api/mcp/call", "wrong", js, call).0.contains("401"));
-        assert!(req("POST", "/api/mcp/call", root, js, r#"{"server": "nope", "tool": "x", "arguments": {}}"#).0.contains("502"));
-        assert!(req("POST", "/api/mcp/reload", root, js, "{}").0.contains("200"));
+        assert!(
+            req("POST", "/api/mcp/call", acme, js, call)
+                .0
+                .contains("403")
+        );
+        assert!(
+            req("POST", "/api/mcp/call", root, "text/plain", call)
+                .0
+                .contains("415")
+        );
+        assert!(
+            req("POST", "/api/mcp/call", "wrong", js, call)
+                .0
+                .contains("401")
+        );
+        assert!(
+            req(
+                "POST",
+                "/api/mcp/call",
+                root,
+                js,
+                r#"{"server": "nope", "tool": "x", "arguments": {}}"#
+            )
+            .0
+            .contains("502")
+        );
+        assert!(
+            req("POST", "/api/mcp/reload", root, js, "{}")
+                .0
+                .contains("200")
+        );
     }));
     let _ = p.kill();
     let _ = p.wait();
@@ -726,12 +1349,34 @@ fn keyless_mcp_routes_refuse_a_proxy() {
     use std::io::{Read, Write};
     let dir = std::env::temp_dir().join(format!("strata-serve-mcp-keyless-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--allowed-hosts", "chat.example.com", "--models-dir"]).arg(&dir).arg("--mcp").arg(dir.join("mcp.json"))
-        .stderr(std::process::Stdio::null()).spawn().unwrap();
+        .args([
+            "serve",
+            "--addr",
+            &addr,
+            "--allowed-hosts",
+            "chat.example.com",
+            "--models-dir",
+        ])
+        .arg(&dir)
+        .arg("--mcp")
+        .arg(dir.join("mcp.json"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let get = |headers: &str| -> String {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+        let mut c = (0..100)
+            .find_map(|_| {
+                std::net::TcpStream::connect(&addr).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
             .expect("server up");
         write!(c, "GET /api/mcp HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
         let mut s = String::new();
@@ -758,7 +1403,12 @@ fn reads_a_chunked_body() {
     let raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5;a=b\r\n{\"a\":\r\nA\r\n[1,2,3,4]}\r\n0\r\nX-T: 1\r\n\r\n";
     let r = read_request(&mut raw.as_bytes()).unwrap();
     assert_eq!(r.body, br#"{"a":[1,2,3,4]}"#);
-    let bad = |body: &str| read_request(&mut format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes()).is_err();
+    let bad = |body: &str| {
+        read_request(
+            &mut format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{body}").as_bytes(),
+        )
+        .is_err()
+    };
     assert!(bad("zz\r\nab\r\n0\r\n\r\n"));
     assert!(bad("900000\r\n"));
     assert!(bad("5\r\nab"));
@@ -773,52 +1423,103 @@ static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `serve_parallel_smoke`.
 #[test]
 fn serve_auto_unload_loads_again_on_a_chat() {
-    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
-        eprintln!("SKIP: no STRATA_MODEL"); return
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists())
+    else {
+        eprintln!("SKIP: no STRATA_MODEL");
+        return;
     };
-    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+    if !std::env::var("STRATA_TEST_BACKENDS")
+        .is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda")))
+    {
         eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
-        return
+        return;
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
     for parallel in ["1", "2"] {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", &addr])
-        .spawn().unwrap();
-    let send = |raw: String| -> String {
-        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
-        let _ = c.write_all(raw.as_bytes());
-        let mut s = String::new();
-        let _ = c.read_to_string(&mut s);
-        s
-    };
-    let health = || send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
-    let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
-    let chat = || send(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
-    // Polls `/health` (which must not count as use) until `want` holds, for at most 300 s.
-    let mut until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
-        if want(&health()) { return true; }
-        assert!(p.try_wait().unwrap().is_none(), "server exited");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        false
-    });
-    let result = (|| -> Result<(String, String), String> {
-        if !until(&|h| h.starts_with("HTTP/1.1 200")) { return Err("server did not become healthy".into()) }
-        let first = chat();
-        if !until(&|h| h.contains("\"unloaded\":true")) { return Err("the model was not unloaded".into()) }
-        let second = chat();
-        if health().contains("unloaded") { return Err("the model is still unloaded after a chat".into()) }
-        Ok((first, second))
-    })();
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-    let _ = p.kill();
-    let _ = p.wait();
-    let (first, second) = result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
-    for r in [first, second] { assert!(r.contains("200 OK") && r.contains("\"choices\""), "--parallel {parallel}: {r}"); }
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"])
+            .arg(&model)
+            .args([
+                "--gpu",
+                "--backend",
+                "cuda",
+                "--ctx",
+                "512",
+                "--auto-unload",
+                "2",
+                "--parallel",
+                parallel,
+                "--addr",
+                &addr,
+            ])
+            .spawn()
+            .unwrap();
+        let send = |raw: String| -> String {
+            let Ok(mut c) = std::net::TcpStream::connect(&addr) else {
+                return String::new();
+            };
+            let _ = c.write_all(raw.as_bytes());
+            let mut s = String::new();
+            let _ = c.read_to_string(&mut s);
+            s
+        };
+        let health = || {
+            send(format!(
+                "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ))
+        };
+        let body =
+            r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
+        let chat = || {
+            send(format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        // Polls `/health` (which must not count as use) until `want` holds, for at most 300 s.
+        let mut until = |want: &dyn Fn(&str) -> bool| {
+            (0..3000).any(|_| {
+                if want(&health()) {
+                    return true;
+                }
+                assert!(p.try_wait().unwrap().is_none(), "server exited");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                false
+            })
+        };
+        let result = (|| -> Result<(String, String), String> {
+            if !until(&|h| h.starts_with("HTTP/1.1 200")) {
+                return Err("server did not become healthy".into());
+            }
+            let first = chat();
+            if !until(&|h| h.contains("\"unloaded\":true")) {
+                return Err("the model was not unloaded".into());
+            }
+            let second = chat();
+            if health().contains("unloaded") {
+                return Err("the model is still unloaded after a chat".into());
+            }
+            Ok((first, second))
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &p.id().to_string()])
+            .status();
+        let _ = p.kill();
+        let _ = p.wait();
+        let (first, second) = result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
+        for r in [first, second] {
+            assert!(
+                r.contains("200 OK") && r.contains("\"choices\""),
+                "--parallel {parallel}: {r}"
+            );
+        }
     }
 }
 
@@ -829,10 +1530,15 @@ fn held_stream_writes_a_comment_after_15_seconds() {
     use std::time::{Duration, Instant};
     let (mut out, mut last) = (Vec::new(), Instant::now());
     assert!(held(&mut out, &mut last) && out.is_empty());
-    last = Instant::now().checked_sub(Duration::from_secs(16)).expect("uptime under 16 s");
+    last = Instant::now()
+        .checked_sub(Duration::from_secs(16))
+        .expect("uptime under 16 s");
     assert!(held(&mut out, &mut last));
     assert_eq!(out, b": keep-alive\n\n");
-    assert!(held(&mut out, &mut last) && out.len() == 14, "the comment restarts the 15 s");
+    assert!(
+        held(&mut out, &mut last) && out.len() == 14,
+        "the comment restarts the 15 s"
+    );
 }
 
 /// A stream whose prompt is still running gets an SSE comment at each interval and nothing after the prompt ends;
@@ -845,7 +1551,10 @@ fn a_running_prompt_keeps_the_stream_alive() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (c, _) = l.accept().unwrap();
-    let work = || { std::thread::sleep(Duration::from_millis(330)); 7 };
+    let work = || {
+        std::thread::sleep(Duration::from_millis(330));
+        7
+    };
     assert_eq!(alive_every(&c, None, work), 7);
     assert_eq!(alive_every(&c, Some(Duration::from_millis(100)), work), 7);
     std::thread::sleep(Duration::from_millis(250));

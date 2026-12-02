@@ -3,8 +3,8 @@
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
 use super::{Ffn, GpuModel, HcAt, Mixer};
-use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, SAME_X};
+use crate::cpu_worker::TMAX;
 use crate::expert_cache::MATS;
 use crate::model::Model;
 use crate::weights::Prefetch;
@@ -14,8 +14,34 @@ const STAGE: usize = 16;
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
-struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
-             xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+struct Lay {
+    h: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    rl: usize,
+    wts: usize,
+    ge: usize,
+    ye: usize,
+    shg: usize,
+    shy: usize,
+    sg: usize,
+    hr: usize,
+    xn: usize,
+    lo: usize,
+    hg: usize,
+    pk: usize,
+    pq: usize,
+    pg: usize,
+    pn: usize,
+    pv: usize,
+    inj: usize,
+    mix: usize,
+    mo: usize,
+    emb: usize,
+}
 
 pub(super) struct Scratch {
     pub chunk: usize,
@@ -37,9 +63,15 @@ impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let c = &m.cfg;
         let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() {
+            c.n_layer + 1
+        } else {
+            c.n_layer
+        };
         for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+            if il < c.n_layer && !c.is_moe_layer(il) {
+                continue;
+            }
             let mut b = 0;
             for name in MATS {
                 if let Ok(t) = m.w.layer(il, name) {
@@ -49,48 +81,157 @@ impl Scratch {
             stage_bytes = stage_bytes.max(b);
         }
         let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+        let (nv, kv, channels) = (
+            c.ssm_dt_rank,
+            c.n_head_kv * c.head_dim,
+            c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state,
+        );
         let q = c.n_head * c.head_dim;
         let hd = c.hc_n.max(1) * ne;
         let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
         let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+        let mut take = |n: usize| {
+            let o = at;
+            at += n * chunk;
+            o
+        };
+        let (a, b, c2, d, e) = (
+            take((2 * q).max(channels).max(2 * ne)),
+            take(q.max(c.ssm_d_inner)),
+            take(channels.max(3 * kv).max(if c.idx_top_k > 0 {
+                (1 + 2 * super::QSA_H) * super::QSA_D
+            } else {
+                0
+            })),
+            take(q.max(c.ssm_d_inner)),
+            take(2 * nv),
+        );
         let mix_end = at;
         at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+        let mut take = |n: usize| {
+            let o = at;
+            at += n * chunk;
+            o
+        };
+        let (rl, wts, ge) = (
+            take(c.n_expert),
+            take(k),
+            take((k * c.n_ff_exp).max(c.n_ff)),
+        );
         let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+        let hr = take(if c.hadamard.is_some() { ne } else { 0 }); // Gyro files: the rotated h
         let mut total = at.max(mix_end);
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+        let (
+            mut xn,
+            mut lo,
+            mut hg,
+            mut pk,
+            mut pq,
+            mut pg,
+            mut pn,
+            mut pv,
+            mut inj,
+            mut mix,
+            mut mo,
+            mut emb,
+        ) = Default::default();
         if c.hc_n > 0 {
             at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+            let mut take = |n: usize| {
+                let o = at;
+                at += n * chunk;
+                o
+            };
+            (xn, lo, hg, pk, pq, pg, pn, pv) = (
+                take(hd),
+                take(c.hc_rank),
+                take(hd),
+                take(hd),
+                take(hd),
+                take(hd),
+                take(hd),
+                take(ne),
+            );
             at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
+            let mut take = |n: usize| {
+                let o = at;
+                at += n * chunk;
+                o
+            };
             (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
             total = at;
         } else if c.mhc_streams > 0 {
             let md = c.mhc_streams * ne;
             at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
+            let mut take = |n: usize| {
+                let o = at;
+                at += n * chunk;
+                o
+            };
             xn = take(md);
             at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
+            let mut take = |n: usize| {
+                let o = at;
+                at += n * chunk;
+                o
+            };
             (hg, mix, mo) = (take(md), take(ne), take(ne));
             total = at;
         }
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk,
+            lay: Lay {
+                h,
+                a,
+                b,
+                c: c2,
+                d,
+                e,
+                rl,
+                wts,
+                ge,
+                ye,
+                shg,
+                shy,
+                sg,
+                hr,
+                xn,
+                lo,
+                hg,
+                pk,
+                pq,
+                pg,
+                pn,
+                pv,
+                inj,
+                mix,
+                mo,
+                emb,
+            },
             slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+            feat: if c.eagle3.is_some() {
+                Some(gpu.zeros::<f32>(3 * ne * chunk)?)
+            } else {
+                None
+            },
+            dflash_feat: c
+                .dflash
+                .as_ref()
+                .map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk))
+                .transpose()?,
+            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 {
+                Some(gpu.zeros::<f32>(ne * chunk)?)
+            } else {
+                None
+            },
+            ints: gpu.zeros::<i32>(3 * chunk * k)?,
+            tiles: gpu.zeros::<u64>(2 * n_tiles)?,
+            staging: gpu.zeros::<u8>(if c.is_moe() {
+                3 * STAGE * stage_bytes
+            } else {
+                0
+            })?,
         })
     }
 
@@ -110,7 +251,9 @@ impl GpuModel<'_> {
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let fresh = self.pos == 0;
-        if fresh { self.reset_shortlist(); }
+        if fresh {
+            self.reset_shortlist();
+        }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
             let t0 = std::time::Instant::now();
@@ -130,32 +273,59 @@ impl GpuModel<'_> {
         } else if self.tail().ext_draft.is_some() {
             self.tail_mut().ext_draft_pend.extend_from_slice(tokens);
         }
-        if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        if let Some(ng) = self.ngram.as_mut() {
+            ng.begin(tokens);
+        }
         Ok(r)
     }
 
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it must
     /// leave the current slot's state alone).
-    pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
-        let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
-        if tokens.len() < self.short { return short(self); }
-        anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+    pub fn prefill_with(
+        &mut self,
+        tokens: &[u32],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<f32>> {
+        let short = |s: &mut Self| {
+            let r = s.step_all(tokens);
+            crate::term::prefilled(tokens.len());
+            r
+        };
+        let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else {
+            return short(self);
+        };
+        if tokens.len() < self.short {
+            return short(self);
+        }
+        anyhow::ensure!(
+            self.pos + tokens.len() <= self.ctx,
+            "context full ({} tokens; raise --ctx)",
+            self.ctx
+        );
         self.kv_need(self.cur, self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
-        let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let every = std::env::var("STRATA_PF_ADAPT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
         for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { between(self)?; }
+            if i > 0 {
+                between(self)?;
+            }
             self.prefill_chunk(ch, None, None)?;
             crate::term::prefilled(ch.len());
-            if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+            if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks {
+                self.adapt_experts()?;
+            }
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
         // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing.
-        if self.reset_counts_after_prefill { self.reset_counts(); }
+        if self.reset_counts_after_prefill {
+            self.reset_counts();
+        }
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -176,7 +346,9 @@ impl GpuModel<'_> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu)?; }
+                if adapt && !cache.fully_resident() {
+                    cache.settle(q.m, &*q.gpu)?;
+                }
             }
             p = q.next.as_deref_mut();
         }
@@ -190,14 +362,28 @@ impl GpuModel<'_> {
     /// starts with the same system prompt starts from there. A saved state that a call replaces is parked in host
     /// memory (up to `cache_ram`), and a later call that continues it takes it back, so a side request with another
     /// prompt does not cost the main conversation its cache. Returns the logits and the tokens reused.
-    pub fn prefill_cached(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    pub fn prefill_cached(
+        &mut self,
+        tokens: &[u32],
+        sys: usize,
+        keep: usize,
+    ) -> anyhow::Result<(Vec<f32>, usize)> {
         self.prefill_cached_with(tokens, sys, keep, &mut |_| Ok(()))
     }
 
     /// `prefill_cached` with `prefill_with`'s `between`.
-    pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<(Vec<f32>, usize)> {
-        anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+    pub fn prefill_cached_with(
+        &mut self,
+        tokens: &[u32],
+        sys: usize,
+        keep: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Vec<f32>, usize)> {
+        anyhow::ensure!(
+            sys <= keep && keep < tokens.len(),
+            "prefill_cached: sys {sys}, keep {keep} of {} tokens",
+            tokens.len()
+        );
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
@@ -216,7 +402,9 @@ impl GpuModel<'_> {
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
         self.ext_draft_sync_prompt(tokens)?;
-        if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        if let Some(ng) = self.ngram.as_mut() {
+            ng.begin(tokens);
+        }
         Ok((logits, reused))
     }
 
@@ -226,11 +414,29 @@ impl GpuModel<'_> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        let stashed = self
+            .sys
+            .as_ref()
+            .filter(|_| self.sys_owner == own)
+            .map_or(0, |s| {
+                if tokens[..keep].starts_with(&s.3) {
+                    s.3.len()
+                } else {
+                    0
+                }
+            });
+        let extends = hit > 0
+            && hit >= stashed
+            && self.saved_owner == own
+            && tokens[..keep].starts_with(&self.saved_ids);
         // The longest parked state this prompt continues, if it beats the saved one and the stash.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
-            .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
+        let best = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
+            .max_by_key(|(_, p)| p.ids.len())
+            .map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
             self.unpark(i)?;
@@ -249,7 +455,9 @@ impl GpuModel<'_> {
         };
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
-        if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) {
+            self.sys = None;
+        }
         Ok(reused)
     }
 
@@ -257,31 +465,53 @@ impl GpuModel<'_> {
     /// tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go through the
     /// batched forward in job order; `between` runs between two forwards. Returns per job the logits and the tokens
     /// reused. On an error the jobs' slots are reset.
-    pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+    pub fn prefill_slots(
+        &mut self,
+        jobs: &[(usize, u64, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         let r = self.prefill_slots_run(jobs, between);
-        if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
+        if r.is_err() {
+            for j in jobs {
+                self.use_slot(j.0);
+                self.reset()?;
+            }
+        }
         r
     }
 
-    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+    fn prefill_slots_run(
+        &mut self,
+        jobs: &[(usize, u64, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
-        anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
+        anyhow::ensure!(
+            (1..=cap).contains(&jobs.len()),
+            "prefill_slots: {} prompts, {cap} at most",
+            jobs.len()
+        );
         let dense = self.bt.as_ref().is_some_and(|b| b.dense);
         // Rows of three phases: up to `sys`, up to `keep`, the rest. A model without recurrent state runs them as one
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
         // states of its prompts are stashed or saved.
         let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
         for &(sl, owner, tokens, sys, keep) in jobs {
-            anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
+            anyhow::ensure!(
+                sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx,
+                "prefill_slots: sys {sys}, keep {keep} of {} tokens",
+                tokens.len()
+            );
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
             let n = self.cache_begin(tokens, keep)?;
             if dense {
-                if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
+                if sys > n {
+                    self.pos = sys;
+                    self.stash(&tokens[..sys])?;
+                }
                 if keep > n.max(sys) {
                     self.pos = keep;
                     self.save_state()?;
@@ -289,35 +519,65 @@ impl GpuModel<'_> {
                 }
             }
             self.pos = n;
-            let cut = if dense { [n, n, n] } else { [n, sys.max(n), keep.max(n)] };
-            for (ph, w) in phases.iter_mut().zip([cut[0]..cut[1], cut[1]..cut[2], cut[2]..tokens.len()]) {
+            let cut = if dense {
+                [n, n, n]
+            } else {
+                [n, sys.max(n), keep.max(n)]
+            };
+            for (ph, w) in
+                phases
+                    .iter_mut()
+                    .zip([cut[0]..cut[1], cut[1]..cut[2], cut[2]..tokens.len()])
+            {
                 ph.extend(w.map(|i| (sl, tokens[i], i + 1 == tokens.len())));
             }
             reused.push(n);
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
-        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
+        let splits = jobs
+            .iter()
+            .map(|j| j.2.len())
+            .max()
+            .unwrap()
+            .div_ceil(256)
+            .clamp(1, ATT_SPLITS);
         let (mut out, mut first) = (vec![], true);
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
-                if !first { between(self)?; }
+                if !first {
+                    between(self)?;
+                }
                 first = false;
                 out.extend(self.batch_rows(ch, false)?);
             }
-            if rows.is_empty() || p == 2 { continue; }
+            if rows.is_empty() || p == 2 {
+                continue;
+            }
             for &(sl, owner, tokens, sys, keep) in jobs {
                 let at = if p == 0 { sys } else { keep };
-                if !rows.iter().any(|r| r.0 == sl) { continue; }
+                if !rows.iter().any(|r| r.0 == sl) {
+                    continue;
+                }
                 self.use_slot(sl);
                 self.owner = owner;
-                anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
-                if p == 0 { self.stash(&tokens[..sys])?; } else {
+                anyhow::ensure!(
+                    self.pos == at,
+                    "prefill_slots: slot {sl} at {} after phase {p}, not {at}",
+                    self.pos
+                );
+                if p == 0 {
+                    self.stash(&tokens[..sys])?;
+                } else {
                     self.save_state()?;
                     (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
                 }
             }
         }
-        Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
+        Ok(out
+            .into_iter()
+            .zip(reused)
+            .map(|((_, l), n)| (l, n))
+            .collect())
     }
 
     fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -329,16 +589,25 @@ impl GpuModel<'_> {
             let mut last = 0;
             for ch in tokens.chunks(self.tmax()) {
                 let fill = self.mtp_synced();
-                if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
+                if fill && self.pos > 0 {
+                    let r = self.row_ptr(last);
+                    self.mtp_run(&ch[..1], r, false)?;
+                }
                 logits = self.verify(ch)?.pop().unwrap();
-                if fill && ch.len() > 1 { let r = self.row_ptr(0); self.mtp_run(&ch[1..], r, false)?; }
+                if fill && ch.len() > 1 {
+                    let r = self.row_ptr(0);
+                    self.mtp_run(&ch[1..], r, false)?;
+                }
                 last = ch.len() - 1;
             }
             return Ok(logits);
         }
         for &t in tokens {
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
-            if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
+            if self.pos > 0 && self.mtp_synced() {
+                let r = self.row_ptr(0);
+                self.mtp_run(&[t], r, false)?;
+            }
             logits = self.step(t)?;
         }
         Ok(logits)
@@ -348,7 +617,12 @@ impl GpuModel<'_> {
     /// `rows`: the chunk is a step of a batch (`batch_rows` on a model with recurrent layers or experts): per row its
     /// slot, and the attention splits. Row r runs at the position in `Batch::step` on its own slot's state, the KV
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
-    fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
+    fn prefill_chunk(
+        &mut self,
+        toks: &[u32],
+        input: Option<(&[f32], &[f32])>,
+        rows: Option<(&[usize], usize)>,
+    ) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = self.cache.is_some().then(Prefetch::start);
@@ -357,8 +631,19 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
+                let pe = if self.ple_ring.is_some() {
+                    toks.iter()
+                        .flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                owned = (
+                    toks.iter()
+                        .flat_map(|&tk| self.m.embed(tk).repeat(hcn))
+                        .collect(),
+                    pe,
+                );
                 (&owned.0, &owned.1)
             }
         };
@@ -367,18 +652,35 @@ impl GpuModel<'_> {
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
         g.put(emb, &pf.slab, 0)?;
-        if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
+        if !pe.is_empty() {
+            g.put(pe, &pf.slab, pf.lay.emb)?;
+        }
         g.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
         g.put(&[self.pos as i32 + self.rope_offset, 0], &self.rope_buf, 0)?;
         let mut step = self.step_buf.addr();
         let mut rope = self.rope_buf.addr();
-        if rows.is_some() { step = self.bt.as_ref().unwrap().step.addr(); }
+        if rows.is_some() {
+            step = self.bt.as_ref().unwrap().step.addr();
+        }
         let base = pf.slab.addr();
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
-        let ha = HcAt { xn: at(l.xn), lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
-                        pn: at(l.pn), pv: at(l.pv), gemm: true };
+        let ha = HcAt {
+            xn: at(l.xn),
+            lo: at(l.lo),
+            hg: at(l.hg),
+            inj: at(l.inj),
+            h,
+            hq: 0,
+            emb: at(l.emb),
+            pk: at(l.pk),
+            pq: at(l.pq),
+            pg: at(l.pg),
+            pn: at(l.pn),
+            pv: at(l.pv),
+            gemm: true,
+        };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -388,22 +690,51 @@ impl GpuModel<'_> {
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         // ponytail: the chunked prefill does not fill a hyper-connection draft head (it starts without the prompt:
         // lower acceptance at first, same output). Fill it as one more hc layer here if that costs speed.
-        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
+        let mtp = self
+            .mtp
+            .as_ref()
+            .filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
-        let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
+        let trace = std::env::var("STRATA_NAN_TRACE")
+            .is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
         let mut tr = String::new();
-        let probe = |tr: &mut String, what: &str, b: &Buf, o: u64, w: usize, rows: usize| -> anyhow::Result<()> {
-            if !trace { return Ok(()); }
+        let probe = |tr: &mut String,
+                     what: &str,
+                     b: &Buf,
+                     o: u64,
+                     w: usize,
+                     rows: usize|
+         -> anyhow::Result<()> {
+            if !trace {
+                return Ok(());
+            }
             let v: Vec<f32> = g.get(b, ((o - b.addr()) / 4) as usize, rows * w)?;
-            let max = v.iter().filter(|a| a.is_finite()).fold(0f32, |m, a| m.max(a.abs()));
+            let max = v
+                .iter()
+                .filter(|a| a.is_finite())
+                .fold(0f32, |m, a| m.max(a.abs()));
             tr.push_str(&format!(" {what} {max:.2e}"));
-            if let Some(i) = v.iter().position(|a| !a.is_finite()) { tr.push_str(&format!(" (non-finite row {})", i / w)); }
+            if let Some(i) = v.iter().position(|a| !a.is_finite()) {
+                tr.push_str(&format!(" (non-finite row {})", i / w));
+            }
             Ok(())
         };
-        for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+        for (il, ly) in self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, ly)| (self.first + i, ly))
+            .chain(mtp.map(|mh| (c.n_layer, &mh.layer)))
+        {
             if il < c.n_layer {
-                if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
+                if let (Some(pff), Some(eg)) = (
+                    &pf.feat,
+                    self.mtp
+                        .as_ref()
+                        .and_then(|mh| mh.eagle.as_ref())
+                        .filter(|_| fill),
+                ) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
                             g.dtod(&pf.slab, 4 * r * ne, pff, 4 * (r * 3 + idx) * ne, 4 * ne)?;
@@ -415,10 +746,21 @@ impl GpuModel<'_> {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
-                if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
-                g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?;
+                if skip == 0 {
+                    g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?;
+                }
+                g.dtod(
+                    &pf.slab,
+                    0,
+                    &pf.slab,
+                    4 * (l.h + (1 - skip) * ne),
+                    4 * (t - 1) * ne,
+                )?;
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                let emb: Vec<f32> = toks[skip..]
+                    .iter()
+                    .flat_map(|&tk| self.m.embed(tk))
+                    .collect();
                 g.put(&emb, &pf.slab, 0)?;
                 t -= skip;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
@@ -432,8 +774,14 @@ impl GpuModel<'_> {
             // Hyper-connections / mHC: mixer and FFN outputs go to "mix" and "mo", then into the streams.
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
-            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
-            if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha)?; }
+            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() {
+                (at(l.mix), 0)
+            } else {
+                (x, 2)
+            };
+            if let Some(pl) = &ly.ple {
+                self.ple(pl, x, step, t, &ha)?;
+            }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
                 let s = c.mhc_streams;
                 let md = s * ne;
@@ -443,11 +791,33 @@ impl GpuModel<'_> {
                 }
                 g.rms_norm(at(l.hg), md, ones, at(l.xn), md, md, t, 1e-6)?;
                 if mhc_a.weight.cols % 64 == 0 {
-                    g.gemm_dense(&mhc_a.weight, t, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, 0)?;
+                    g.gemm_dense(
+                        &mhc_a.weight,
+                        t,
+                        at(l.xn),
+                        md,
+                        mhc_a.buf.addr() + 128,
+                        mhc_a.out_dim,
+                        0,
+                    )?;
                 } else {
-                    self.mv(&mhc_a.weight, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, t)?;
+                    self.mv(
+                        &mhc_a.weight,
+                        at(l.xn),
+                        md,
+                        mhc_a.buf.addr() + 128,
+                        mhc_a.out_dim,
+                        t,
+                    )?;
                 }
-                g.hc_mix(at(l.hg), mhc_a.buf.addr(), h, ne, 0x100 | s | (mhc_a.out_dim << 16), t)?;
+                g.hc_mix(
+                    at(l.hg),
+                    mhc_a.buf.addr(),
+                    h,
+                    ne,
+                    0x100 | s | (mhc_a.out_dim << 16),
+                    t,
+                )?;
                 g.rms_norm(h, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
             } else {
                 match (&ly.attn_norm, &ly.hc) {
@@ -457,16 +827,36 @@ impl GpuModel<'_> {
                 }
             }
             match &ly.mixer {
-                Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
+                Mixer::Delta {
+                    qkv,
+                    gate,
+                    beta,
+                    alpha,
+                    dt_bias,
+                    a,
+                    conv_w,
+                    norm,
+                    out,
+                    conv,
+                    s,
+                    ..
+                } => {
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
                     // Rows mode: this layer's part of `Batch::kvt` holds each row's conv and scan state (`batch_rows`).
                     // Rows of one slot scan in order, so a launch takes a run of rows with distinct slots.
-                    let tab = |r0: usize| self.bt.as_ref().map_or(0, |bt| bt.kvt.addr() + (8 * ((il - self.first) * bt.rows + r0) * 2) as u64);
+                    let tab = |r0: usize| {
+                        self.bt.as_ref().map_or(0, |bt| {
+                            bt.kvt.addr() + (8 * ((il - self.first) * bt.rows + r0) * 2) as u64
+                        })
+                    };
                     let runs = |sl: &[usize]| {
                         let mut v = vec![];
                         let mut r0 = 0;
                         for r in 1..=sl.len() {
-                            if r == sl.len() || sl[r0..r].contains(&sl[r]) { v.push((r0, r)); r0 = r; }
+                            if r == sl.len() || sl[r0..r].contains(&sl[r]) {
+                                v.push((r0, r));
+                                r0 = r;
+                            }
                         }
                         v
                     };
@@ -476,11 +866,38 @@ impl GpuModel<'_> {
                     g.prequant_gemm_x(gate, t, h, ne)?;
                     match rows {
                         // A row a slot: each its own conv state, in row order.
-                        Some((sl, _)) => for (r0, r1) in runs(sl) {
-                            let (st, o) = (sl[r0..r1].iter().map(|&s| conv[s].addr()).collect::<Vec<_>>(), (4 * r0 * channels) as u64);
-                            g.conv_silu_rows(at(l.a) + o, tab(r0), &st, conv_w.ptr, at(l.c) + o, channels, c.ssm_conv, eps)?;
-                        },
-                        None => g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
+                        Some((sl, _)) => {
+                            for (r0, r1) in runs(sl) {
+                                let (st, o) = (
+                                    sl[r0..r1]
+                                        .iter()
+                                        .map(|&s| conv[s].addr())
+                                        .collect::<Vec<_>>(),
+                                    (4 * r0 * channels) as u64,
+                                );
+                                g.conv_silu_rows(
+                                    at(l.a) + o,
+                                    tab(r0),
+                                    &st,
+                                    conv_w.ptr,
+                                    at(l.c) + o,
+                                    channels,
+                                    c.ssm_conv,
+                                    eps,
+                                )?;
+                            }
+                        }
+                        None => g.conv_seq(
+                            at(l.a),
+                            conv[self.cur].addr(),
+                            conv_w.ptr,
+                            at(l.c),
+                            channels,
+                            c.ssm_conv,
+                            t,
+                            0,
+                            0,
+                        )?,
                     }
                     // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
                     g.batch(&mut || {
@@ -496,12 +913,46 @@ impl GpuModel<'_> {
                     let scan = || -> anyhow::Result<()> {
                         let scale = 1.0 / (dk as f32).sqrt();
                         match rows {
-                            Some((sl, _)) => for (r0, r1) in runs(sl) {
-                                let st: Vec<u64> = sl[r0..r1].iter().map(|&q| s[q].addr()).collect();
-                                g.deltanet_rows(at(l.c) + (4 * r0 * channels) as u64, tab(r0), &st, eb + (4 * r0 * nv) as u64, eg + (4 * r0 * nv) as u64,
-                                                at(l.d) + (4 * r0 * c.ssm_d_inner) as u64, nk, nv, c.k_interleave, dk, dv, scale, channels)?;
-                            },
-                            None => g.deltanet(at(l.c), s[self.cur].addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
+                            Some((sl, _)) => {
+                                for (r0, r1) in runs(sl) {
+                                    let st: Vec<u64> =
+                                        sl[r0..r1].iter().map(|&q| s[q].addr()).collect();
+                                    g.deltanet_rows(
+                                        at(l.c) + (4 * r0 * channels) as u64,
+                                        tab(r0),
+                                        &st,
+                                        eb + (4 * r0 * nv) as u64,
+                                        eg + (4 * r0 * nv) as u64,
+                                        at(l.d) + (4 * r0 * c.ssm_d_inner) as u64,
+                                        nk,
+                                        nv,
+                                        c.k_interleave,
+                                        dk,
+                                        dv,
+                                        scale,
+                                        channels,
+                                    )?;
+                                }
+                            }
+                            None => g.deltanet(
+                                at(l.c),
+                                s[self.cur].addr(),
+                                eb,
+                                eg,
+                                0,
+                                0,
+                                at(l.d),
+                                nk,
+                                nv,
+                                c.k_interleave,
+                                dk,
+                                dv,
+                                scale,
+                                t,
+                                channels,
+                                0,
+                                0,
+                            )?,
                         }
                         Ok(())
                     };
@@ -511,15 +962,38 @@ impl GpuModel<'_> {
                         scan()?;
                         g.gemm_dense(gate, t, h, ne, at(l.b), c.ssm_d_inner, SAME_X | bf)?;
                     } else {
-                        g.batch(&mut || { scan()?; g.gemm_dense(gate, t, h, ne, at(l.b), c.ssm_d_inner, SAME_X | bf) })?;
+                        g.batch(&mut || {
+                            scan()?;
+                            g.gemm_dense(gate, t, h, ne, at(l.b), c.ssm_d_inner, SAME_X | bf)
+                        })?;
                     }
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
-                    probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
+                    probe(
+                        &mut tr,
+                        "state",
+                        &s[self.cur],
+                        s[self.cur].addr(),
+                        s[self.cur].len() / 4,
+                        1,
+                    )?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
-                    if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
+                    if ly.hc.is_some() {
+                        g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?;
+                    } else {
+                        g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?;
+                    }
                     g.gemm_dense(out, t, at(l.d), c.ssm_d_inner, mx, ne, mact | bf)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
+                Mixer::Attn {
+                    q,
+                    k,
+                    v,
+                    qn,
+                    kn,
+                    o,
+                    sink,
+                    ..
+                } if let Some((_, splits)) = rows => {
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
@@ -528,47 +1002,151 @@ impl GpuModel<'_> {
                     g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
                     g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
                     g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                    g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
-                                sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
+                    let win = c
+                        .swa
+                        .get(il)
+                        .copied()
+                        .unwrap_or(false)
+                        .then_some(c.n_swa)
+                        .unwrap_or(0);
+                    g.rms_norm_rope_qk_rows(
+                        at(l.a),
+                        qs,
+                        qn.ptr,
+                        at(l.b),
+                        nh,
+                        kraw,
+                        kn.ptr,
+                        kk,
+                        nkv,
+                        hd,
+                        eps,
+                        c.n_rot,
+                        step,
+                        c.rope_base,
+                        vv,
+                        kvt,
+                        t,
+                    )?;
+                    g.attn_rows(
+                        at(l.b),
+                        if c.q_gate { at(l.a) } else { 0 },
+                        at(l.d),
+                        bt.attp.addr(),
+                        step,
+                        nh,
+                        nkv,
+                        hd,
+                        1.0 / (hd as f32).sqrt(),
+                        t,
+                        sink.as_ref().map_or(0, |s| s.ptr),
+                        win,
+                        kvt,
+                        splits,
+                    )?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                Mixer::Attn {
+                    q,
+                    k,
+                    v,
+                    qn,
+                    kn,
+                    o,
+                    kc,
+                    vc,
+                    qsa,
+                    sink,
+                } => {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, c.rope_base)?; }
+                    if use_rope {
+                        g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, c.rope_base)?;
+                    }
                     g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, h, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, c.rope_base)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if use_rope {
+                        g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                    }
+                    g.kv_store(
+                        kk,
+                        vv,
+                        kc[self.cur].addr(),
+                        vc[self.cur].addr(),
+                        kv,
+                        t,
+                        step,
+                        hd,
+                    )?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
-                            let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
+                            let (ik, iq, iqn) = (
+                                at(l.c),
+                                at(l.c + n * super::QSA_D),
+                                at(l.c + n * (1 + super::QSA_H) * super::QSA_D),
+                            );
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, a.ring, a.pool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(
+                                ik,
+                                a.ring,
+                                a.pool.addr(),
+                                a.kn.ptr,
+                                step,
+                                t,
+                                c.n_rot,
+                                c.rope_base,
+                                eps,
+                            )?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
-                                g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
+                                g.rope_neox(
+                                    iqn,
+                                    dq,
+                                    t * super::QSA_H,
+                                    super::QSA_H,
+                                    c.n_rot,
+                                    rope,
+                                    c.rope_base,
+                                )?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                    g.qsa_select(
+                                        iqn + (4 * r0 * nq) as u64,
+                                        a.pool.addr(),
+                                        b.score.addr(),
+                                        0,
+                                        b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                        step,
+                                        r0,
+                                        super::QSA_ROWS.min(t - r0),
+                                        b.nbs,
+                                        b.top,
+                                        0,
+                                        b.mw,
+                                    )?;
                                 }
                                 (b.mask.addr(), b.mw)
-                            } else { (0, 0) }
+                            } else {
+                                (0, 0)
+                            }
                         }
                         _ => (0, 0),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
+                    let win = c
+                        .swa
+                        .get(il)
+                        .copied()
+                        .unwrap_or(false)
+                        .then_some(c.n_swa)
+                        .unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
@@ -578,7 +1156,23 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    g.attn_prefill_m(
+                        at(l.b),
+                        kca,
+                        vca,
+                        if c.q_gate { at(l.a) } else { 0 },
+                        at(l.d),
+                        step,
+                        t,
+                        nh,
+                        nkv,
+                        hd,
+                        1.0 / (hd as f32).sqrt(),
+                        qm,
+                        mw,
+                        sink_addr,
+                        win,
+                    )?;
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
@@ -591,14 +1185,44 @@ impl GpuModel<'_> {
                 let s = c.mhc_streams;
                 let md = s * ne;
                 let ones = self.mhc_ones.as_ref().unwrap().addr();
-                g.hc_write(at(l.hg), mx, mhc_a.buf.addr(), ne, 0x100 | s | (mhc_a.out_dim << 16), t, false)?;
+                g.hc_write(
+                    at(l.hg),
+                    mx,
+                    mhc_a.buf.addr(),
+                    ne,
+                    0x100 | s | (mhc_a.out_dim << 16),
+                    t,
+                    false,
+                )?;
                 g.rms_norm(at(l.hg), md, ones, at(l.xn), md, md, t, 1e-6)?;
                 if mhc_f.weight.cols % 64 == 0 {
-                    g.gemm_dense(&mhc_f.weight, t, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, 0)?;
+                    g.gemm_dense(
+                        &mhc_f.weight,
+                        t,
+                        at(l.xn),
+                        md,
+                        mhc_f.buf.addr() + 128,
+                        mhc_f.out_dim,
+                        0,
+                    )?;
                 } else {
-                    self.mv(&mhc_f.weight, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, t)?;
+                    self.mv(
+                        &mhc_f.weight,
+                        at(l.xn),
+                        md,
+                        mhc_f.buf.addr() + 128,
+                        mhc_f.out_dim,
+                        t,
+                    )?;
                 }
-                g.hc_mix(at(l.hg), mhc_f.buf.addr(), h, ne, 0x100 | s | (mhc_f.out_dim << 16), t)?;
+                g.hc_mix(
+                    at(l.hg),
+                    mhc_f.buf.addr(),
+                    h,
+                    ne,
+                    0x100 | s | (mhc_f.out_dim << 16),
+                    t,
+                )?;
                 g.rms_norm(h, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
             } else {
                 match (&ly.post_norm, &ly.hc) {
@@ -633,14 +1257,35 @@ impl GpuModel<'_> {
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
                     g.batch(&mut || {
                         g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
-                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
+                        if let Some(s) = shared {
+                            if let Some(gi) = &s.gate_inp {
+                                g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?;
+                            }
+                        }
                         Ok(())
                     })?;
-                    g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    g.router_topk(
+                        at(l.rl),
+                        c.n_expert,
+                        k,
+                        c.expert_weights_scale,
+                        ids_d,
+                        at(l.wts),
+                        t,
+                        c.router_sigmoid,
+                    )?;
                     let (sh, sg) = match shared {
                         Some(s) => {
                             g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
-                            g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
+                            g.gemm_dense(
+                                &s.up,
+                                t,
+                                h,
+                                ne,
+                                at(l.shg),
+                                c.n_ff_shexp,
+                                1 | SAME_X | bf,
+                            )?;
                             (at(l.shy), if s.gate_inp.is_some() { at(l.sg) } else { 0 })
                         }
                         None => (0, 0),
@@ -651,16 +1296,24 @@ impl GpuModel<'_> {
                     // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
                     if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
-                        anyhow::bail!("prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}; \
-                            lower --chunk (for example --chunk 1024) or --ctx, and try STRATA_NAN_TRACE=1 for a non-finite hidden state", self.pos);
+                        anyhow::bail!(
+                            "prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}; \
+                            lower --chunk (for example --chunk 1024) or --ctx, and try STRATA_NAN_TRACE=1 for a non-finite hidden state",
+                            self.pos
+                        );
                     }
                     let cache = self.cache.as_mut().unwrap();
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
-                    for &e in &ids { off[e as usize + 1] += 1; }
-                    for e in 0..c.n_expert { off[e + 1] += off[e]; }
-                    let (mut fill, mut xrow, mut inv) = (off.clone(), vec![0i32; t * k], vec![0i32; t * k]);
+                    for &e in &ids {
+                        off[e as usize + 1] += 1;
+                    }
+                    for e in 0..c.n_expert {
+                        off[e + 1] += off[e];
+                    }
+                    let (mut fill, mut xrow, mut inv) =
+                        (off.clone(), vec![0i32; t * k], vec![0i32; t * k]);
                     for (i, &e) in ids.iter().enumerate() {
                         let s = &mut fill[e as usize];
                         xrow[*s] = (i / k) as i32;
@@ -672,23 +1325,50 @@ impl GpuModel<'_> {
                     let lx = cache.layer(il).unwrap();
                     let (pool, stride) = cache.base(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
-                    let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
+                    let mut missed: Vec<usize> = (0..c.n_expert)
+                        .filter(used)
+                        .filter(|&e| cache.slot(il, e) < 0)
+                        .collect();
                     // A batch step: the CPU runs a share of the missed experts (each read once for all rows, in RAM)
                     // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
                     // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
                     // RTX 3060, 28 clients with --fixed-experts: all on the CPU 96-100 tok/s, the balanced share 167-168.
                     let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
                         let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
-                        let frac: f64 = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cpu_frac);
+                        let frac: f64 = std::env::var("STRATA_CPU_FRAC")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(self.cpu_frac);
                         let keep = missed.len() - (missed.len() as f64 * frac).round() as usize;
-                        Some((missed.split_off(keep), hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
-                    } else { None };
+                        Some((
+                            missed.split_off(keep),
+                            hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>(),
+                        ))
+                    } else {
+                        None
+                    };
                     if let Some(pre) = &pre {
-                        let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
-                        let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
-                            .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect();
+                        let w: Vec<_> = MATS
+                            .iter()
+                            .map(|name| self.m.w.layer(il, name))
+                            .collect::<anyhow::Result<_>>()?;
+                        let mut rs: Vec<(usize, usize)> = missed
+                            .chunks(STAGE)
+                            .flat_map(|grp| {
+                                w.iter().zip(&lx.mats).flat_map(move |(w, mat)| {
+                                    grp.chunk_by(|a, b| *b == a + 1).map(move |run| {
+                                        (
+                                            w.data.as_ptr() as usize + run[0] * mat.bytes,
+                                            run.len() * mat.bytes,
+                                        )
+                                    })
+                                })
+                            })
+                            .collect();
                         // Overlap NVMe read-ahead for the next MoE layer's hottest cold experts behind this layer's GEMMs.
-                        if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
+                        if let Some(next_il) =
+                            (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some())
+                        {
                             rs.extend(cache.cold_ranges_for_next(self.m, next_il, 16));
                         }
                         pre.send(rs);
@@ -698,18 +1378,52 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % 3 * pf.staging.len() / 3;
-                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(STAGE).enumerate()
-                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64))).collect())
+                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed
+                        .chunks(STAGE)
+                        .enumerate()
+                        .map(|(j, grp)| {
+                            grp.iter()
+                                .enumerate()
+                                .map(|(i, &e)| {
+                                    (
+                                        e,
+                                        lx.mats.each_ref().map(|m| {
+                                            sp + (half(j) + STAGE * m.off + i * m.bytes) as u64
+                                        }),
+                                    )
+                                })
+                                .collect()
+                        })
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
                     // (into the third group s - 3 used, done in step s - 1). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
-                    let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
-                    let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, lx.mats.each_ref().map(|m| pool + (s as usize * stride + m.off) as u64))) }).collect();
-                    let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
+                    let ns = if g.beside_overlaps() {
+                        staged.len().max(1)
+                    } else {
+                        1
+                    };
+                    let res: Vec<(usize, [u64; 3])> = (0..c.n_expert)
+                        .filter(used)
+                        .filter_map(|e| {
+                            let s = cache.slot(il, e);
+                            (s >= 0).then(|| {
+                                (
+                                    e,
+                                    lx.mats
+                                        .each_ref()
+                                        .map(|m| pool + (s as usize * stride + m.off) as u64),
+                                )
+                            })
+                        })
+                        .collect();
+                    let total = res
+                        .iter()
+                        .map(|r| off[r.0 + 1] - off[r.0])
+                        .sum::<usize>()
+                        .max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
                     for &r in &res {
@@ -727,11 +1441,18 @@ impl GpuModel<'_> {
                         steps.push((g0..groups.len(), (s < staged.len()).then_some(s)));
                     }
                     let mut tiles = Vec::new();
-                    let push = |tiles: &mut Vec<u64>, grp: &[(usize, [u64; 3])], mi: usize, base: usize| {
+                    let push = |tiles: &mut Vec<u64>,
+                                grp: &[(usize, [u64; 3])],
+                                mi: usize,
+                                base: usize| {
                         let start = tiles.len() / 2;
                         for &(e, w) in grp {
                             for m0 in (off[e]..off[e + 1]).step_by(GEMM_BM) {
-                                tiles.extend([w[mi], (m0 - base) as u64 | (GEMM_BM.min(off[e + 1] - m0) as u64) << 32]);
+                                tiles.extend([
+                                    w[mi],
+                                    (m0 - base) as u64
+                                        | (GEMM_BM.min(off[e + 1] - m0) as u64) << 32,
+                                ]);
                             }
                         }
                         (start, tiles.len() / 2 - start)
@@ -741,15 +1462,28 @@ impl GpuModel<'_> {
                     // `ge` only, so its tiles count from lo and it quantizes just those rows.
                     let mut spans = Vec::new();
                     for (gs, _) in &steps {
-                        let gu = [0, 1].map(|mi| { let s = tiles.len() / 2; for gi in gs.clone() { push(&mut tiles, &groups[gi], mi, 0); } (s, tiles.len() / 2 - s) });
-                        let downs: Vec<_> = gs.clone().filter(|&gi| !groups[gi].is_empty()).map(|gi| {
-                            let grp = &groups[gi];
-                            let (lo, hi) = (off[grp[0].0], off[grp[grp.len() - 1].0 + 1]);
-                            (push(&mut tiles, grp, 2, lo), lo, hi)
-                        }).collect();
+                        let gu = [0, 1].map(|mi| {
+                            let s = tiles.len() / 2;
+                            for gi in gs.clone() {
+                                push(&mut tiles, &groups[gi], mi, 0);
+                            }
+                            (s, tiles.len() / 2 - s)
+                        });
+                        let downs: Vec<_> = gs
+                            .clone()
+                            .filter(|&gi| !groups[gi].is_empty())
+                            .map(|gi| {
+                                let grp = &groups[gi];
+                                let (lo, hi) = (off[grp[0].0], off[grp[grp.len() - 1].0 + 1]);
+                                (push(&mut tiles, grp, 2, lo), lo, hi)
+                            })
+                            .collect();
                         spans.push((gu, downs));
                     }
-                    anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
+                    anyhow::ensure!(
+                        8 * tiles.len() <= pf.tiles.len(),
+                        "prefill tile list overflow"
+                    );
                     g.put(&tiles, &pf.tiles, 0)?;
                     let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
                     let xrow_d = pf.ints.addr() + 4 * (n * k) as u64;
@@ -757,7 +1491,10 @@ impl GpuModel<'_> {
                     // Gyro files: the routed experts read the rotated h and the rotated SwiGLU output (`config::Hadamard`).
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let (hx, same) = match rot {
-                        Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), at(l.hr), ne, r.block, t)?; (at(l.hr), 0) }
+                        Some((s, r)) => {
+                            g.hadamard(h, 0, s[0].addr(), at(l.hr), ne, r.block, t)?;
+                            (at(l.hr), 0)
+                        }
                         None => (h, SAME_X),
                     };
                     let copy = |j: usize| -> anyhow::Result<()> {
@@ -768,7 +1505,11 @@ impl GpuModel<'_> {
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                g.htod(
+                                    slice,
+                                    &pf.staging,
+                                    half(j) + STAGE * mat.off + i * mat.bytes,
+                                )?;
                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
                                 crate::weights::cold(slice);
                                 i += run.len();
@@ -783,22 +1524,84 @@ impl GpuModel<'_> {
                     let cpu_out = std::thread::scope(|sc| -> anyhow::Result<_> {
                         let job = cpu.as_ref().map(|(cm, hs)| {
                             // Slot s of expert e holds the pair of token xrow[s]; the rows go to `ye` in slot order.
-                            let pairs: Vec<(usize, usize, f32)> = { let (xr, of) = (&xrow, &off); cm.iter().flat_map(|&e| (of[e]..of[e + 1]).map(move |s| (xr[s] as usize, e, 0.0))).collect() };
-                            sc.spawn(move || { let t0 = std::time::Instant::now(); let o = crate::cpu_moe::expert_rows(m, il, hs, &pairs); (o, t0.elapsed()) })
+                            let pairs: Vec<(usize, usize, f32)> = {
+                                let (xr, of) = (&xrow, &off);
+                                cm.iter()
+                                    .flat_map(|&e| {
+                                        (of[e]..of[e + 1]).map(move |s| (xr[s] as usize, e, 0.0))
+                                    })
+                                    .collect()
+                            };
+                            sc.spawn(move || {
+                                let t0 = std::time::Instant::now();
+                                let o = crate::cpu_moe::expert_rows(m, il, hs, &pairs);
+                                (o, t0.elapsed())
+                            })
                         });
                         let t0 = std::time::Instant::now();
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
-                                    g.gemm(mg.ty, mg.rows, mg.cols, tp(gu[0].0), gu[0].1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, same)?;
-                                    g.gemm(mu.ty, mu.rows, mu.cols, tp(gu[1].0), gu[1].1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | SAME_X)?;
+                                    g.gemm(
+                                        mg.ty,
+                                        mg.rows,
+                                        mg.cols,
+                                        tp(gu[0].0),
+                                        gu[0].1,
+                                        hx,
+                                        ne,
+                                        t,
+                                        xrow_d,
+                                        at(l.ge),
+                                        c.n_ff_exp,
+                                        same,
+                                    )?;
+                                    g.gemm(
+                                        mu.ty,
+                                        mu.rows,
+                                        mu.cols,
+                                        tp(gu[1].0),
+                                        gu[1].1,
+                                        hx,
+                                        ne,
+                                        t,
+                                        xrow_d,
+                                        at(l.ge),
+                                        c.n_ff_exp,
+                                        1 | SAME_X,
+                                    )?;
                                 }
                                 for &((s0, n0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
-                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), ge, c.n_ff_exp, r.block, hi - lo)?; }
-                                    g.gemm(md.ty, md.rows, md.cols, tp(s0), n0, at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                                    if let Some((s, r)) = rot {
+                                        g.hadamard(
+                                            ge,
+                                            0,
+                                            s[1].addr(),
+                                            ge,
+                                            c.n_ff_exp,
+                                            r.block,
+                                            hi - lo,
+                                        )?;
+                                    }
+                                    g.gemm(
+                                        md.ty,
+                                        md.rows,
+                                        md.cols,
+                                        tp(s0),
+                                        n0,
+                                        at(l.ge) + (4 * lo * c.n_ff_exp) as u64,
+                                        c.n_ff_exp,
+                                        hi - lo,
+                                        0,
+                                        at(l.ye) + (4 * lo * ne) as u64,
+                                        ne,
+                                        0,
+                                    )?;
                                 }
-                                if let Some(j) = *cp { copy(j)?; }
+                                if let Some(j) = *cp {
+                                    copy(j)?;
+                                }
                                 Ok(())
                             })?;
                         }
@@ -820,26 +1623,58 @@ impl GpuModel<'_> {
                     // Balance the CPU against the host's staging loop plus the GPU's wait: move a little of the share
                     // toward the side that finished first.
                     if let Some((tc, tl)) = bal {
-                        self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 }).clamp(0.0, 1.0);
+                        self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 })
+                            .clamp(0.0, 1.0);
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
-                    if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
+                    if let Some(s) = shared {
+                        g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
+                    }
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
-                    probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
+                    probe(
+                        &mut tr,
+                        "experts_gate_up",
+                        &pf.slab,
+                        at(l.ge),
+                        c.n_ff_exp,
+                        t * k,
+                    )?;
                     probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;
                     if shared.is_some() {
-                        probe(&mut tr, "shared_gate_up", &pf.slab, at(l.shg), c.n_ff_shexp, t)?;
+                        probe(
+                            &mut tr,
+                            "shared_gate_up",
+                            &pf.slab,
+                            at(l.shg),
+                            c.n_ff_shexp,
+                            t,
+                        )?;
                         probe(&mut tr, "shared_down", &pf.slab, at(l.shy), ne, t)?;
                         probe(&mut tr, "shared_gate", &pf.slab, at(l.sg), 1, t)?;
                     }
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
-                    g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    g.moe_combine_seq(
+                        fx,
+                        at(l.ye),
+                        at(l.wts),
+                        pf.ints.addr() + 4 * (2 * n * k) as u64,
+                        k,
+                        sh,
+                        sg,
+                        ne,
+                        t,
+                    )?;
+                    if ly.hc.is_some() {
+                        g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?;
+                    }
                 }
             }
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
-            if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
+            if trace {
+                crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos);
+                tr.clear();
+            }
             if il < c.n_layer {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
@@ -852,15 +1687,34 @@ impl GpuModel<'_> {
                             let mut done = 0;
                             while done < t {
                                 let rows = (t - done).min(TMAX);
-                                g.hc_mix(pf.slab.addr() + 4 * (done * c.hc_n * ne) as u64, df.dfg.addr(), dfm.addr() + 4 * (done * ne) as u64, ne, c.hc_n, rows)?;
+                                g.hc_mix(
+                                    pf.slab.addr() + 4 * (done * c.hc_n * ne) as u64,
+                                    df.dfg.addr(),
+                                    dfm.addr() + 4 * (done * ne) as u64,
+                                    ne,
+                                    c.hc_n,
+                                    rows,
+                                )?;
                                 for r in 0..rows {
-                                    g.dtod(dfm, 4 * (done + r) * ne, dff, 4 * ((done + r) * n_ids + idx) * ne, 4 * ne)?;
+                                    g.dtod(
+                                        dfm,
+                                        4 * (done + r) * ne,
+                                        dff,
+                                        4 * ((done + r) * n_ids + idx) * ne,
+                                        4 * ne,
+                                    )?;
                                 }
                                 done += rows;
                             }
                         } else {
                             for r in 0..t {
-                                g.dtod(&pf.slab, 4 * r * ne, dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                                g.dtod(
+                                    &pf.slab,
+                                    4 * r * ne,
+                                    dff,
+                                    4 * (r * n_ids + idx) * ne,
+                                    4 * ne,
+                                )?;
                             }
                         }
                     }
@@ -870,8 +1724,12 @@ impl GpuModel<'_> {
         }
         if rows.is_some() {
             // A --device split: the next part takes the rows' hidden states as its input.
-            let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
-            let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, t * d)?;
+            let Some(nx) = self.next.as_deref_mut() else {
+                return Ok(());
+            };
+            let xs = self
+                .gpu
+                .get::<f32>(&self.pf.as_ref().unwrap().slab, 0, t * d)?;
             return nx.prefill_chunk(toks, Some((&xs, pe)), rows);
         }
         if fill && is_eagle {
@@ -879,7 +1737,15 @@ impl GpuModel<'_> {
             let (lh, slab_h, old_cur_g) = {
                 let pf = self.pf.as_ref().unwrap();
                 let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
-                self.gpu.gemm_dense(&eg.fc, t, pf.feat.as_ref().unwrap().addr(), 3 * ne, pf.slab.addr() + 4 * l.h as u64, ne, 0)?;
+                self.gpu.gemm_dense(
+                    &eg.fc,
+                    t,
+                    pf.feat.as_ref().unwrap().addr(),
+                    3 * ne,
+                    pf.slab.addr() + 4 * l.h as u64,
+                    ne,
+                    0,
+                )?;
                 (l.h, pf.slab.addr() + 4 * l.h as u64, eg.cur_g.addr())
             };
             if self.pos > 0 {
@@ -891,12 +1757,17 @@ impl GpuModel<'_> {
             }
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
-            self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
+            self.gpu
+                .dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
         } else {
-            if let Some(mh) = self.mtp.as_mut().filter(|_| fill) { mh.pos += t; }
+            if let Some(mh) = self.mtp.as_mut().filter(|_| fill) {
+                mh.pos += t;
+            }
             // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran: not with
             // hyper-connections).
-            if !(fill && c.hc_n == 0) { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
+            if !(fill && c.hc_n == 0) {
+                g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
+            }
         }
         if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat
@@ -910,7 +1781,16 @@ impl GpuModel<'_> {
             let (df_ne, df_nkv, df_hd, df_eps) = (dc.n_embd, dc.n_head_kv, dc.head_dim, dc.eps);
             let df_kv = df_nkv * df_hd;
             g.gemm_dense(&df.fc, t, dff.addr(), n_ids * ne, at(l.a), df_ne, 0)?;
-            g.rms_norm(at(l.a), df_ne, df.hidden_norm.ptr, h, df_ne, df_ne, t, df_eps)?;
+            g.rms_norm(
+                at(l.a),
+                df_ne,
+                df.hidden_norm.ptr,
+                h,
+                df_ne,
+                df_ne,
+                t,
+                df_eps,
+            )?;
             g.put(&[df.pos as i32, 0], &df.ctx_step, 0)?;
             let (kraw, kk, vv) = (at(l.c), at(l.c + n * df_kv), at(l.c + 2 * n * df_kv));
             for (li, dl) in df.layers.iter().enumerate() {
@@ -918,9 +1798,20 @@ impl GpuModel<'_> {
                 g.gemm_dense(&dl.k, t, h, df_ne, kraw, df_kv, first_act)?;
                 g.gemm_dense(&dl.v, t, h, df_ne, vv, df_kv, SAME_X)?;
                 g.rms_norm_rope_kv(
-                    kraw, df_hd, dl.kn.ptr, kk,
-                    df_hd, t * df_nkv, df_eps, df_nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
-                    vv, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                    kraw,
+                    df_hd,
+                    dl.kn.ptr,
+                    kk,
+                    df_hd,
+                    t * df_nkv,
+                    df_eps,
+                    df_nkv,
+                    dc.n_rot,
+                    df.ctx_step.addr(),
+                    dc.rope_base,
+                    vv,
+                    dl.kc[self.cur].addr(),
+                    dl.vc[self.cur].addr(),
                 )?;
             }
         }
@@ -929,42 +1820,82 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
-        let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
-        let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
+        let Some(nx) = self.next.as_deref_mut() else {
+            return Ok(());
+        };
+        let xs = self
+            .gpu
+            .get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
         nx.prefill_chunk(toks, Some((&xs, pe)), None)
     }
 
     /// `step_rows` for up to `batch_cap` distinct slots, on the GEMM kernels of prefill: one decode step a row, each
     /// row reading and extending its own slot's KV. Faster than `step_rows` forwards from some row count up; its
     /// logits differ from theirs in the last bits (as prefill's do), so a greedy token at a near-tie can differ.
-    pub fn step_batch(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> { self.batch_rows(rows, true) }
+    pub fn step_batch(
+        &mut self,
+        rows: &[(usize, u32, bool)],
+    ) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        self.batch_rows(rows, true)
+    }
 
     /// `step_batch` over up to `Batch::rows` rows, where adjacent rows of one slot take consecutive positions (K/V of
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
-    fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+    fn batch_rows(
+        &mut self,
+        rows: &[(usize, u32, bool)],
+        all: bool,
+    ) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let t = rows.len();
-        let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| *self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
+        let pos: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(r, &(s, ..))| *self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count())
+            .collect();
         let heads: Vec<usize> = (0..t).filter(|&r| all || rows[r].2).collect();
-        for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
+        for (&(s, ..), &p) in rows.iter().zip(&pos) {
+            self.kv_need(s, p + 1)?;
+        }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
             let bt = self.bt.as_ref().unwrap();
-            anyhow::ensure!((1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
-            if pos.iter().any(|&p| p >= self.ctx) { anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+            anyhow::ensure!(
+                (1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0,
+                "step_batch: {t} rows, {} answers",
+                heads.len()
+            );
+            if pos.iter().any(|&p| p >= self.ctx) {
+                anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx);
+            }
             // Every part of a --device split holds the positions and the cache table of its own layers.
             for q in self.parts() {
                 let (g, bt) = (&q.gpu, q.bt.as_ref().unwrap());
-                g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
+                g.put(
+                    &pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(),
+                    &bt.step,
+                    0,
+                )?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
                 for (i, ly) in q.layers.iter().enumerate() {
-                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s) };
-                    for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
+                    let (a, b) = match &ly.mixer {
+                        Mixer::Attn { kc, vc, .. } => (kc, vc),
+                        Mixer::Delta { conv, s, .. } => (conv, s),
+                    };
+                    for (r, &(sl, ..)) in rows.iter().enumerate() {
+                        table[(i * bt.rows + r) * 2..][..2]
+                            .copy_from_slice(&[a[sl].addr(), b[sl].addr()]);
+                    }
                 }
                 g.put(&table, &bt.kvt, 0)?;
             }
-            let splits = (pos.iter().max().unwrap() + 1).div_ceil(256).clamp(1, crate::backend::ATT_SPLITS);
-            anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
+            let splits = (pos.iter().max().unwrap() + 1)
+                .div_ceil(256)
+                .clamp(1, crate::backend::ATT_SPLITS);
+            anyhow::ensure!(
+                t * splits <= bt.cap * crate::backend::ATT_SPLITS,
+                "step_batch: {t} rows at {splits} splits"
+            );
             let (toks, slots): (Vec<u32>, Vec<usize>) = rows.iter().map(|r| (r.1, r.0)).unzip();
             self.prefill_chunk(&toks, None, Some((&slots, splits)))?;
         }
@@ -972,9 +1903,17 @@ impl GpuModel<'_> {
             // The logits come from the last part of a --device split (only a model with recurrent layers or experts
             // splits here, so the dense forward below runs on one part).
             let tl = self.tail();
-            let (Some(bt), Some(pf)) = (&tl.bt, &tl.pf) else { anyhow::bail!("step_batch: this model decodes with step_rows") };
-            anyhow::ensure!((1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
-            if pos.iter().any(|&p| p >= self.ctx) { anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+            let (Some(bt), Some(pf)) = (&tl.bt, &tl.pf) else {
+                anyhow::bail!("step_batch: this model decodes with step_rows")
+            };
+            anyhow::ensure!(
+                (1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0,
+                "step_batch: {t} rows, {} answers",
+                heads.len()
+            );
+            if pos.iter().any(|&p| p >= self.ctx) {
+                anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx);
+            }
             let c = &self.m.cfg;
             let (g, eps, ne, nvoc) = (&tl.gpu, c.eps, c.n_embd, c.n_vocab);
             let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -984,56 +1923,159 @@ impl GpuModel<'_> {
             let (l, n, step) = (&pf.lay, pf.chunk, bt.step.addr());
             let (x, h) = (at(0), at(l.h));
             if bt.dense {
-            g.put(&rows.iter().flat_map(|r| self.m.embed(r.1)).collect::<Vec<f32>>(), &pf.slab, 0)?;
-            g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
-            let mut table = vec![0u64; self.layers.len() * 2 * bt.rows];
-            for (i, ly) in self.layers.iter().enumerate() {
-                let Mixer::Attn { kc, vc, .. } = &ly.mixer else { unreachable!() };
-                for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[kc[sl].addr(), vc[sl].addr()]); }
-            }
-            g.put(&table, &bt.kvt, 0)?;
-            // The GQA kernel in every regime: with many rows the GPU is full of blocks already, so a head group takes
-            // one block per 256 positions of the longest row (64 rows of 130 positions, 36 layers of Qwen3-4B on a
-            // 3060: 17 ms with the splits of `step_rows`, 3.5 ms so).
-            let splits = (pos.iter().max().unwrap() + 1).div_ceil(256).clamp(1, crate::backend::ATT_SPLITS);
-            anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
-            let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
-            for (i, ly) in self.layers.iter().enumerate() {
-                let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
-                let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
-                g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
-                g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
-                g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
-                g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
-                let win = c.swa.get(self.first + i).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
-                            sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
-                g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
-                g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
-                g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
-                g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
-                g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
-                g.kick()?;
-            }
+                g.put(
+                    &rows
+                        .iter()
+                        .flat_map(|r| self.m.embed(r.1))
+                        .collect::<Vec<f32>>(),
+                    &pf.slab,
+                    0,
+                )?;
+                g.put(
+                    &pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(),
+                    &bt.step,
+                    0,
+                )?;
+                let mut table = vec![0u64; self.layers.len() * 2 * bt.rows];
+                for (i, ly) in self.layers.iter().enumerate() {
+                    let Mixer::Attn { kc, vc, .. } = &ly.mixer else {
+                        unreachable!()
+                    };
+                    for (r, &(sl, ..)) in rows.iter().enumerate() {
+                        table[(i * bt.rows + r) * 2..][..2]
+                            .copy_from_slice(&[kc[sl].addr(), vc[sl].addr()]);
+                    }
+                }
+                g.put(&table, &bt.kvt, 0)?;
+                // The GQA kernel in every regime: with many rows the GPU is full of blocks already, so a head group takes
+                // one block per 256 positions of the longest row (64 rows of 130 positions, 36 layers of Qwen3-4B on a
+                // 3060: 17 ms with the splits of `step_rows`, 3.5 ms so).
+                let splits = (pos.iter().max().unwrap() + 1)
+                    .div_ceil(256)
+                    .clamp(1, crate::backend::ATT_SPLITS);
+                anyhow::ensure!(
+                    t * splits <= bt.cap * crate::backend::ATT_SPLITS,
+                    "step_batch: {t} rows at {splits} splits"
+                );
+                let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
+                for (i, ly) in self.layers.iter().enumerate() {
+                    let (
+                        Mixer::Attn {
+                            q,
+                            k,
+                            v,
+                            qn,
+                            kn,
+                            o,
+                            sink,
+                            ..
+                        },
+                        Ffn::Dense { gate, up, down },
+                    ) = (&ly.mixer, &ly.ffn)
+                    else {
+                        unreachable!()
+                    };
+                    let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
+                    g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
+                    g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
+                    g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
+                    g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
+                    let win = c
+                        .swa
+                        .get(self.first + i)
+                        .copied()
+                        .unwrap_or(false)
+                        .then_some(c.n_swa)
+                        .unwrap_or(0);
+                    g.rms_norm_rope_qk_rows(
+                        at(l.a),
+                        qs,
+                        qn.ptr,
+                        at(l.b),
+                        nh,
+                        kraw,
+                        kn.ptr,
+                        kk,
+                        nkv,
+                        hd,
+                        eps,
+                        c.n_rot,
+                        step,
+                        c.rope_base,
+                        vv,
+                        kvt,
+                        t,
+                    )?;
+                    g.attn_rows(
+                        at(l.b),
+                        if c.q_gate { at(l.a) } else { 0 },
+                        at(l.d),
+                        bt.attp.addr(),
+                        step,
+                        nh,
+                        nkv,
+                        hd,
+                        1.0 / (hd as f32).sqrt(),
+                        t,
+                        sink.as_ref().map_or(0, |s| s.ptr),
+                        win,
+                        kvt,
+                        splits,
+                    )?;
+                    g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
+                    g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
+                    g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
+                    g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
+                    g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                    g.kick()?;
+                }
             }
             // Region a, not h: the next forward's first GEMM reads h, and the backend may keep the quantized rows of
             // the last GEMM input by its address.
             let (on, nr) = (tl.output_norm.as_ref().unwrap().ptr, heads.len());
-            if nr == 0 { vec![] } else {
-            if all { g.rms_norm(x, ne, on, at(l.a), ne, ne, t, eps)?; }
-            else { for (j, &r) in heads.iter().enumerate() { g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?; } }
-            g.gemm_dense(tl.output.as_ref().unwrap(), nr, at(l.a), ne, bt.logits.addr(), nvoc, BATCHED)?;
-            g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
-            let am = g.get::<i32>(&bt.amax, 0, nr)?;
-            heads.iter().zip(am).enumerate()
-                .map(|(j, (&r, tk))| Ok((tk as u32, if rows[r].2 { g.get::<f32>(&bt.logits, j * nvoc, nvoc)? } else { vec![] })))
-                .collect::<anyhow::Result<Vec<_>>>()?
+            if nr == 0 {
+                vec![]
+            } else {
+                if all {
+                    g.rms_norm(x, ne, on, at(l.a), ne, ne, t, eps)?;
+                } else {
+                    for (j, &r) in heads.iter().enumerate() {
+                        g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?;
+                    }
+                }
+                g.gemm_dense(
+                    tl.output.as_ref().unwrap(),
+                    nr,
+                    at(l.a),
+                    ne,
+                    bt.logits.addr(),
+                    nvoc,
+                    BATCHED,
+                )?;
+                g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
+                let am = g.get::<i32>(&bt.amax, 0, nr)?;
+                heads
+                    .iter()
+                    .zip(am)
+                    .enumerate()
+                    .map(|(j, (&r, tk))| {
+                        Ok((
+                            tk as u32,
+                            if rows[r].2 {
+                                g.get::<f32>(&bt.logits, j * nvoc, nvoc)?
+                            } else {
+                                vec![]
+                            },
+                        ))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
             }
         };
         let mut q = Some(&mut *self);
         while let Some(p) = q {
-            for &(s, ..) in rows { *p.slot_pos(s) += 1; }
+            for &(s, ..) in rows {
+                *p.slot_pos(s) += 1;
+            }
             p.row_tokens += t;
             p.after_experts(t, p.row_tokens)?;
             q = p.next.as_deref_mut();

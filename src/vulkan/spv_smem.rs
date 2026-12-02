@@ -81,7 +81,11 @@ const OP_BITCAST: u32 = 124;
 
 /// One instruction: its opcode and its words in the decoded module.
 #[derive(Clone, Copy)]
-struct Inst { op: u16, at: usize, n: usize }
+struct Inst {
+    op: u16,
+    at: usize,
+    n: usize,
+}
 
 /// A parsed module: the words plus the definitions the accounting needs.
 struct Module {
@@ -98,29 +102,68 @@ struct Module {
 
 impl Module {
     fn parse(code: &[u8]) -> Result<Module> {
-        ensure!(code.len() % 4 == 0, "SPIR-V is {} bytes, not a multiple of 4", code.len());
-        let words: Vec<u32> = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        ensure!(words.first() == Some(&MAGIC), "not a SPIR-V module (magic {:#x})", words.first().copied().unwrap_or(0));
-        let mut m = Module { words, spec_ids: HashMap::new(), consts: HashMap::new(), types: HashMap::new(), workgroup: vec![] };
-        let mut i = 5;  // Skip the magic, version, generator, bound and schema words.
+        ensure!(
+            code.len() % 4 == 0,
+            "SPIR-V is {} bytes, not a multiple of 4",
+            code.len()
+        );
+        let words: Vec<u32> = code
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        ensure!(
+            words.first() == Some(&MAGIC),
+            "not a SPIR-V module (magic {:#x})",
+            words.first().copied().unwrap_or(0)
+        );
+        let mut m = Module {
+            words,
+            spec_ids: HashMap::new(),
+            consts: HashMap::new(),
+            types: HashMap::new(),
+            workgroup: vec![],
+        };
+        let mut i = 5; // Skip the magic, version, generator, bound and schema words.
         while i < m.words.len() {
             let w = m.words[i];
             let (n, op) = ((w >> 16) as usize, w as u16);
-            ensure!(n > 0 && i + n <= m.words.len(), "truncated SPIR-V instruction at word {i}");
+            ensure!(
+                n > 0 && i + n <= m.words.len(),
+                "truncated SPIR-V instruction at word {i}"
+            );
             let inst = Inst { op, at: i, n };
             match op {
                 OP_DECORATE if n >= 4 && m.words[i + 2] == DECORATION_SPEC_ID => {
                     m.spec_ids.insert(m.words[i + 1], m.words[i + 3]);
                 }
-                OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_TRUE
-                | OP_SPEC_CONSTANT_FALSE | OP_SPEC_CONSTANT_COMPOSITE | OP_SPEC_CONSTANT_OP if n >= 3 => {
+                OP_CONSTANT
+                | OP_CONSTANT_TRUE
+                | OP_CONSTANT_FALSE
+                | OP_SPEC_CONSTANT
+                | OP_SPEC_CONSTANT_TRUE
+                | OP_SPEC_CONSTANT_FALSE
+                | OP_SPEC_CONSTANT_COMPOSITE
+                | OP_SPEC_CONSTANT_OP
+                    if n >= 3 =>
+                {
                     m.consts.insert(m.words[i + 2], inst);
                 }
-                OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_ARRAY
-                | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_STRUCT | OP_TYPE_POINTER if n >= 2 => {
+                OP_TYPE_BOOL
+                | OP_TYPE_INT
+                | OP_TYPE_FLOAT
+                | OP_TYPE_VECTOR
+                | OP_TYPE_MATRIX
+                | OP_TYPE_ARRAY
+                | OP_TYPE_RUNTIME_ARRAY
+                | OP_TYPE_STRUCT
+                | OP_TYPE_POINTER
+                    if n >= 2 =>
+                {
                     m.types.insert(m.words[i + 1], inst);
                 }
-                OP_VARIABLE if n >= 4 && m.words[i + 3] == STORAGE_WORKGROUP => m.workgroup.push(m.words[i + 1]),
+                OP_VARIABLE if n >= 4 && m.words[i + 3] == STORAGE_WORKGROUP => {
+                    m.workgroup.push(m.words[i + 1])
+                }
                 _ => {}
             }
             i += n;
@@ -129,22 +172,34 @@ impl Module {
     }
 
     /// The words of an instruction.
-    fn inst_words(&self, inst: Inst) -> &[u32] { &self.words[inst.at..inst.at + inst.n] }
+    fn inst_words(&self, inst: Inst) -> &[u32] {
+        &self.words[inst.at..inst.at + inst.n]
+    }
 
     /// The value of the constant `id` with the pipeline's specialization map `spec` in effect. A `SpecId` constant
     /// the map does not name keeps the module's default, as in a pipeline that overrides only some constants.
     fn value(&self, id: u32, spec: &HashMap<u32, u32>) -> Result<u32> {
-        if let Some(&v) = self.spec_ids.get(&id).and_then(|cid| spec.get(cid)) { return Ok(v); }
-        let inst = self.consts.get(&id).with_context(|| format!("id {id} is not a constant"))?;
+        if let Some(&v) = self.spec_ids.get(&id).and_then(|cid| spec.get(cid)) {
+            return Ok(v);
+        }
+        let inst = self
+            .consts
+            .get(&id)
+            .with_context(|| format!("id {id} is not a constant"))?;
         let w = self.inst_words(*inst);
         Ok(match inst.op {
             OP_CONSTANT | OP_SPEC_CONSTANT => {
-                ensure!(w.len() == 4, "constant {id} is 64-bit or composite; Workgroup sizes take 32-bit constants");
+                ensure!(
+                    w.len() == 4,
+                    "constant {id} is 64-bit or composite; Workgroup sizes take 32-bit constants"
+                );
                 w[3]
             }
             OP_CONSTANT_TRUE | OP_SPEC_CONSTANT_TRUE => 1,
             OP_CONSTANT_FALSE | OP_SPEC_CONSTANT_FALSE => 0,
-            OP_SPEC_CONSTANT_OP => self.eval(w[3], &w[4..], spec).with_context(|| format!("id {id}"))?,
+            OP_SPEC_CONSTANT_OP => self
+                .eval(w[3], &w[4..], spec)
+                .with_context(|| format!("id {id}"))?,
             op => bail!("opcode {op} defines a constant in an unsupported way"),
         })
     }
@@ -152,7 +207,9 @@ impl Module {
     /// Evaluate an `OpSpecConstantOp`.
     fn eval(&self, op: u32, args: &[u32], spec: &HashMap<u32, u32>) -> Result<u32> {
         let arg = |i: usize| -> Result<u32> {
-            let id = *args.get(i).with_context(|| format!("opcode {op} has no operand {i}"))?;
+            let id = *args
+                .get(i)
+                .with_context(|| format!("opcode {op} has no operand {i}"))?;
             self.value(id, spec)
         };
         let unary = |f: &dyn Fn(u32) -> u32| -> Result<u32> { Ok(f(arg(0)?)) };
@@ -218,19 +275,27 @@ impl Module {
             OP_BITWISE_AND => binary(&|a, b| a & b),
             OP_NOT => unary(&|a| !a),
             OP_U_CONVERT | OP_S_CONVERT | OP_BITCAST => unary(&|a| a),
-            op => bail!("unsupported OpSpecConstantOp opcode {op} (a Workgroup size depends on it)"),
+            op => {
+                bail!("unsupported OpSpecConstantOp opcode {op} (a Workgroup size depends on it)")
+            }
         }
     }
 
     /// `(bytes, alignment)` of the Workgroup-storage type `ty`, std430 layout.
     fn layout(&self, ty: u32, spec: &HashMap<u32, u32>) -> Result<(u64, u64)> {
-        let inst = self.types.get(&ty).with_context(|| format!("type id {ty} is not a type"))?;
+        let inst = self
+            .types
+            .get(&ty)
+            .with_context(|| format!("type id {ty} is not a type"))?;
         let w = self.inst_words(*inst);
         match inst.op {
             OP_TYPE_BOOL => Ok((4, 4)),
             OP_TYPE_INT | OP_TYPE_FLOAT => {
                 let bits = *w.get(2).context("type without a width")? as u64;
-                ensure!(bits % 8 == 0 && bits <= 64, "type id {ty}: {bits}-bit scalars are not supported in Workgroup sizes");
+                ensure!(
+                    bits % 8 == 0 && bits <= 64,
+                    "type id {ty}: {bits}-bit scalars are not supported in Workgroup sizes"
+                );
                 Ok((bits / 8, bits / 8))
             }
             OP_TYPE_VECTOR => {
@@ -238,14 +303,20 @@ impl Module {
                 let n = w[3] as u64;
                 Ok((c * n, if n == 2 { 2 * c } else { 4 * c }))
             }
-            OP_TYPE_MATRIX => bail!("OpTypeMatrix (type id {ty}) in Workgroup storage is not modelled"),
+            OP_TYPE_MATRIX => {
+                bail!("OpTypeMatrix (type id {ty}) in Workgroup storage is not modelled")
+            }
             OP_TYPE_ARRAY => {
                 let (c, a) = self.layout(w[2], spec)?;
                 let n = self.value(w[3], spec)? as u64;
                 Ok((round_up(c, a) * n, a))
             }
-            OP_TYPE_RUNTIME_ARRAY => bail!("OpTypeRuntimeArray (type id {ty}) in Workgroup storage has no known size"),
-            OP_TYPE_STRUCT => bail!("OpTypeStruct (type id {ty}) in Workgroup storage is not modelled"),
+            OP_TYPE_RUNTIME_ARRAY => {
+                bail!("OpTypeRuntimeArray (type id {ty}) in Workgroup storage has no known size")
+            }
+            OP_TYPE_STRUCT => {
+                bail!("OpTypeStruct (type id {ty}) in Workgroup storage is not modelled")
+            }
             OP_TYPE_POINTER => self.layout(w[3], spec),
             op => bail!("opcode {op} (type id {ty}) is not a sized type"),
         }
@@ -254,21 +325,30 @@ impl Module {
     /// Workgroup bytes the module needs with the pipeline's `spec` (ids 0 .. n-1) and the split K/V modes.
     fn shared_bytes_modes(&self, kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32) -> Result<u32> {
         let mut map = HashMap::with_capacity(spec.len() + 2);
-        for (i, &v) in spec.iter().enumerate() { map.insert(i as u32, v); }
-        map.insert(15, kv_k);  // as Vk::pipeline: KV_MODE and VKV_MODE, common.glsl
+        for (i, &v) in spec.iter().enumerate() {
+            map.insert(i as u32, v);
+        }
+        map.insert(15, kv_k); // as Vk::pipeline: KV_MODE and VKV_MODE, common.glsl
         map.insert(16, kv_v);
         let mut total = 0u64;
         for &ty in &self.workgroup {
-            let (size, align) = self.layout(ty, &map).with_context(|| format!("kernel {kernel}"))?;
+            let (size, align) = self
+                .layout(ty, &map)
+                .with_context(|| format!("kernel {kernel}"))?;
             total += round_up(size, align);
-            ensure!(total <= u32::MAX as u64, "kernel {kernel}: Workgroup memory size overflows u32");
+            ensure!(
+                total <= u32::MAX as u64,
+                "kernel {kernel}: Workgroup memory size overflows u32"
+            );
         }
         Ok(total as u32)
     }
 }
 
 /// Round `v` up to a multiple of `a`.
-fn round_up(v: u64, a: u64) -> u64 { v.div_ceil(a.max(1)) * a.max(1) }
+fn round_up(v: u64, a: u64) -> u64 {
+    v.div_ceil(a.max(1)) * a.max(1)
+}
 
 /// Bytes of `Workgroup` shared memory kernel `kernel` needs with specialization constants `spec` (ids 0 .. n-1, and
 /// constant 15 = K mode and 16 = V mode), computed from the committed SPIR-V in `src/vulkan/spv/`. No GPU and no pipeline.
@@ -278,7 +358,10 @@ pub fn shared_bytes(kernel: &str, spec: &[u32], kv_mode: u32) -> Result<u32> {
 
 /// `shared_bytes` with independent K and V cache modes (specialization constants 15 and 16).
 pub fn shared_bytes_split(kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32) -> Result<u32> {
-    let (name, code) = super::SPV.iter().find(|s| s.0 == kernel).map(|s| (s.0, s.1))
+    let (name, code) = super::SPV
+        .iter()
+        .find(|s| s.0 == kernel)
+        .map(|s| (s.0, s.1))
         .with_context(|| format!("no Vulkan kernel {kernel}"))?;
     // Parsed modules are immutable and reused: pipelines are created once per specialization, but a preflight
     // walks many (kernel, spec) pairs of the same module.
@@ -298,11 +381,24 @@ pub fn shared_bytes_split(kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32) -> R
 
 /// `shared_bytes`, refusing when it exceeds `limit`: the driver accepts such a pipeline and faults at dispatch
 /// (`Xid 13 SKEDCHECK18_L1_CONFIG_TOO_SMALL` on Volta). Returns the size when it fits.
-pub fn check_shared_memory(kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32, limit: u32) -> Result<u32> {
+pub fn check_shared_memory(
+    kernel: &str,
+    spec: &[u32],
+    kv_k: u32,
+    kv_v: u32,
+    limit: u32,
+) -> Result<u32> {
     let bytes = shared_bytes_split(kernel, spec, kv_k, kv_v)?;
-    ensure!(bytes <= limit, "vulkan: kernel {kernel} with specialization [[{}]] needs {bytes} bytes of shared memory; \
+    ensure!(
+        bytes <= limit,
+        "vulkan: kernel {kernel} with specialization [[{}]] needs {bytes} bytes of shared memory; \
         this device allows {limit} (maxComputeSharedMemorySize). If the card really has more (the AMD Windows driver reports 32768 on a 9070 XT), \
-        set STRATA_VK_SMEM_LIMIT=49152; no kernel needs more", spec.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        set STRATA_VK_SMEM_LIMIT=49152; no kernel needs more",
+        spec.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(bytes)
 }
 
@@ -313,21 +409,44 @@ mod tests {
     /// The measured values of the committed SPIR-V (also asserted by `tests/backend.rs shared_memory`).
     #[test]
     fn shared_memory_matches_the_committed_spirv() {
-        assert_eq!(shared_bytes("gemmi_dp", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);  // Q2_K: KS = 16
-        assert_eq!(shared_bytes("gemmi_dp", &[0, 21, 110, 0, 0], 0).unwrap(), 40960);  // IQ3_S: KS = 32
+        assert_eq!(
+            shared_bytes("gemmi_dp", &[0, 10, 84, 0, 0], 0).unwrap(),
+            49152
+        ); // Q2_K: KS = 16
+        assert_eq!(
+            shared_bytes("gemmi_dp", &[0, 21, 110, 0, 0], 0).unwrap(),
+            40960
+        ); // IQ3_S: KS = 32
         // The COOP variant reads the IQ tables from the buffer too (a shared copy made it ask for 49168, 16 over 48 KB).
         assert_eq!(shared_bytes("gemmi", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);
-        assert_eq!(shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(), 40960);
-        assert_eq!(shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(), 20992);
+        assert_eq!(
+            shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(),
+            40960
+        );
+        assert_eq!(
+            shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(),
+            20992
+        );
     }
 
     #[test]
     fn shared_memory_refusal_names_the_kernel_spec_and_both_sizes() {
-        let e = check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 40960).unwrap_err().to_string();
-        for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "49152", "40960", "maxComputeSharedMemorySize"] {
+        let e = check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 40960)
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "gemmi_dp",
+            "[0, 10, 84, 0, 0]",
+            "49152",
+            "40960",
+            "maxComputeSharedMemorySize",
+        ] {
             assert!(e.contains(want), "{e:?} does not contain {want:?}");
         }
-        assert_eq!(check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 49152).unwrap(), 49152);
+        assert_eq!(
+            check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 49152).unwrap(),
+            49152
+        );
     }
 
     /// Every weight kernel the preflight names has a computable Workgroup size for every GPU weight type: a shader or
@@ -336,39 +455,84 @@ mod tests {
     fn shared_memory_of_every_weight_kernel_and_type() {
         use crate::quant::GgmlType;
         // The kernels `Vk::preflight` reaches, with the extra constants of gemv_q (NT) and gemv_f (NT, 32 * wpb).
-        let kernels = ["gemm_f", "gemm_f_dp", "gemm_fs", "gemmi", "gemmi_dp", "gemmi_s", "gemmi_16", "gemmi_s_16", "gemv_q", "gemv_f", "moe_gemv_q",
-            "moe_gemv_f", "dequant"];
+        let kernels = [
+            "gemm_f",
+            "gemm_f_dp",
+            "gemm_fs",
+            "gemmi",
+            "gemmi_dp",
+            "gemmi_s",
+            "gemmi_16",
+            "gemmi_s_16",
+            "gemv_q",
+            "gemv_f",
+            "moe_gemv_q",
+            "moe_gemv_f",
+            "dequant",
+        ];
         let mut worst = (0u32, String::new(), Vec::new());
         // Kernels a device without cooperative matrices runs (the V100): `gemm_raw` picks the _dp ones.
-        let v100 = ["gemm_f_dp", "gemmi_dp", "gemv_q", "gemv_f", "moe_gemv_q", "moe_gemv_f", "dequant"];
+        let v100 = [
+            "gemm_f_dp",
+            "gemmi_dp",
+            "gemv_q",
+            "gemv_f",
+            "moe_gemv_q",
+            "moe_gemv_f",
+            "dequant",
+        ];
         let mut worst_v100 = (0u32, String::new(), Vec::new());
         for id in 0..64u32 {
-            let Ok(ty) = GgmlType::from_u32(id) else { continue };
-            if !ty.gpu("vulkan") { continue }  // F16: uploaded as F32
+            let Ok(ty) = GgmlType::from_u32(id) else {
+                continue;
+            };
+            if !ty.gpu("vulkan") {
+                continue;
+            } // F16: uploaded as F32
             // As Vk::wspec: llama numerics 0, the ggml type id, the super-block bytes, and the table address (the
             // arrays are not sized by it).
-            let ws = [0, id, (ty.block_bytes() * 256 / ty.block_elems()) as u32, 0, 0];
-            let specs: Vec<(&str, Vec<u32>)> = kernels.iter().flat_map(|&k| {
-                let extra: &[u32] = match k {
-                    "gemv_q" => &[4],  // NT, the most inputs a GEMV takes
-                    "gemv_f" => &[4, 256],  // NT, 32 * wpb for a tall matrix
-                    _ => &[],
-                };
-                vec![(k, [&ws[..], extra].concat())]
-            }).collect();
+            let ws = [
+                0,
+                id,
+                (ty.block_bytes() * 256 / ty.block_elems()) as u32,
+                0,
+                0,
+            ];
+            let specs: Vec<(&str, Vec<u32>)> = kernels
+                .iter()
+                .flat_map(|&k| {
+                    let extra: &[u32] = match k {
+                        "gemv_q" => &[4],      // NT, the most inputs a GEMV takes
+                        "gemv_f" => &[4, 256], // NT, 32 * wpb for a tall matrix
+                        _ => &[],
+                    };
+                    vec![(k, [&ws[..], extra].concat())]
+                })
+                .collect();
             for (k, spec) in specs {
-                let bytes = shared_bytes(k, &spec, 0).unwrap_or_else(|e| panic!("{k} with {}: {e:#}", ty.name()));
-                if bytes > worst.0 { worst = (bytes, k.to_string(), spec.clone()); }
-                if v100.contains(&k) && bytes > worst_v100.0 { worst_v100 = (bytes, k.to_string(), spec); }
+                let bytes = shared_bytes(k, &spec, 0)
+                    .unwrap_or_else(|e| panic!("{k} with {}: {e:#}", ty.name()));
+                if bytes > worst.0 {
+                    worst = (bytes, k.to_string(), spec.clone());
+                }
+                if v100.contains(&k) && bytes > worst_v100.0 {
+                    worst_v100 = (bytes, k.to_string(), spec);
+                }
             }
         }
-        eprintln!("largest Workgroup size: {} bytes ({}, {:?}); without cooperative matrices: {} bytes ({}, {:?})",
-            worst.0, worst.1, worst.2, worst_v100.0, worst_v100.1, worst_v100.2);
+        eprintln!(
+            "largest Workgroup size: {} bytes ({}, {:?}); without cooperative matrices: {} bytes ({}, {:?})",
+            worst.0, worst.1, worst.2, worst_v100.0, worst_v100.1, worst_v100.2
+        );
         // On Volta the _dp kernels must fit 49152 exactly (gemmi_dp with Q2_K needs all of it); the COOP gemmi
         // variants carry the IQ lookup tables and go over it, which is why they are only created where cooperative
         // matrices (and a larger limit) exist.
-        assert!(worst_v100.0 <= 49152, "{} needs {} bytes of Workgroup memory with cooperative matrices off",
-            worst_v100.1, worst_v100.0);
+        assert!(
+            worst_v100.0 <= 49152,
+            "{} needs {} bytes of Workgroup memory with cooperative matrices off",
+            worst_v100.1,
+            worst_v100.0
+        );
     }
 
     /// PR 120: without TurboQuant the prompt attention fits NVIDIA's 48 KB for every other KV type.
@@ -377,7 +541,10 @@ mod tests {
         for kernel in ["attn_prefill_64", "attn_prefill_128", "attn_prefill_256"] {
             for mode in 0..=3u32 {
                 let bytes = shared_bytes_split(kernel, &[], mode, mode).unwrap();
-                assert!(bytes <= 49152, "{kernel} with kv_mode={mode} needs {bytes} bytes (> 49152)");
+                assert!(
+                    bytes <= 49152,
+                    "{kernel} with kv_mode={mode} needs {bytes} bytes (> 49152)"
+                );
             }
         }
     }

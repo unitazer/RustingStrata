@@ -3,23 +3,38 @@
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
-    for ((o, v), w) in out.iter_mut().zip(x).zip(w) { *o = v * s * w; }
+    for ((o, v), w) in out.iter_mut().zip(x).zip(w) {
+        *o = v * s * w;
+    }
 }
 
 pub fn l2_norm(x: &mut [f32], eps: f32) {
     let s = 1.0 / x.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
-    for v in x { *v *= s; }
+    for v in x {
+        *v *= s;
+    }
 }
 
-pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
-pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
-pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
 
 pub fn softmax(x: &mut [f32]) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut s = 0.0;
-    for v in x.iter_mut() { *v = (*v - m).exp(); s += *v; }
-    for v in x { *v /= s; }
+    for v in x.iter_mut() {
+        *v = (*v - m).exp();
+        s += *v;
+    }
+    for v in x {
+        *v /= s;
+    }
 }
 
 /// Softmax over `x` plus one extra learnable logit (`sink`, the attention sink): the sink takes probability
@@ -28,8 +43,13 @@ pub fn softmax_sink(x: &mut [f32], sink: Option<f32>) {
     let Some(sink) = sink else { return softmax(x) };
     let m = x.iter().cloned().fold(sink, f32::max);
     let mut s = (sink - m).exp();
-    for v in x.iter_mut() { *v = (*v - m).exp(); s += *v; }
-    for v in x { *v /= s; }
+    for v in x.iter_mut() {
+        *v = (*v - m).exp();
+        s += *v;
+    }
+    for v in x {
+        *v /= s;
+    }
 }
 
 /// NEOX-style rotary embedding on the first `n_rot` dims: pairs (i, i + n_rot/2).
@@ -50,11 +70,15 @@ pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let mean = x.iter().sum::<f32>() / n as f32;
     let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
     let inv = 1.0 / (var + eps).sqrt();
-    for (((o, &v), &wv), &bv) in out.iter_mut().zip(x).zip(w).zip(b) { *o = (v - mean) * inv * wv + bv; }
+    for (((o, &v), &wv), &bv) in out.iter_mut().zip(x).zip(w).zip(b) {
+        *o = (v - mean) * inv * wv + bv;
+    }
 }
 
 /// Quick GELU used by llama.cpp's `ggml_gelu_quick`: `x * sigmoid(1.702 * x)`.
-pub fn gelu_quick(x: f32) -> f32 { x * sigmoid(1.702 * x) }
+pub fn gelu_quick(x: f32) -> f32 {
+    x * sigmoid(1.702 * x)
+}
 
 /// Exact GELU used by llama.cpp's `ggml_gelu` (tanh approximation).
 pub fn gelu(x: f32) -> f32 {
@@ -71,7 +95,11 @@ pub fn rope_vision(x: &mut [f32], y: i32, x_pos: i32, base: f32) {
     let section = half / 2;
     let theta_scale = base.powf(-2.0 / half as f32);
     for i in 0..half {
-        let (pos, local) = if i < section { (y, i) } else { (x_pos, i - section) };
+        let (pos, local) = if i < section {
+            (y, i)
+        } else {
+            (x_pos, i - section)
+        };
         let theta = pos as f32 * theta_scale.powi(local as i32);
         let (s, c) = (theta.sin(), theta.cos());
         let (a, b) = (x[i], x[i + half]);
@@ -87,9 +115,20 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     let theta_scale = base.powf(-2.0 / n_rot as f32);
     let mut ends = [0usize; 4];
     let mut acc = 0;
-    for i in 0..4 { acc += sections[i]; ends[i] = acc; }
+    for i in 0..4 {
+        acc += sections[i];
+        ends[i] = acc;
+    }
     for i in 0..half {
-        let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
+        let sec = if i < ends[0] {
+            0
+        } else if i < ends[1] {
+            1
+        } else if i < ends[2] {
+            2
+        } else {
+            3
+        };
         let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
         let (s, c) = (theta.sin(), theta.cos());
         let (a, b) = (x[i], x[i + half]);
@@ -159,33 +198,67 @@ const DRY_MAX_MATCH: usize = 64;
 
 impl Sampler {
     pub fn greedy() -> Self {
-        Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
+        Sampler {
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            rng: 1,
+            presence: 0.0,
+            frequency: 0.0,
+            repeat: 1.0,
+            last_n: 64,
             seen: Default::default(),
-            dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None }
+            dry_mult: 0.0,
+            dry_base: 1.75,
+            dry_allowed: 2,
+            dry_breakers: Default::default(),
+            tool_tags: None,
+            hist: Vec::new(),
+            in_tool: false,
+            limit: None,
+        }
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
     /// Without them a quantized model that samples greedily (or nearly) falls into loops it never leaves.
     fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {
-        if self.in_tool { return None; }
+        if self.in_tool {
+            return None;
+        }
         let rep = !self.seen.is_empty() && (self.presence != 0.0 || self.frequency != 0.0);
         let dry = self.dry_penalties();
-        let n = if self.repeat == 1.0 { 0 } else { usize::try_from(self.last_n).unwrap_or(usize::MAX) };
+        let n = if self.repeat == 1.0 {
+            0
+        } else {
+            usize::try_from(self.last_n).unwrap_or(usize::MAX)
+        };
         let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
-        if !rep && dry.is_empty() && last.is_empty() { return None; }
+        if !rep && dry.is_empty() && last.is_empty() {
+            return None;
+        }
         let mut l = logits.to_vec();
         (last.sort_unstable(), last.dedup());
         for t in last {
-            if let Some(x) = l.get_mut(t) { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
+            if let Some(x) = l.get_mut(t) {
+                *x = if *x > 0.0 {
+                    *x / self.repeat
+                } else {
+                    *x * self.repeat
+                };
+            }
         }
         if rep {
             for (&t, &n) in &self.seen {
-                if let Some(x) = l.get_mut(t) { *x -= self.presence + self.frequency * n as f32; }
+                if let Some(x) = l.get_mut(t) {
+                    *x -= self.presence + self.frequency * n as f32;
+                }
             }
         }
         for (t, p) in dry {
-            if let Some(x) = l.get_mut(t) { *x -= p; }
+            if let Some(x) = l.get_mut(t) {
+                *x -= p;
+            }
         }
         Some(l)
     }
@@ -193,7 +266,9 @@ impl Sampler {
     /// `penalized`, then the bias and grammar of `limit`.
     fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
         let mut l = self.penalized(logits);
-        if let Some(c) = &self.limit { c.apply(l.get_or_insert_with(|| logits.to_vec()), self.temp <= 0.0); }
+        if let Some(c) = &self.limit {
+            c.apply(l.get_or_insert_with(|| logits.to_vec()), self.temp <= 0.0);
+        }
         l
     }
 
@@ -202,30 +277,59 @@ impl Sampler {
     pub fn dry_penalties(&self) -> Vec<(usize, f32)> {
         let h = &self.hist[self.hist.len().saturating_sub(DRY_WINDOW)..];
         let n = h.len();
-        if self.dry_mult <= 0.0 || n < 2 { return vec![]; }
+        if self.dry_mult <= 0.0 || n < 2 {
+            return vec![];
+        }
         let brk = |t: usize| self.dry_breakers.get(t).copied().unwrap_or(false);
         let last = h[n - 1];
-        if brk(last) { return vec![]; }
+        if brk(last) {
+            return vec![];
+        }
         let mut best: std::collections::HashMap<usize, usize> = Default::default();
         for i in 0..n - 1 {
-            if h[i] != last { continue; }
+            if h[i] != last {
+                continue;
+            }
             let mut len = 1;
-            while len < DRY_MAX_MATCH && len <= i && !brk(h[i - len]) && h[i - len] == h[n - 1 - len] { len += 1; }
+            while len < DRY_MAX_MATCH
+                && len <= i
+                && !brk(h[i - len])
+                && h[i - len] == h[n - 1 - len]
+            {
+                len += 1;
+            }
             let e = best.entry(h[i + 1]).or_insert(0);
             *e = (*e).max(len);
         }
-        best.into_iter().filter(|&(_, len)| len >= self.dry_allowed.max(1))
-            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - self.dry_allowed.max(1)) as i32))).collect()
+        best.into_iter()
+            .filter(|&(_, len)| len >= self.dry_allowed.max(1))
+            .map(|(t, len)| {
+                (
+                    t,
+                    self.dry_mult * self.dry_base.powi((len - self.dry_allowed.max(1)) as i32),
+                )
+            })
+            .collect()
     }
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
     pub fn note(&mut self, t: usize) {
-        if let Some(c) = &mut self.limit { c.accept(t as u32); }
-        if let Some((open, close)) = self.tool_tags {
-            if t == open { self.in_tool = true; return; }
-            if t == close { self.in_tool = false; return; }
+        if let Some(c) = &mut self.limit {
+            c.accept(t as u32);
         }
-        if self.in_tool { return; }
+        if let Some((open, close)) = self.tool_tags {
+            if t == open {
+                self.in_tool = true;
+                return;
+            }
+            if t == close {
+                self.in_tool = false;
+                return;
+            }
+        }
+        if self.in_tool {
+            return;
+        }
         *self.seen.entry(t).or_insert(0) += 1;
         self.hist.push(t);
     }
@@ -252,7 +356,10 @@ impl Sampler {
         let c = self.cands(pen.as_deref().unwrap_or(logits));
         anyhow::ensure!(!c.is_empty(), NON_FINITE);
         let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
-        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q {
+            self.note(d);
+            return Ok(None);
+        }
         let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
         self.note(x);
         Ok(Some(x))
@@ -270,22 +377,41 @@ impl Sampler {
 
     /// Leviathan lossless speculative rejection sampling using draft distribution `q` and target `logits` (`temp > 0`).
     /// Keeps `d` (`None`) with probability `min(1, p(d)/q(d))`, otherwise samples from normalized `max(0, p - q)`.
-    pub fn accept_dist(&mut self, logits: &[f32], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
+    pub fn accept_dist(
+        &mut self,
+        logits: &[f32],
+        d: usize,
+        q: &[(usize, f32)],
+    ) -> anyhow::Result<Option<usize>> {
         let pen = self.adjusted(logits);
         let c = self.cands(pen.as_deref().unwrap_or(logits));
         let total: f32 = c.iter().map(|x| x.1).sum();
         anyhow::ensure!(!c.is_empty() && total > 0.0, NON_FINITE);
         let qd = q.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
-        if qd <= 0.0 { let x = self.draw(&c)?; self.note(x); return Ok(Some(x)); }
+        if qd <= 0.0 {
+            let x = self.draw(&c)?;
+            self.note(x);
+            return Ok(Some(x));
+        }
         let pd = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1) / total;
-        if self.rand() * qd < pd { self.note(d); return Ok(None); }
-        let res: Vec<(usize, f32)> = c.iter().filter_map(|&(id, w)| {
-            let p = w / total;
-            let qv = q.iter().find(|x| x.0 == id).map_or(0.0, |x| x.1);
-            let r = p - qv;
-            (r > 0.0).then_some((id, r))
-        }).collect();
-        let x = if res.is_empty() { self.draw(&c)? } else { self.draw(&res)? };
+        if self.rand() * qd < pd {
+            self.note(d);
+            return Ok(None);
+        }
+        let res: Vec<(usize, f32)> = c
+            .iter()
+            .filter_map(|&(id, w)| {
+                let p = w / total;
+                let qv = q.iter().find(|x| x.0 == id).map_or(0.0, |x| x.1);
+                let r = p - qv;
+                (r > 0.0).then_some((id, r))
+            })
+            .collect();
+        let x = if res.is_empty() {
+            self.draw(&c)?
+        } else {
+            self.draw(&res)?
+        };
         self.note(x);
         Ok(Some(x))
     }
@@ -295,20 +421,41 @@ impl Sampler {
         // The max in 16 lanes, which vectorizes (a scan with `total_cmp` does not): 0.3 ms per token less on a
         // 248K vocabulary, with the logits that are below e^-21 of the best skipped before the divide.
         let ch = logits.chunks_exact(16);
-        let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
-        let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
-            .into_iter().fold(tail, f32::max);
+        let tail = ch
+            .remainder()
+            .iter()
+            .fold(f32::NEG_INFINITY, |a, &x| a.max(x));
+        let m = ch
+            .fold([f32::NEG_INFINITY; 16], |mut a, c| {
+                for j in 0..16 {
+                    a[j] = a[j].max(c[j])
+                }
+                a
+            })
+            .into_iter()
+            .fold(tail, f32::max);
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
-            .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        let mut c: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|x| *x.1 >= lo)
+            .map(|(i, &l)| (i, (l - m) / self.temp))
+            .filter(|x| x.1 > -20.0)
+            .map(|(i, x)| (i, x.exp()))
+            .collect();
         c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
+        if self.top_k > 0 {
+            c.truncate(self.top_k);
+        }
         let total: f32 = c.iter().map(|x| x.1).sum();
         let (mut acc, mut n) = (0.0, c.len());
         for (j, x) in c.iter().enumerate() {
             acc += x.1;
-            if acc >= self.top_p * total { n = j + 1; break; }
+            if acc >= self.top_p * total {
+                n = j + 1;
+                break;
+            }
         }
         c.truncate(n);
         // llama.cpp cuts at logit >= max + ln(min_p), before the temperature; a weight here is that difference
@@ -327,7 +474,9 @@ impl Sampler {
         let mut r = self.rand() * c.iter().map(|x| x.1).sum::<f32>();
         for &(i, p) in c {
             r -= p;
-            if r < 0.0 { return Ok(i); }
+            if r < 0.0 {
+                return Ok(i);
+            }
         }
         Ok(c[c.len() - 1].0)
     }
@@ -348,7 +497,17 @@ mod tests {
     #[test]
     fn min_p_drops_the_unlikely_tokens() {
         let l = [4.0f32.ln(), 2.0f32.ln(), 1.0f32.ln(), 0.5f32.ln()]; // probabilities relative to the best: 1, 1/2, 1/4, 1/8
-        let kept = |temp: f32, min_p: f32| Sampler { temp, min_p, ..Sampler::greedy() }.cands(&l).iter().map(|x| x.0).collect::<Vec<_>>();
+        let kept = |temp: f32, min_p: f32| {
+            Sampler {
+                temp,
+                min_p,
+                ..Sampler::greedy()
+            }
+            .cands(&l)
+            .iter()
+            .map(|x| x.0)
+            .collect::<Vec<_>>()
+        };
         assert_eq!(kept(1.0, 0.0), [0, 1, 2, 3]);
         assert_eq!(kept(1.0, 0.3), [0, 1]);
         assert_eq!(kept(1.0, 0.2), [0, 1, 2]);
@@ -357,8 +516,23 @@ mod tests {
         assert_eq!(kept(0.5, 0.2), [0, 1, 2]);
         assert_eq!(kept(1.0, 1.0), [0]);
         // After top_k.
-        assert_eq!(Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..Sampler::greedy() }.cands(&l).len(), 1);
-        let mut s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..Sampler::greedy() };
+        assert_eq!(
+            Sampler {
+                temp: 1.0,
+                top_k: 1,
+                min_p: 0.01,
+                ..Sampler::greedy()
+            }
+            .cands(&l)
+            .len(),
+            1
+        );
+        let mut s = Sampler {
+            temp: 1.0,
+            min_p: 0.3,
+            rng: 7,
+            ..Sampler::greedy()
+        };
         assert!((0..200).all(|_| s.pick(&l).unwrap() < 2));
     }
 

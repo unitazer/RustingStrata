@@ -4,14 +4,18 @@ use rusting_strata::gguf::Gguf;
 use rusting_strata::model::Model;
 use rusting_strata::net::config::{ClusterConfig, NodeRole};
 use rusting_strata::net::cpu_executor::CpuRangeExecutor;
-use rusting_strata::net::gpu_executor::GpuRangeExecutor;
-use rusting_strata::net::transport::{FramedConnection, HandshakeExpect, HelloParams, accept, bind_listener, server_handshake};
 use rusting_strata::net::executor::StageExecutor;
+use rusting_strata::net::gpu_executor::GpuRangeExecutor;
+use rusting_strata::net::transport::{
+    FramedConnection, HandshakeExpect, HelloParams, accept, bind_listener, server_handshake,
+};
 use rusting_strata::net::worker::{WorkerRuntimeConfig, spawn_worker_with_factory};
 use rusting_strata::{backend, say};
 use std::path::{Path, PathBuf};
 
-use crate::{Engine, load_network_cfg, open_mtp_gguf, physical_cores, set_kv_env_for, vram_margins};
+use crate::{
+    Engine, load_network_cfg, open_mtp_gguf, physical_cores, set_kv_env_for, vram_margins,
+};
 
 pub(crate) fn worker_node_weight(node: &rusting_strata::net::config::NodeConfig) -> f32 {
     if let Some(w) = node.capabilities.gpu_throughput_hint {
@@ -55,7 +59,8 @@ pub(crate) fn worker_bootstrap_range(
         !specs.is_empty(),
         "cluster must include at least one worker node for bootstrap partition"
     );
-    let assignments = bootstrap_contiguous_with_ple(total_layers, &specs, ple_layers, require_rank0_ple)?;
+    let assignments =
+        bootstrap_contiguous_with_ple(total_layers, &specs, ple_layers, require_rank0_ple)?;
     validate_contiguous_assignments(&assignments, total_layers)?;
     let a = assignments
         .into_iter()
@@ -78,7 +83,10 @@ pub(crate) fn worker_range_from_extra(
             let start = u32::try_from(s).context("node.extra.layer_start does not fit u32")?;
             let end = u32::try_from(e).context("node.extra.layer_end does not fit u32")?;
             anyhow::ensure!(end > start, "node.extra layer range must have end > start");
-            Ok(Some(rusting_strata::net::protocol::LayerRange { start, end }))
+            Ok(Some(rusting_strata::net::protocol::LayerRange {
+                start,
+                end,
+            }))
         }
         _ => anyhow::bail!("node.extra must set both layer_start and layer_end, or neither"),
     }
@@ -104,7 +112,10 @@ pub(crate) fn worker_select_model_spec<'a>(
             }
         }
     }
-    let file = model_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let file = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     if !file.is_empty() {
         let mut matches = cfg.models.iter().filter(|m| {
             m.path_hint
@@ -115,7 +126,11 @@ pub(crate) fn worker_select_model_spec<'a>(
                 || m.model_id == file
         });
         if let Some(m) = matches.next() {
-            anyhow::ensure!(matches.next().is_none(), "multiple cluster models match {}", model_path.display());
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "multiple cluster models match {}",
+                model_path.display()
+            );
             return Ok(m);
         }
     }
@@ -203,7 +218,8 @@ pub(crate) fn maybe_handle_worker_remote_shutdown(
     }
     let n = n as usize;
     let head = &peek[..n];
-    let is_http = head.starts_with(b"POST ") || head.starts_with(b"GET ") || head.starts_with(b"PUT ");
+    let is_http =
+        head.starts_with(b"POST ") || head.starts_with(b"GET ") || head.starts_with(b"PUT ");
     if !is_http {
         return Ok(false);
     }
@@ -239,14 +255,23 @@ pub(crate) fn maybe_handle_worker_remote_shutdown(
     Ok(true)
 }
 
-
-fn worker_post_json(url: &str, body: &serde_json::Value, worker_key: Option<&str>) -> anyhow::Result<(u16, serde_json::Value)> {
+fn worker_post_json(
+    url: &str,
+    body: &serde_json::Value,
+    worker_key: Option<&str>,
+) -> anyhow::Result<(u16, serde_json::Value)> {
     let s = serde_json::to_string(body)?;
-    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut req = agent.post(url).header("Content-Type", "application/json");
-    if let Some(k) = worker_key { req = req.header("X-Worker-Key", k); }
-    let mut resp = req.send(s.as_bytes()).map_err(|e| anyhow::anyhow!("POST {url}: {e}"))?;
+    if let Some(k) = worker_key {
+        req = req.header("X-Worker-Key", k);
+    }
+    let mut resp = req
+        .send(s.as_bytes())
+        .map_err(|e| anyhow::anyhow!("POST {url}: {e}"))?;
     let status = resp.status().as_u16();
     let txt = resp.body_mut().read_to_string().unwrap_or_default();
     let v = serde_json::from_str(&txt).unwrap_or_else(|_| serde_json::json!({"raw": txt}));
@@ -254,7 +279,8 @@ fn worker_post_json(url: &str, body: &serde_json::Value, worker_key: Option<&str
 }
 
 fn worker_resp_message(v: &serde_json::Value) -> String {
-    v["error"]["message"].as_str()
+    v["error"]["message"]
+        .as_str()
         .or_else(|| v["message"].as_str())
         .unwrap_or_default()
         .to_string()
@@ -266,14 +292,25 @@ fn worker_auto_should_reregister(msg: &str) -> bool {
 }
 
 fn worker_auto_retryable(status: u16, msg: &str) -> bool {
-    if status == 401 || status == 403 { return false; }
-    let m = msg.to_ascii_lowercase();
-    if m.contains("fingerprint mismatch") || (m.contains("ple") && m.contains("lacks required")) || m.contains("bad auth") {
+    if status == 401 || status == 403 {
         return false;
     }
-    if status == 400 { return false; }
-    if status == 409 || status == 503 || status == 429 { return true; }
-    m.contains("already in progress") || m.contains("retry") || m.contains("active request boundary")
+    let m = msg.to_ascii_lowercase();
+    if m.contains("fingerprint mismatch")
+        || (m.contains("ple") && m.contains("lacks required"))
+        || m.contains("bad auth")
+    {
+        return false;
+    }
+    if status == 400 {
+        return false;
+    }
+    if status == 409 || status == 503 || status == 429 {
+        return true;
+    }
+    m.contains("already in progress")
+        || m.contains("retry")
+        || m.contains("active request boundary")
 }
 
 fn worker_auto_register(
@@ -302,13 +339,17 @@ fn worker_auto_register(
                     return Err(e.context("worker register failed after retries"));
                 }
                 let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
-                say!("worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms");
+                say!(
+                    "worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 continue;
             }
         };
         let ok = status >= 200 && status < 300 && v["ok"].as_bool() == Some(true);
-        if ok { return Ok(v); }
+        if ok {
+            return Ok(v);
+        }
         let msg = worker_resp_message(&v);
         if worker_auto_retryable(status, &msg) {
             attempt += 1;
@@ -316,7 +357,9 @@ fn worker_auto_register(
                 anyhow::bail!("worker register rejected after retries (status {status}): {v}");
             }
             let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
-            say!("worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms");
+            say!(
+                "worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms"
+            );
             std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
             continue;
         }
@@ -334,7 +377,11 @@ fn worker_auto_ready_with_retry(
     worker_key: Option<&str>,
     loaded_range: rusting_strata::net::protocol::LayerRange,
     accept_stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    accepted_rx: &std::sync::mpsc::Receiver<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>,
+    accepted_rx: &std::sync::mpsc::Receiver<(
+        rusting_strata::net::transport::FramedConnection,
+        rusting_strata::net::transport::PeerInfo,
+        std::net::SocketAddr,
+    )>,
 ) -> anyhow::Result<()> {
     let ready_url = format!("{}/api/worker/ready", head_url.trim_end_matches('/'));
     let mut attempt = 0u32;
@@ -355,7 +402,9 @@ fn worker_auto_ready_with_retry(
                     return Err(e.context("worker ready failed after retries"));
                 }
                 let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
-                say!("worker auto-discovery: ready transport error: {e:#}; retry in {backoff_ms}ms");
+                say!(
+                    "worker auto-discovery: ready transport error: {e:#}; retry in {backoff_ms}ms"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 continue;
             }
@@ -369,23 +418,47 @@ fn worker_auto_ready_with_retry(
             };
             if ready_range.start != loaded_range.start || ready_range.end != loaded_range.end {
                 accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Ok((conn, _, peer_addr)) = accepted_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                if let Ok((conn, _, peer_addr)) =
+                    accepted_rx.recv_timeout(std::time::Duration::from_secs(5))
+                {
                     drop(conn);
-                    say!("worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch");
+                    say!(
+                        "worker: dropped orphaned accepted connection from {peer_addr} after ready/assignment mismatch"
+                    );
                 }
-                anyhow::bail!("worker ready assignment {}..{} differs from loaded range {}..{}; restart worker", ready_range.start, ready_range.end, loaded_range.start, loaded_range.end);
+                anyhow::bail!(
+                    "worker ready assignment {}..{} differs from loaded range {}..{}; restart worker",
+                    ready_range.start,
+                    ready_range.end,
+                    loaded_range.start,
+                    loaded_range.end
+                );
             }
             say!("worker auto-discovery: ready with {head_url}");
             return Ok(());
         }
         let msg = worker_resp_message(&resp);
         if worker_auto_should_reregister(&msg) {
-            let reg = worker_auto_register(head_url, advertise_addr, node_id, model_fingerprint, has_gpu, has_ple_table, worker_key)?;
+            let reg = worker_auto_register(
+                head_url,
+                advertise_addr,
+                node_id,
+                model_fingerprint,
+                has_gpu,
+                has_ple_table,
+                worker_key,
+            )?;
             let a = &reg["assignment"];
             let new_start = a["start"].as_u64().unwrap_or(loaded_range.start as u64) as u32;
             let new_end = a["end"].as_u64().unwrap_or(loaded_range.end as u64) as u32;
             if new_start != loaded_range.start || new_end != loaded_range.end {
-                anyhow::bail!("worker auto-discovery: re-register assigned {}..{} but loaded range is {}..{}; restart worker to load new range", new_start, new_end, loaded_range.start, loaded_range.end);
+                anyhow::bail!(
+                    "worker auto-discovery: re-register assigned {}..{} but loaded range is {}..{}; restart worker to load new range",
+                    new_start,
+                    new_end,
+                    loaded_range.start,
+                    loaded_range.end
+                );
             }
             say!("worker auto-discovery: re-registered, retrying ready");
             // retry ready immediately
@@ -397,7 +470,9 @@ fn worker_auto_ready_with_retry(
                 anyhow::bail!("worker ready rejected after retries (status {status}): {resp}");
             }
             let backoff_ms = (500u64 * attempt.min(10) as u64).min(5000);
-            say!("worker auto-discovery: ready retryable status {status}: {msg}; retry in {backoff_ms}ms");
+            say!(
+                "worker auto-discovery: ready retryable status {status}: {msg}; retry in {backoff_ms}ms"
+            );
             std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
             continue;
         }
@@ -407,13 +482,29 @@ fn worker_auto_ready_with_retry(
 
 fn worker_advertise_addr(bind_addr: &str, listen_addr: &str, head_url: &str) -> String {
     let bind_host = bind_addr.rsplit(':').next_back().unwrap_or("");
-    let is_wildcard = bind_addr.starts_with("0.0.0.0:") || bind_addr.starts_with("[::]:") || bind_addr == "0.0.0.0" || bind_addr == "[::]";
+    let is_wildcard = bind_addr.starts_with("0.0.0.0:")
+        || bind_addr.starts_with("[::]:")
+        || bind_addr == "0.0.0.0"
+        || bind_addr == "[::]";
     if !is_wildcard {
         return listen_addr.to_string();
     }
-    let port = listen_addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(9100);
-    let head_hostport = head_url.trim_start_matches("http://").trim_start_matches("https://").split('/').next().unwrap_or(head_url);
-    let target = if head_hostport.contains(':') { head_hostport.to_string() } else { format!("{head_hostport}:80") };
+    let port = listen_addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(9100);
+    let head_hostport = head_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or(head_url);
+    let target = if head_hostport.contains(':') {
+        head_hostport.to_string()
+    } else {
+        format!("{head_hostport}:80")
+    };
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect(&target).is_ok() {
             if let Ok(local) = sock.local_addr() {
@@ -462,23 +553,53 @@ pub(crate) fn run_worker(
     let mut auto_head_url: Option<String> = None;
     let mut auto_advertise_addr: Option<String> = None;
     // Bind early so head can connect back during auto-discovery registration.
-    let mut cluster = if let Some(nc) = &network_config { ClusterConfig::from_path(nc)? } else { ClusterConfig::default() };
-    if cluster.cluster_id.is_empty() { cluster.cluster_id = "auto".to_string(); }
+    let mut cluster = if let Some(nc) = &network_config {
+        ClusterConfig::from_path(nc)?
+    } else {
+        ClusterConfig::default()
+    };
+    if cluster.cluster_id.is_empty() {
+        cluster.cluster_id = "auto".to_string();
+    }
     let listener = bind_listener(&addr).with_context(|| format!("bind worker listener {addr}"))?;
-    let listen_addr = listener.local_addr().context("worker listener local addr")?.to_string();
+    let listen_addr = listener
+        .local_addr()
+        .context("worker listener local addr")?
+        .to_string();
 
     // Accept+handshake is started after model/runtime caps are known, just before ready/add-peer.
-    let (mut accepted_tx, mut accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
+    let (mut accepted_tx, mut accepted_rx) = std::sync::mpsc::sync_channel::<(
+        rusting_strata::net::transport::FramedConnection,
+        rusting_strata::net::transport::PeerInfo,
+        std::net::SocketAddr,
+    )>(1);
     let mut accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (mut cluster, node, assigned_range) = if let Some(nc) = &network_config {
         let _ = nc;
-        let node = cluster.node(&node_id).with_context(|| format!("node {node_id:?} not found in network config"))?.clone();
-        anyhow::ensure!(node.role == NodeRole::Worker, "node {node_id:?} has role {:?}, but `worker` command requires a worker node", node.role);
-        (cluster, node, None::<rusting_strata::net::protocol::LayerRange>)
+        let node = cluster
+            .node(&node_id)
+            .with_context(|| format!("node {node_id:?} not found in network config"))?
+            .clone();
+        anyhow::ensure!(
+            node.role == NodeRole::Worker,
+            "node {node_id:?} has role {:?}, but `worker` command requires a worker node",
+            node.role
+        );
+        (
+            cluster,
+            node,
+            None::<rusting_strata::net::protocol::LayerRange>,
+        )
     } else {
-        let head_addr = head.as_deref().context("either --network-config or --head is required")?;
-        let head_url = if head_addr.starts_with("http://") || head_addr.starts_with("https://") { head_addr.to_string() } else { format!("http://{head_addr}") };
+        let head_addr = head
+            .as_deref()
+            .context("either --network-config or --head is required")?;
+        let head_url = if head_addr.starts_with("http://") || head_addr.starts_with("https://") {
+            head_addr.to_string()
+        } else {
+            format!("http://{head_addr}")
+        };
         let register_url = format!("{}/api/worker/register", head_url.trim_end_matches('/'));
         let advertise_addr = worker_advertise_addr(&addr, &listen_addr, &head_url);
         auto_head_url = Some(head_url.clone());
@@ -492,7 +613,11 @@ pub(crate) fn run_worker(
                 "model_fingerprint": model_fingerprint,
                 "caps": { "cpu_executor": true, "has_gpu": engine.gpu, "has_ple_table": g_raw.tensors.contains_key("per_layer_token_embd.weight") },
             });
-            let (status, v) = match worker_post_json(&register_url, &reg_body, worker_key.as_deref()) {
+            let (status, v) = match worker_post_json(
+                &register_url,
+                &reg_body,
+                worker_key.as_deref(),
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     reg_attempt += 1;
@@ -500,7 +625,9 @@ pub(crate) fn run_worker(
                         return Err(e.context("worker register failed after retries"));
                     }
                     let backoff_ms = (500u64 * reg_attempt.min(10) as u64).min(5000);
-                    say!("worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms");
+                    say!(
+                        "worker auto-discovery: register transport error: {e:#}; retry in {backoff_ms}ms"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                     continue;
                 }
@@ -514,19 +641,29 @@ pub(crate) fn run_worker(
             if worker_auto_retryable(status, &msg) {
                 reg_attempt += 1;
                 if reg_attempt > 120 {
-                    anyhow::bail!("worker register rejected after retries (status {status}): {}", v);
+                    anyhow::bail!(
+                        "worker register rejected after retries (status {status}): {}",
+                        v
+                    );
                 }
                 let backoff_ms = (500u64 * reg_attempt.min(10) as u64).min(5000);
-                say!("worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms");
+                say!(
+                    "worker auto-discovery: register retryable status {status}: {msg}; retry in {backoff_ms}ms"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 continue;
             }
             anyhow::bail!("worker register rejected (status {status}): {}", v);
         }
         let model_id_resp = resp["model_id"].as_str().unwrap_or("model").to_string();
-        let total_layers_resp = resp["total_layers"].as_u64().unwrap_or(cfg_model.n_layer as u64) as u32;
+        let total_layers_resp = resp["total_layers"]
+            .as_u64()
+            .unwrap_or(cfg_model.n_layer as u64) as u32;
         let a = &resp["assignment"];
-        let range = rusting_strata::net::protocol::LayerRange { start: a["start"].as_u64().unwrap_or(0) as u32, end: a["end"].as_u64().unwrap_or(total_layers_resp as u64) as u32 };
+        let range = rusting_strata::net::protocol::LayerRange {
+            start: a["start"].as_u64().unwrap_or(0) as u32,
+            end: a["end"].as_u64().unwrap_or(total_layers_resp as u64) as u32,
+        };
         cluster.models.push(rusting_strata::net::config::ModelSpec {
             model_id: model_id_resp.clone(),
             path_hint: Some(model.clone()),
@@ -544,7 +681,11 @@ pub(crate) fn run_worker(
             ..Default::default()
         };
         cluster.nodes.push(node.clone());
-        say!("worker auto-discovery: registered with {head_url} as {node_id}, assignment {}..{} (advertise {advertise_addr})", range.start, range.end);
+        say!(
+            "worker auto-discovery: registered with {head_url} as {node_id}, assignment {}..{} (advertise {advertise_addr})",
+            range.start,
+            range.end
+        );
         (cluster, node, Some(range))
     };
 
@@ -552,7 +693,11 @@ pub(crate) fn run_worker(
     let model_spec_cfg_id = model_spec_cfg.model_id.clone();
     worker_validate_model_compat(model_spec_cfg, &g_raw, &cfg_model, &model_fingerprint)?;
     let model_id = if model_spec_cfg_id == "auto" {
-        model.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+        model
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string()
     } else {
         model_spec_cfg_id.clone()
     };
@@ -569,7 +714,11 @@ pub(crate) fn run_worker(
         n_embd_ple: cfg_model.n_embd_ple as u32,
         extra: serde_json::Map::new(),
     };
-    if let Some(slot) = cluster.models.iter_mut().find(|mm| mm.model_id == model_spec_cfg_id) {
+    if let Some(slot) = cluster
+        .models
+        .iter_mut()
+        .find(|mm| mm.model_id == model_spec_cfg_id)
+    {
         *slot = actual_model_spec.clone();
     } else if cluster.models.is_empty() {
         cluster.models.push(actual_model_spec.clone());
@@ -578,7 +727,11 @@ pub(crate) fn run_worker(
     }
     let model_spec = &actual_model_spec;
     if !node.local_models.is_empty() {
-        if let Some(lm) = node.local_models.iter().find(|lm| lm.model_id == model_spec_cfg_id || lm.model_id == model_id) {
+        if let Some(lm) = node
+            .local_models
+            .iter()
+            .find(|lm| lm.model_id == model_spec_cfg_id || lm.model_id == model_id)
+        {
             if let Some(expected) = &lm.fingerprint {
                 anyhow::ensure!(
                     expected == &model_fingerprint,
@@ -614,7 +767,14 @@ pub(crate) fn run_worker(
         );
         r
     } else {
-        worker_bootstrap_range(&cluster, &node_id, total_layers, &ple_layers, require_rank0_ple, local_has_ple_table)?
+        worker_bootstrap_range(
+            &cluster,
+            &node_id,
+            total_layers,
+            &ple_layers,
+            require_rank0_ple,
+            local_has_ple_table,
+        )?
     };
     if !ple_layers.is_empty()
         && rusting_strata::net::partition::range_contains_ple_layers(
@@ -682,7 +842,9 @@ pub(crate) fn run_worker(
     rt_cfg.has_ple_table = node.capabilities.has_ple_table || local_has_ple_table;
 
     let mem_sample = rusting_strata::net::telemetry::sample_memory_pressure();
-    let detected_cpu_cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
+    let detected_cpu_cores = std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get() as u32);
     let detected_gpu = want_gpu
         || node.capabilities.has_gpu
         || std::path::Path::new("/dev/nvidia0").exists()
@@ -735,31 +897,46 @@ pub(crate) fn run_worker(
     let accept_hello_t = accept_hello.clone();
     let accept_expect = hs_expect.clone();
     let accept_node = node_id.clone();
-    std::thread::Builder::new().name(format!("worker-accept-{accept_node}")).spawn(move || {
-        while !accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
-            match accept(&accept_listener, &accept_transport) {
-                Ok((mut stream, peer_addr)) => {
-                    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown).unwrap_or(false) {
-                        accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
-                    }
-                    let mut conn = FramedConnection::from_stream(stream, accept_transport.max_frame_len);
-                    let hello_now = accept_hello_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    match server_handshake(&mut conn, &hello_now, &accept_expect) {
-                        Ok(peer) => {
-                            if accept_tx.send((conn, peer, peer_addr)).is_err() { break; }
+    std::thread::Builder::new()
+        .name(format!("worker-accept-{accept_node}"))
+        .spawn(move || {
+            while !accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+                match accept(&accept_listener, &accept_transport) {
+                    Ok((mut stream, peer_addr)) => {
+                        if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)
+                            .unwrap_or(false)
+                        {
+                            accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
                             break;
                         }
-                        Err(e) => { say!("worker: handshake failed from {peer_addr}: {e:#}"); }
+                        let mut conn =
+                            FramedConnection::from_stream(stream, accept_transport.max_frame_len);
+                        let hello_now = accept_hello_t
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        match server_handshake(&mut conn, &hello_now, &accept_expect) {
+                            Ok(peer) => {
+                                if accept_tx.send((conn, peer, peer_addr)).is_err() {
+                                    break;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                say!("worker: handshake failed from {peer_addr}: {e:#}");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 }
-                Err(_) => {
-                    if accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
             }
-        }
-    }).context("spawn worker accept thread")?;
+        })
+        .context("spawn worker accept thread")?;
 
     if want_gpu {
         if let Some(reason) = &unsupported_reason {
@@ -812,8 +989,10 @@ pub(crate) fn run_worker(
             let reload_vram_margin = vram_margin;
             let reload_k = k;
             let reload_ns = ns;
-            let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<GpuRangeExecutor<'static>> =
-                Box::new(move |new_range: rusting_strata::net::protocol::LayerRange| {
+            let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<
+                GpuRangeExecutor<'static>,
+            > = Box::new(
+                move |new_range: rusting_strata::net::protocol::LayerRange| {
                     anyhow::ensure!(
                         new_range.end > new_range.start && new_range.end <= total_layers,
                         "invalid worker reload range {}..{} for {} layers",
@@ -822,10 +1001,13 @@ pub(crate) fn run_worker(
                         total_layers
                     );
                     if let Some(reason) = &reload_unsupported {
-                        say!("warning: GPU range executor reload may not support {reason}; attempting load");
+                        say!(
+                            "warning: GPU range executor reload may not support {reason}; attempting load"
+                        );
                     }
-                    let bk = backend::open_all(reload_engine.backend.as_deref(), &reload_engine.device)
-                        .context("open GPU backend for worker reload")?;
+                    let bk =
+                        backend::open_all(reload_engine.backend.as_deref(), &reload_engine.device)
+                            .context("open GPU backend for worker reload")?;
                     anyhow::ensure!(
                         bk.len() == 1,
                         "worker GPU executor reload currently supports a single device; got {} devices",
@@ -848,15 +1030,32 @@ pub(crate) fn run_worker(
                             new_range.start, new_range.end
                         )
                     })
-                });
+                },
+            );
             say!("worker runtime: listening on {addr}, waiting for head connection (GPU executor)");
             if rusting_strata::net::debug::enabled() {
-                say!("net: worker startup listen node={} addr={} executor=gpu", node_id, addr);
+                say!(
+                    "net: worker startup listen node={} addr={} executor=gpu",
+                    node_id,
+                    addr
+                );
             }
             if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
-                worker_auto_ready_with_retry(hurl, aaddr, &node_id, &model_fingerprint, engine.gpu, local_has_ple_table, worker_key.as_deref(), range, &accept_stop, &accepted_rx)?;
+                worker_auto_ready_with_retry(
+                    hurl,
+                    aaddr,
+                    &node_id,
+                    &model_fingerprint,
+                    engine.gpu,
+                    local_has_ple_table,
+                    worker_key.as_deref(),
+                    range,
+                    &accept_stop,
+                    &accepted_rx,
+                )?;
             }
-            let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
+            let (mut conn, peer, peer_addr) =
+                accepted_rx.recv().context("worker accept thread exited")?;
             say!("worker: accepted connection from {peer_addr}");
             if rusting_strata::net::debug::enabled() {
                 say!("net: connection open node={} peer={peer_addr}", node_id);
@@ -868,13 +1067,21 @@ pub(crate) fn run_worker(
             match res {
                 Ok(()) => {
                     if rusting_strata::net::debug::enabled() {
-                        say!("net: connection close node={} peer={} reason=session_end", node_id, peer.node_id);
+                        say!(
+                            "net: connection close node={} peer={} reason=session_end",
+                            node_id,
+                            peer.node_id
+                        );
                     }
                     say!("worker: connection from {} closed", peer.node_id)
                 }
                 Err(e) => {
                     if rusting_strata::net::debug::enabled() {
-                        say!("net: connection error node={} peer={} err={e:#}", node_id, peer.node_id);
+                        say!(
+                            "net: connection error node={} peer={} err={e:#}",
+                            node_id,
+                            peer.node_id
+                        );
                     }
                     say!("worker: runtime error from {}: {e:#}", peer.node_id);
                     return Err(e);
@@ -899,8 +1106,12 @@ pub(crate) fn run_worker(
             .num_threads(n)
             .build_global();
     }
-    let mut exec = CpuRangeExecutor::new(m, range.clone(), mem_budget)
-        .with_context(|| format!("failed to create CPU range executor for {}..{}", range.start, range.end))?;
+    let mut exec = CpuRangeExecutor::new(m, range.clone(), mem_budget).with_context(|| {
+        format!(
+            "failed to create CPU range executor for {}..{}",
+            range.start, range.end
+        )
+    })?;
     if range.end == total_layers && m.cfg.n_nextn > 0 {
         exec.set_mtp_draft_n(4);
     }
@@ -914,50 +1125,85 @@ pub(crate) fn run_worker(
     accept_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Ok((conn, _, peer_addr)) = accepted_rx.try_recv() {
         drop(conn);
-        say!("worker: dropped stale accepted connection from {peer_addr} after GPU->CPU fallback cap update");
+        say!(
+            "worker: dropped stale accepted connection from {peer_addr} after GPU->CPU fallback cap update"
+        );
     }
-    let (new_accepted_tx, new_accepted_rx) = std::sync::mpsc::sync_channel::<(rusting_strata::net::transport::FramedConnection, rusting_strata::net::transport::PeerInfo, std::net::SocketAddr)>(1);
+    let (new_accepted_tx, new_accepted_rx) = std::sync::mpsc::sync_channel::<(
+        rusting_strata::net::transport::FramedConnection,
+        rusting_strata::net::transport::PeerInfo,
+        std::net::SocketAddr,
+    )>(1);
     let new_accept_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let new_accept_listener = listener.try_clone().context("clone worker listener for CPU fallback")?;
+    let new_accept_listener = listener
+        .try_clone()
+        .context("clone worker listener for CPU fallback")?;
     let new_accept_transport = cluster.transport.clone();
     let new_accept_stop_t = new_accept_stop.clone();
     let new_accept_tx = new_accepted_tx.clone();
     let new_accept_hello_t = accept_hello.clone();
     let new_accept_expect = hs_expect.clone();
     let new_accept_node = node_id.clone();
-    std::thread::Builder::new().name(format!("worker-accept-{new_accept_node}")).spawn(move || {
-        while !new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
-            match rusting_strata::net::transport::accept(&new_accept_listener, &new_accept_transport) {
-                Ok((mut stream, peer_addr)) => {
-                    if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown).unwrap_or(false) {
-                        new_accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
-                    }
-                    let mut conn = rusting_strata::net::transport::FramedConnection::from_stream(stream, new_accept_transport.max_frame_len);
-                    let hello_now = new_accept_hello_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    match rusting_strata::net::transport::server_handshake(&mut conn, &hello_now, &new_accept_expect) {
-                        Ok(peer) => {
-                            if new_accept_tx.send((conn, peer, peer_addr)).is_err() { break; }
+    std::thread::Builder::new()
+        .name(format!("worker-accept-{new_accept_node}"))
+        .spawn(move || {
+            while !new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+                match rusting_strata::net::transport::accept(
+                    &new_accept_listener,
+                    &new_accept_transport,
+                ) {
+                    Ok((mut stream, peer_addr)) => {
+                        if maybe_handle_worker_remote_shutdown(&mut stream, allow_remote_shutdown)
+                            .unwrap_or(false)
+                        {
+                            new_accept_stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
                             break;
                         }
-                        Err(e) => { say!("worker: handshake failed from {peer_addr}: {e:#}"); }
+                        let mut conn =
+                            rusting_strata::net::transport::FramedConnection::from_stream(
+                                stream,
+                                new_accept_transport.max_frame_len,
+                            );
+                        let hello_now = new_accept_hello_t
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        match rusting_strata::net::transport::server_handshake(
+                            &mut conn,
+                            &hello_now,
+                            &new_accept_expect,
+                        ) {
+                            Ok(peer) => {
+                                if new_accept_tx.send((conn, peer, peer_addr)).is_err() {
+                                    break;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                say!("worker: handshake failed from {peer_addr}: {e:#}");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 }
-                Err(_) => {
-                    if new_accept_stop_t.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
             }
-        }
-    }).context("spawn worker accept thread after CPU fallback")?;
+        })
+        .context("spawn worker accept thread after CPU fallback")?;
     accepted_tx = new_accepted_tx;
     accepted_rx = new_accepted_rx;
     accept_stop = new_accept_stop;
     let reload_engine = engine.clone();
     let reload_unsupported = unsupported_reason.clone();
     let reload_mem_budget = mem_budget;
-    let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<CpuRangeExecutor<'static>> =
-        Box::new(move |new_range: rusting_strata::net::protocol::LayerRange| {
+    let reload_factory: rusting_strata::net::worker::ExecutorReloadFactory<
+        CpuRangeExecutor<'static>,
+    > = Box::new(
+        move |new_range: rusting_strata::net::protocol::LayerRange| {
             anyhow::ensure!(
                 new_range.end > new_range.start && new_range.end <= total_layers,
                 "invalid worker reload range {}..{} for {} layers",
@@ -972,19 +1218,25 @@ pub(crate) fn run_worker(
             }
             let cpu_threads = reload_engine.threads.or(physical_cores());
             if let Some(n) = cpu_threads {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+                let _ = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global();
             }
             {
-                let mut ex = CpuRangeExecutor::new(m, new_range.clone(), reload_mem_budget).with_context(|| {
-                    format!(
-                        "failed to reload CPU range executor for layers {}..{}",
-                        new_range.start, new_range.end
-                    )
-                })?;
-                if new_range.end == total_layers && m.cfg.n_nextn > 0 { ex.set_mtp_draft_n(4); }
+                let mut ex = CpuRangeExecutor::new(m, new_range.clone(), reload_mem_budget)
+                    .with_context(|| {
+                        format!(
+                            "failed to reload CPU range executor for layers {}..{}",
+                            new_range.start, new_range.end
+                        )
+                    })?;
+                if new_range.end == total_layers && m.cfg.n_nextn > 0 {
+                    ex.set_mtp_draft_n(4);
+                }
                 Ok(ex)
             }
-        });
+        },
+    );
     say!(
         "worker backend: cpu threads {} mem_budget_mb {}",
         cpu_threads.map_or_else(|| "all".to_string(), |n| n.to_string()),
@@ -992,11 +1244,26 @@ pub(crate) fn run_worker(
     );
     say!("worker runtime: listening on {addr}, waiting for head connection (CPU executor)");
     if rusting_strata::net::debug::enabled() {
-        say!("net: worker startup listen node={} addr={} executor=cpu", node_id, addr);
+        say!(
+            "net: worker startup listen node={} addr={} executor=cpu",
+            node_id,
+            addr
+        );
     }
-            if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
-                worker_auto_ready_with_retry(hurl, aaddr, &node_id, &model_fingerprint, engine.gpu, local_has_ple_table, worker_key.as_deref(), range, &accept_stop, &accepted_rx)?;
-            }
+    if let (Some(hurl), Some(aaddr)) = (&auto_head_url, &auto_advertise_addr) {
+        worker_auto_ready_with_retry(
+            hurl,
+            aaddr,
+            &node_id,
+            &model_fingerprint,
+            engine.gpu,
+            local_has_ple_table,
+            worker_key.as_deref(),
+            range,
+            &accept_stop,
+            &accepted_rx,
+        )?;
+    }
     let (mut conn, peer, peer_addr) = accepted_rx.recv().context("worker accept thread exited")?;
     say!("worker: accepted connection from {peer_addr}");
     if rusting_strata::net::debug::enabled() {
@@ -1009,13 +1276,21 @@ pub(crate) fn run_worker(
     match res {
         Ok(()) => {
             if rusting_strata::net::debug::enabled() {
-                say!("net: connection close node={} peer={} reason=session_end", node_id, peer.node_id);
+                say!(
+                    "net: connection close node={} peer={} reason=session_end",
+                    node_id,
+                    peer.node_id
+                );
             }
             say!("worker: connection from {} closed", peer.node_id)
         }
         Err(e) => {
             if rusting_strata::net::debug::enabled() {
-                say!("net: connection error node={} peer={} err={e:#}", node_id, peer.node_id);
+                say!(
+                    "net: connection error node={} peer={} err={e:#}",
+                    node_id,
+                    peer.node_id
+                );
             }
             say!("worker: runtime error from {}: {e:#}", peer.node_id);
             return Err(e);

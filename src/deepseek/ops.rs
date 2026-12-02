@@ -29,14 +29,34 @@ pub struct Rope {
 }
 
 impl Rope {
-    pub fn new(base: f32, freq_scale: f32, ext: f32, n_dims: usize, n_ctx_orig: u32, beta_fast: f32, beta_slow: f32) -> Self {
-        let cd = |n_rot: f32| n_dims as f32 * (n_ctx_orig as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * base.ln());
+    pub fn new(
+        base: f32,
+        freq_scale: f32,
+        ext: f32,
+        n_dims: usize,
+        n_ctx_orig: u32,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) -> Self {
+        let cd = |n_rot: f32| {
+            n_dims as f32 * (n_ctx_orig as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+                / (2.0 * base.ln())
+        };
         let corr = if ext != 0.0 {
-            [cd(beta_fast).floor().max(0.0), cd(beta_slow).ceil().min(n_dims as f32 - 1.0)]
+            [
+                cd(beta_fast).floor().max(0.0),
+                cd(beta_slow).ceil().min(n_dims as f32 - 1.0),
+            ]
         } else {
             [0.0, 0.0]
         };
-        Rope { base, freq_scale, ext, corr, n_dims }
+        Rope {
+            base,
+            freq_scale,
+            ext,
+            corr,
+            n_dims,
+        }
     }
 
     /// (cos, sin) for pair index i (dim 2i,2i+1) at position pos. Net mscale is 1 (attn factor cancels).
@@ -92,7 +112,9 @@ pub fn hc_coeffs(mixes: &[f32], scale: &[f32], base: &[f32], hc_eps: f32, iters:
     }
     // softmax over d for each s, then eps
     for s in 0..4 {
-        let mx = (0..4).map(|d| m[d + 4 * s]).fold(f32::NEG_INFINITY, f32::max);
+        let mx = (0..4)
+            .map(|d| m[d + 4 * s])
+            .fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0;
         for d in 0..4 {
             m[d + 4 * s] = (m[d + 4 * s] - mx).exp();
@@ -150,18 +172,46 @@ pub fn hc_post(f: &[f32], residual: &[f32], hc: &Hc, out: &mut [f32]) {
 }
 
 /// Router: sqrt(softplus(logit)); pick top n_used by probs+bias; weights = probs[sel], normalised, scaled.
-pub fn route(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, scale: f32) -> Vec<(usize, f32)> {
-    let probs: Vec<f32> = logits.iter().map(|&l| (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt()).collect();
+pub fn route(
+    logits: &[f32],
+    bias: &[f32],
+    n_used: usize,
+    norm: bool,
+    scale: f32,
+) -> Vec<(usize, f32)> {
+    let probs: Vec<f32> = logits
+        .iter()
+        .map(|&l| (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt())
+        .collect();
     let mut idx: Vec<usize> = (0..probs.len()).collect();
-    idx.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| {
+        (probs[b] + bias[b])
+            .partial_cmp(&(probs[a] + bias[a]))
+            .unwrap()
+            .then(a.cmp(&b))
+    });
     if std::env::var_os("STRATA_DS_MARGIN").is_some() {
         let s = |i: usize| probs[i] + bias[i];
-        eprintln!("margin {:.4} sel={:?} next={}", s(idx[n_used - 1]) - s(idx[n_used]), &idx[..n_used], idx[n_used]);
+        eprintln!(
+            "margin {:.4} sel={:?} next={}",
+            s(idx[n_used - 1]) - s(idx[n_used]),
+            &idx[..n_used],
+            idx[n_used]
+        );
     }
     idx.truncate(n_used);
     let sum: f32 = idx.iter().map(|&i| probs[i]).sum();
     idx.into_iter()
-        .map(|i| (i, if norm && n_used > 1 { probs[i] / (sum + 1e-20) } else { probs[i] } * scale))
+        .map(|i| {
+            (
+                i,
+                if norm && n_used > 1 {
+                    probs[i] / (sum + 1e-20)
+                } else {
+                    probs[i]
+                } * scale,
+            )
+        })
         .collect()
 }
 

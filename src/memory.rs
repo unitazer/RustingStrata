@@ -9,7 +9,14 @@ pub fn total_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let kb = m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+        let kb = m.lines().find_map(|l| {
+            l.strip_prefix("MemTotal:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
         if let Some(k) = kb {
             return Some(cgroup_limit().map_or(k << 10, |c| c.min(k << 10)));
         }
@@ -28,7 +35,13 @@ pub fn total_ram() -> Option<u64> {
         unsafe extern "system" {
             fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
         }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        let mut m = MemStatus {
+            len: size_of::<MemStatus>() as u32,
+            load: 0,
+            total: 0,
+            avail: 0,
+            rest: [0; 5],
+        };
         if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.total > 0 {
             return Some(m.total);
         }
@@ -40,14 +53,23 @@ pub fn total_ram() -> Option<u64> {
 /// its own as the root), else v1 `memory.limit_in_bytes`. `None` without a limit.
 #[cfg(target_os = "linux")]
 fn cgroup_limit() -> Option<u64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()
-        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned))).unwrap_or_default();
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|c| {
+            c.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+        })
+        .unwrap_or_default();
     let mut dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{}", own.trim_end_matches('/')));
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
     let mut lim: Option<u64> = None;
     loop {
-        if let Some(v) = read(dir.join("memory.max")) { lim = Some(lim.map_or(v, |l| l.min(v))); }
-        if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") { break; }
+        if let Some(v) = read(dir.join("memory.max")) {
+            lim = Some(lim.map_or(v, |l| l.min(v)));
+        }
+        if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") {
+            break;
+        }
     }
     lim.or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes".into()))
 }
@@ -72,7 +94,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cgroup_limit_caps_total() {
-        if let (Some(t), Some(c)) = (total_ram(), cgroup_limit()) { assert!(t <= c); }
+        if let (Some(t), Some(c)) = (total_ram(), cgroup_limit()) {
+            assert!(t <= c);
+        }
     }
 
     #[test]

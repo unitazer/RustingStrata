@@ -7,41 +7,40 @@
 
 /// Seed-42 sign diagonals of the signed WHT, from the reference implementation.
 pub const WHT_S1: [f32; 128] = [
-    -1.,1.,1.,-1.,-1.,1.,-1.,1.,-1.,-1.,1.,1.,1.,1.,1.,1.,
-     1.,-1.,1.,-1.,1.,-1.,-1.,1.,1.,1.,-1.,1.,1.,-1.,-1.,-1.,
-    -1.,1.,1.,-1.,1.,1.,-1.,1.,-1.,1.,1.,-1.,-1.,1.,-1.,1.,
-     1.,1.,1.,-1.,-1.,-1.,-1.,-1.,1.,-1.,1.,1.,1.,1.,-1.,1.,
-    -1.,-1.,1.,-1.,-1.,-1.,1.,-1.,-1.,-1.,1.,-1.,-1.,-1.,1.,1.,
-     1.,-1.,-1.,1.,1.,1.,-1.,-1.,1.,1.,-1.,1.,1.,-1.,1.,-1.,
-    -1.,1.,1.,-1.,1.,-1.,1.,-1.,1.,1.,1.,1.,-1.,1.,-1.,1.,
-     1.,-1.,1.,1.,-1.,-1.,-1.,-1.,-1.,1.,1.,-1.,1.,1.,-1.,1.,
+    -1., 1., 1., -1., -1., 1., -1., 1., -1., -1., 1., 1., 1., 1., 1., 1., 1., -1., 1., -1., 1.,
+    -1., -1., 1., 1., 1., -1., 1., 1., -1., -1., -1., -1., 1., 1., -1., 1., 1., -1., 1., -1., 1.,
+    1., -1., -1., 1., -1., 1., 1., 1., 1., -1., -1., -1., -1., -1., 1., -1., 1., 1., 1., 1., -1.,
+    1., -1., -1., 1., -1., -1., -1., 1., -1., -1., -1., 1., -1., -1., -1., 1., 1., 1., -1., -1.,
+    1., 1., 1., -1., -1., 1., 1., -1., 1., 1., -1., 1., -1., -1., 1., 1., -1., 1., -1., 1., -1.,
+    1., 1., 1., 1., -1., 1., -1., 1., 1., -1., 1., 1., -1., -1., -1., -1., -1., 1., 1., -1., 1.,
+    1., -1., 1.,
 ];
 pub const WHT_S2: [f32; 128] = [
-     1.,1.,1.,1.,-1.,1.,1.,-1.,1.,-1.,-1.,-1.,1.,-1.,-1.,-1.,
-     1.,1.,-1.,-1.,1.,-1.,1.,-1.,1.,-1.,-1.,1.,-1.,1.,1.,1.,
-     1.,1.,-1.,-1.,-1.,1.,-1.,-1.,-1.,-1.,-1.,-1.,1.,1.,1.,-1.,
-     1.,-1.,1.,1.,1.,-1.,-1.,1.,-1.,-1.,-1.,-1.,-1.,-1.,1.,1.,
-     1.,-1.,1.,-1.,-1.,-1.,-1.,1.,-1.,1.,-1.,1.,-1.,-1.,1.,1.,
-    -1.,1.,-1.,1.,1.,-1.,1.,-1.,-1.,-1.,-1.,1.,-1.,-1.,1.,-1.,
-     1.,-1.,1.,1.,1.,-1.,-1.,1.,-1.,1.,-1.,1.,1.,-1.,-1.,1.,
-    -1.,1.,-1.,1.,1.,-1.,1.,-1.,1.,-1.,-1.,-1.,-1.,-1.,1.,-1.,
+    1., 1., 1., 1., -1., 1., 1., -1., 1., -1., -1., -1., 1., -1., -1., -1., 1., 1., -1., -1., 1.,
+    -1., 1., -1., 1., -1., -1., 1., -1., 1., 1., 1., 1., 1., -1., -1., -1., 1., -1., -1., -1., -1.,
+    -1., -1., 1., 1., 1., -1., 1., -1., 1., 1., 1., -1., -1., 1., -1., -1., -1., -1., -1., -1., 1.,
+    1., 1., -1., 1., -1., -1., -1., -1., 1., -1., 1., -1., 1., -1., -1., 1., 1., -1., 1., -1., 1.,
+    1., -1., 1., -1., -1., -1., -1., 1., -1., -1., 1., -1., 1., -1., 1., 1., 1., -1., -1., 1., -1.,
+    1., -1., 1., 1., -1., -1., 1., -1., 1., -1., 1., 1., -1., 1., -1., 1., -1., -1., -1., -1., -1.,
+    1., -1.,
 ];
 
 /// Lloyd-Max centroids for N(0, 1/128), i.e. for a unit-L2 128-vector after rotation.
 pub const CENTROIDS2: [f32; 4] = [-0.133462, -0.039994, 0.039994, 0.133462];
 pub const CENTROIDS3: [f32; 8] = [
-    -0.190207, -0.118786, -0.066822, -0.021663,
-     0.021663,  0.066822,  0.118786,  0.190207,
+    -0.190207, -0.118786, -0.066822, -0.021663, 0.021663, 0.066822, 0.118786, 0.190207,
 ];
 pub const CENTROIDS4: [f32; 16] = [
     -0.241529, -0.182877, -0.143016, -0.111036, -0.083292, -0.058050, -0.034299, -0.011349,
-     0.011349,  0.034299,  0.058050,  0.083292,  0.111036,  0.143016,  0.182877,  0.241529,
+    0.011349, 0.034299, 0.058050, 0.083292, 0.111036, 0.143016, 0.182877, 0.241529,
 ];
 pub const MID2: [f32; 3] = [-0.086728, 0.0, 0.086728];
-pub const MID3: [f32; 7] = [-0.154496, -0.092804, -0.044243, 0.0, 0.044243, 0.092804, 0.154496];
+pub const MID3: [f32; 7] = [
+    -0.154496, -0.092804, -0.044243, 0.0, 0.044243, 0.092804, 0.154496,
+];
 pub const MID4: [f32; 15] = [
-    -0.212203, -0.162947, -0.127026, -0.097164, -0.070671, -0.046174, -0.022824, 0.0,
-     0.022824,  0.046174,  0.070671,  0.097164,  0.127026,  0.162947,  0.212203,
+    -0.212203, -0.162947, -0.127026, -0.097164, -0.070671, -0.046174, -0.022824, 0.0, 0.022824,
+    0.046174, 0.070671, 0.097164, 0.127026, 0.162947, 0.212203,
 ];
 
 pub const QJL_CONST: f32 = 1.2533141373155003; // sqrt(pi/2)
@@ -63,35 +62,57 @@ pub fn fwht(x: &mut [f32; D]) {
         }
         h *= 2;
     }
-    for v in x.iter_mut() { *v *= INV_SQRT; }
+    for v in x.iter_mut() {
+        *v *= INV_SQRT;
+    }
 }
 
 /// Rotate a vector into the TurboQuant domain: D(s2) * H * D(s1) (s1 applied first), matching the reference.
 pub fn rotate_forward(x: &mut [f32; D]) {
-    for i in 0..D { x[i] *= WHT_S1[i]; }
+    for i in 0..D {
+        x[i] *= WHT_S1[i];
+    }
     fwht(x);
-    for i in 0..D { x[i] *= WHT_S2[i]; }
+    for i in 0..D {
+        x[i] *= WHT_S2[i];
+    }
 }
 
 /// Inverse of `rotate_forward`: D(s1) * H * D(s2) (s2 applied first); H is self-inverse and signs are +-1.
 pub fn rotate_inverse(x: &mut [f32; D]) {
-    for i in 0..D { x[i] *= WHT_S2[i]; }
+    for i in 0..D {
+        x[i] *= WHT_S2[i];
+    }
     fwht(x);
-    for i in 0..D { x[i] *= WHT_S1[i]; }
+    for i in 0..D {
+        x[i] *= WHT_S1[i];
+    }
 }
 
 pub fn bits_centroids(bits: usize) -> &'static [f32] {
-    match bits { 2 => &CENTROIDS2, 3 => &CENTROIDS3, 4 => &CENTROIDS4, _ => panic!("bits must be 2, 3 or 4") }
+    match bits {
+        2 => &CENTROIDS2,
+        3 => &CENTROIDS3,
+        4 => &CENTROIDS4,
+        _ => panic!("bits must be 2, 3 or 4"),
+    }
 }
 pub fn bits_mids(bits: usize) -> &'static [f32] {
-    match bits { 2 => &MID2, 3 => &MID3, 4 => &MID4, _ => panic!("bits must be 2, 3 or 4") }
+    match bits {
+        2 => &MID2,
+        3 => &MID3,
+        4 => &MID4,
+        _ => panic!("bits must be 2, 3 or 4"),
+    }
 }
 
 /// Nearest Lloyd-Max centroid index of a value in a unit-L2 vector.
 pub fn nearest(v: f32, bits: usize) -> usize {
     let mids = bits_mids(bits);
     let mut i = 0;
-    while i < mids.len() && v >= mids[i] { i += 1; }
+    while i < mids.len() && v >= mids[i] {
+        i += 1;
+    }
     i
 }
 
@@ -104,7 +125,11 @@ pub fn quantize4(x: &[f32; D], l2: f32) -> ([u8; D / 2], f32) {
         let q = nearest(x[i] / l2, 4);
         let c = CENTROIDS4[q];
         recon2 += c * c;
-        if i % 2 == 0 { codes[i / 2] = q as u8; } else { codes[i / 2] |= (q as u8) << 4; }
+        if i % 2 == 0 {
+            codes[i / 2] = q as u8;
+        } else {
+            codes[i / 2] |= (q as u8) << 4;
+        }
     }
     (codes, l2 / recon2.sqrt().max(1e-6))
 }
@@ -113,7 +138,11 @@ pub fn quantize4(x: &[f32; D], l2: f32) -> ([u8; D / 2], f32) {
 pub fn dequantize4(codes: &[u8; D / 2], norm: f32) -> [f32; D] {
     let mut out = [0f32; D];
     for i in 0..D {
-        let q = if i % 2 == 0 { codes[i / 2] & 15 } else { codes[i / 2] >> 4 };
+        let q = if i % 2 == 0 {
+            codes[i / 2] & 15
+        } else {
+            codes[i / 2] >> 4
+        };
         out[i] = CENTROIDS4[q as usize] * norm;
     }
     out
@@ -122,9 +151,14 @@ pub fn dequantize4(codes: &[u8; D / 2], norm: f32) -> [f32; D] {
 /// Deterministic Gaussian PRNG and QJL projection matrix, matching the reference (LCG + Box-Muller, seed 1042).
 struct Prng(u64);
 impl Prng {
-    fn new(seed: u64) -> Self { Self(seed) }
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
     fn next_u(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
     fn normal(&mut self) -> f64 {
@@ -139,17 +173,23 @@ impl Prng {
 pub fn qjl_matrix() -> Vec<f32> {
     let mut p = Prng::new(1042);
     let mut m = vec![0f32; D * D];
-    for v in &mut m { *v = p.normal() as f32; }
+    for v in &mut m {
+        *v = p.normal() as f32;
+    }
     m
 }
 
 /// Signs of S @ r for a residual r (one bit per projection), stored as booleans (true = +1).
 pub fn qjl_signs(r: &[f32; D], s: &[f32]) -> Vec<bool> {
-    (0..D).map(|i| {
-        let mut dot = 0f32;
-        for j in 0..D { dot += s[i * D + j] * r[j]; }
-        dot >= 0.0
-    }).collect()
+    (0..D)
+        .map(|i| {
+            let mut dot = 0f32;
+            for j in 0..D {
+                dot += s[i * D + j] * r[j];
+            }
+            dot >= 0.0
+        })
+        .collect()
 }
 
 /// Reconstruct the estimator `S^T @ signs * QJL_CONST / d * rnorm` used by the legacy 3-bit+QJL mode.
@@ -158,7 +198,9 @@ pub fn qjl_reconstruct(signs: &[bool], s: &[f32], rnorm: f32) -> Vec<f32> {
     let mut out = vec![0f32; D];
     for j in 0..D {
         let mut dot = 0f32;
-        for i in 0..D { dot += s[i * D + j] * if signs[i] { 1f32 } else { -1f32 }; }
+        for i in 0..D {
+            dot += s[i * D + j] * if signs[i] { 1f32 } else { -1f32 };
+        }
         out[j] = dot * scale;
     }
     out
@@ -171,14 +213,21 @@ mod tests {
     #[test]
     fn wht_is_orthogonal_and_involutive() {
         let mut x = [0f32; D];
-        for i in 0..D { x[i] = ((i * 37 + 11) % 101) as f32 / 101.0 - 0.5; }
+        for i in 0..D {
+            x[i] = ((i * 37 + 11) % 101) as f32 / 101.0 - 0.5;
+        }
         let norm2: f32 = x.iter().map(|v| v * v).sum();
         let mut y = x;
         rotate_forward(&mut y);
         let yn2: f32 = y.iter().map(|v| v * v).sum();
-        assert!((yn2 - norm2).abs() < 1e-3, "rotation must preserve L2: {yn2} vs {norm2}");
+        assert!(
+            (yn2 - norm2).abs() < 1e-3,
+            "rotation must preserve L2: {yn2} vs {norm2}"
+        );
         rotate_inverse(&mut y);
-        for i in 0..D { assert!((y[i] - x[i]).abs() < 1e-4, "round trip at {i}"); }
+        for i in 0..D {
+            assert!((y[i] - x[i]).abs() < 1e-4, "round trip at {i}");
+        }
     }
 
     #[test]
@@ -195,14 +244,20 @@ mod tests {
     fn turbo4_encode_decode_random_vectors() {
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
         };
         for _ in 0..8 {
             let mut v = [0f32; D];
-            for x in &mut v { *x = next(); }
+            for x in &mut v {
+                *x = next();
+            }
             let l2 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            for x in &mut v { *x /= l2; }
+            for x in &mut v {
+                *x /= l2;
+            }
             let mut rotated = v;
             rotate_forward(&mut rotated);
             let (codes, norm) = quantize4(&rotated, 1.0);
@@ -212,7 +267,12 @@ mod tests {
             assert_eq!(codes[0] & 15, nearest(rotated[0], 4) as u8);
             assert_eq!(codes[0] >> 4, nearest(rotated[1], 4) as u8);
 
-            let mean_err = rotated.iter().zip(&back_rot).map(|(a, b)| (a - b).abs()).sum::<f32>() / D as f32;
+            let mean_err = rotated
+                .iter()
+                .zip(&back_rot)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / D as f32;
             assert!(mean_err < 0.05, "4-bit rotated error {mean_err} too high");
 
             let mut restored = back_rot;
@@ -233,12 +293,23 @@ mod tests {
         for _ in 0..trials {
             let mut q = [0f32; D];
             let mut r = [0f32; D];
-            for i in 0..D { q[i] = p.normal() as f32 / 8.0; r[i] = p.normal() as f32 / 8.0; }
-            let target: f64 = q.iter().zip(&r).map(|(a, b)| (*a as f64) * (*b as f64)).sum();
+            for i in 0..D {
+                q[i] = p.normal() as f32 / 8.0;
+                r[i] = p.normal() as f32 / 8.0;
+            }
+            let target: f64 = q
+                .iter()
+                .zip(&r)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
             let signs = qjl_signs(&r, &s);
             let rnorm = r.iter().map(|v| v * v).sum::<f32>().sqrt();
             let recon = qjl_reconstruct(&signs, &s, rnorm);
-            let est: f64 = q.iter().zip(&recon).map(|(a, b)| (*a as f64) * (*b as f64)).sum();
+            let est: f64 = q
+                .iter()
+                .zip(&recon)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
             err += (est - target).abs();
         }
         // The 1-bit estimator is noisy; require only that it is in the right ballpark, not exact.

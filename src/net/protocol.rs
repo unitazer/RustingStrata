@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"STRN";
-pub const PROTOCOL_VERSION: u8 = 5;
+/// Wire protocol v6 is an intentional breaking bump: all head/worker nodes must
+/// run the same build. Mixed v5/v6 clusters fail fast at handshake/frame decode;
+/// there is no backward-compat decode path.
+pub const PROTOCOL_VERSION: u8 = 6;
 pub const HEADER_LEN: usize = 32;
 /// Hard cap for one frame on the wire (header + payload). Prevents unbounded allocation.
 pub const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -54,16 +57,33 @@ impl FrameHeader {
     pub fn decode(src: &[u8; HEADER_LEN]) -> anyhow::Result<Self> {
         ensure!(src[0..4] == MAGIC, "bad frame magic");
         let version = src[4];
-        ensure!(version == PROTOCOL_VERSION, "unsupported frame version {version}");
+        ensure!(
+            version == PROTOCOL_VERSION,
+            "unsupported frame version {version}"
+        );
         let kind = FrameKind::from_u8(src[5])?;
         let flags = u16::from_le_bytes(src[6..8].try_into().unwrap());
         let request_id = u64::from_le_bytes(src[8..16].try_into().unwrap());
         let seq = u64::from_le_bytes(src[16..24].try_into().unwrap());
         let len = u32::from_le_bytes(src[24..28].try_into().unwrap());
         let checksum = u32::from_le_bytes(src[28..32].try_into().unwrap());
-        ensure!(len >= HEADER_LEN as u32, "frame length {len} smaller than header");
-        ensure!(len <= MAX_FRAME_LEN, "frame length {len} exceeds max {MAX_FRAME_LEN}");
-        Ok(Self { version, kind, flags, request_id, seq, len, checksum })
+        ensure!(
+            len >= HEADER_LEN as u32,
+            "frame length {len} smaller than header"
+        );
+        ensure!(
+            len <= MAX_FRAME_LEN,
+            "frame length {len} exceeds max {MAX_FRAME_LEN}"
+        );
+        Ok(Self {
+            version,
+            kind,
+            flags,
+            request_id,
+            seq,
+            len,
+            checksum,
+        })
     }
 }
 
@@ -91,6 +111,19 @@ pub struct NodeMetrics {
     pub minor_faults: u64,
     pub mmap_residency_ratio: f32,
     pub io_stall_ratio: f32,
+    /// Stage-timing telemetry (v6+). All fields serde-defaulted for compat.
+    pub phase: Option<crate::net::telemetry::StagePhase>,
+    pub context_bucket: Option<crate::net::telemetry::ContextBucketId>,
+    pub input_wait_ms: f32,
+    pub compute_ms: f32,
+    pub memory_stall_ms: f32,
+    pub output_send_ms: f32,
+    pub queue_wait_ms: f32,
+    pub effective_stage_ms: f32,
+    pub ms_per_layer: f32,
+    pub owned_layers: u32,
+    pub tokens_processed_window: u32,
+    pub kv_length: u32,
 }
 
 impl Default for NodeMetrics {
@@ -109,6 +142,18 @@ impl Default for NodeMetrics {
             minor_faults: 0,
             mmap_residency_ratio: 0.0,
             io_stall_ratio: 0.0,
+            phase: None,
+            context_bucket: None,
+            input_wait_ms: 0.0,
+            compute_ms: 0.0,
+            memory_stall_ms: 0.0,
+            output_send_ms: 0.0,
+            queue_wait_ms: 0.0,
+            effective_stage_ms: 0.0,
+            ms_per_layer: 0.0,
+            owned_layers: 0,
+            tokens_processed_window: 0,
+            kv_length: 0,
         }
     }
 }
@@ -136,7 +181,19 @@ pub struct ActivationMeta {
 
 impl Default for ActivationMeta {
     fn default() -> Self {
-        Self { model_id: String::new(), session_id: 0, layer_start: 0, layer_end: 0, nt: 0, pos: 0, rope_offset: 0, n_embd: 0, dtype: DType::F32, draft_tokens: Vec::new(), tokens: Vec::new() }
+        Self {
+            model_id: String::new(),
+            session_id: 0,
+            layer_start: 0,
+            layer_end: 0,
+            nt: 0,
+            pos: 0,
+            rope_offset: 0,
+            n_embd: 0,
+            dtype: DType::F32,
+            draft_tokens: Vec::new(),
+            tokens: Vec::new(),
+        }
     }
 }
 
@@ -320,13 +377,22 @@ impl Frame {
             len,
             checksum: 0,
         };
-        Ok(Self::Activation { header, meta, payload, data_offset })
+        Ok(Self::Activation {
+            header,
+            meta,
+            payload,
+            data_offset,
+        })
     }
 
     /// Raw tensor bytes for an activation frame.
     pub fn activation_data(&self) -> Option<&[u8]> {
         match self {
-            Self::Activation { payload, data_offset, .. } => payload.get(*data_offset..),
+            Self::Activation {
+                payload,
+                data_offset,
+                ..
+            } => payload.get(*data_offset..),
             Self::Control { .. } => None,
         }
     }
@@ -379,7 +445,11 @@ impl Frame {
         header_bytes.copy_from_slice(&src[..HEADER_LEN]);
         let header = FrameHeader::decode(&header_bytes)?;
         let total = header.len as usize;
-        ensure!(src.len() >= total, "incomplete frame: have {}, need {total}", src.len());
+        ensure!(
+            src.len() >= total,
+            "incomplete frame: have {}, need {total}",
+            src.len()
+        );
         let payload = src[HEADER_LEN..total].to_vec();
         let frame = Self::from_header_and_payload(header, payload)?;
         Ok((frame, total))
@@ -404,7 +474,10 @@ impl Frame {
                 let ControlMsg::Activation { meta } = msg else {
                     bail!("activation frame must start with Activation metadata");
                 };
-                ensure!(consumed <= payload.len(), "activation metadata length exceeds payload");
+                ensure!(
+                    consumed <= payload.len(),
+                    "activation metadata length exceeds payload"
+                );
                 Ok(Self::Activation {
                     header,
                     meta,
@@ -444,7 +517,10 @@ pub(crate) fn checked_frame_len(payload_len: usize) -> anyhow::Result<u32> {
         .checked_add(HEADER_LEN)
         .context("frame length overflow")?;
     let total = u32::try_from(total).context("frame length does not fit u32")?;
-    ensure!(total <= MAX_FRAME_LEN, "frame length {total} exceeds max {MAX_FRAME_LEN}");
+    ensure!(
+        total <= MAX_FRAME_LEN,
+        "frame length {total} exceeds max {MAX_FRAME_LEN}"
+    );
     Ok(total)
 }
 
@@ -455,7 +531,11 @@ fn encode_control(msg: &ControlMsg) -> anyhow::Result<Vec<u8>> {
 
 fn decode_control(payload: &[u8]) -> anyhow::Result<ControlMsg> {
     let (msg, consumed) = decode_control_with_len(payload)?;
-    ensure!(consumed == payload.len(), "trailing bytes after control message: {} bytes", payload.len() - consumed);
+    ensure!(
+        consumed == payload.len(),
+        "trailing bytes after control message: {} bytes",
+        payload.len() - consumed
+    );
     Ok(msg)
 }
 
@@ -532,13 +612,16 @@ mod tests {
                 fingerprint: "sha256:abc".to_string(),
             }],
             caps: crate::net::protocol::NodeWireCaps::default(),
-};
+        };
         let frame = Frame::control(42, 3, msg.clone()).unwrap();
         let bytes = frame.encode_to_vec().unwrap();
         let (decoded, used) = Frame::decode_from_slice(&bytes).unwrap();
         assert_eq!(used, bytes.len());
         match decoded {
-            Frame::Control { header, msg: decoded_msg } => {
+            Frame::Control {
+                header,
+                msg: decoded_msg,
+            } => {
                 assert_eq!(header.request_id, 42);
                 assert_eq!(header.seq, 3);
                 assert_eq!(header.kind, FrameKind::Control);
@@ -558,7 +641,12 @@ mod tests {
         assert_eq!(used, bytes.len());
         assert_eq!(decoded.activation_data(), Some(data.as_slice()));
         match decoded {
-            Frame::Activation { header, meta: dm, payload, data_offset } => {
+            Frame::Activation {
+                header,
+                meta: dm,
+                payload,
+                data_offset,
+            } => {
                 assert_eq!(header.kind, FrameKind::Activation);
                 assert_eq!(header.request_id, 9);
                 assert_eq!(header.seq, 11);
@@ -571,7 +659,10 @@ mod tests {
 
     #[test]
     fn read_from_round_trip_and_clean_eof() {
-        let msg = ControlMsg::Heartbeat { node_id: "n1".to_string(), unix_ms: 123 };
+        let msg = ControlMsg::Heartbeat {
+            node_id: "n1".to_string(),
+            unix_ms: 123,
+        };
         let frame = Frame::control(1, 2, msg.clone()).unwrap();
         let bytes = frame.encode_to_vec().unwrap();
         let mut cur = Cursor::new(bytes.clone());
@@ -587,7 +678,10 @@ mod tests {
 
         let mut short = Cursor::new(bytes[..10].to_vec());
         let err = Frame::read_from(&mut short).unwrap_err();
-        assert!(err.to_string().contains("unexpected EOF") || err.to_string().contains("read frame header"));
+        assert!(
+            err.to_string().contains("unexpected EOF")
+                || err.to_string().contains("read frame header")
+        );
     }
 
     #[test]
@@ -621,7 +715,12 @@ mod tests {
         }
         .encode(&mut header);
         header[0] = b'X';
-        assert!(FrameHeader::decode(&header).unwrap_err().to_string().contains("bad frame magic"));
+        assert!(
+            FrameHeader::decode(&header)
+                .unwrap_err()
+                .to_string()
+                .contains("bad frame magic")
+        );
 
         let mut header = [0u8; HEADER_LEN];
         FrameHeader {
@@ -635,7 +734,12 @@ mod tests {
         }
         .encode(&mut header);
         header[4] = 99;
-        assert!(FrameHeader::decode(&header).unwrap_err().to_string().contains("unsupported frame version"));
+        assert!(
+            FrameHeader::decode(&header)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported frame version")
+        );
     }
 
     #[test]
@@ -672,8 +776,12 @@ mod tests {
                     fingerprint: "sha256:def".into(),
                 }],
                 caps: crate::net::protocol::NodeWireCaps::default(),
-},
-            ControlMsg::Assignment { model_id: "m".into(), generation: 2, range: LayerRange { start: 0, end: 8 } },
+            },
+            ControlMsg::Assignment {
+                model_id: "m".into(),
+                generation: 2,
+                range: LayerRange { start: 0, end: 8 },
+            },
             ControlMsg::Metrics {
                 node_id: "n".into(),
                 model_id: "m".into(),
@@ -690,10 +798,25 @@ mod tests {
                     ..NodeMetrics::default()
                 },
             },
-            ControlMsg::Cancel { request_id: 5, reason: Some("stop".into()), ack: false },
-            ControlMsg::Error { code: 503, message: "busy".into() },
-            ControlMsg::Ping { nonce: 99, sent_unix_ms: 1234, payload_bytes: 64 },
-            ControlMsg::Pong { nonce: 99, sent_unix_ms: 1234, echoed_unix_ms: 1235 },
+            ControlMsg::Cancel {
+                request_id: 5,
+                reason: Some("stop".into()),
+                ack: false,
+            },
+            ControlMsg::Error {
+                code: 503,
+                message: "busy".into(),
+            },
+            ControlMsg::Ping {
+                nonce: 99,
+                sent_unix_ms: 1234,
+                payload_bytes: 64,
+            },
+            ControlMsg::Pong {
+                nonce: 99,
+                sent_unix_ms: 1234,
+                echoed_unix_ms: 1235,
+            },
         ];
         for (i, msg) in msgs.into_iter().enumerate() {
             let frame = Frame::control(7, i as u64, msg.clone()).unwrap();
@@ -704,5 +827,60 @@ mod tests {
                 _ => panic!("expected control"),
             }
         }
+    }
+
+    #[test]
+    fn node_metrics_stage_fields_round_trip_v6() {
+        let metrics = NodeMetrics {
+            tokens_per_sec: 12.5,
+            queue_depth: 2,
+            avg_ms_per_layer: 1.5,
+            phase: Some(crate::net::telemetry::StagePhase::Decode),
+            context_bucket: Some(crate::net::telemetry::ContextBucketId::C4k_16k),
+            input_wait_ms: 0.1,
+            compute_ms: 2.0,
+            memory_stall_ms: 0.3,
+            output_send_ms: 0.4,
+            queue_wait_ms: 1.2,
+            effective_stage_ms: 2.8,
+            ms_per_layer: 0.7,
+            owned_layers: 4,
+            tokens_processed_window: 16,
+            kv_length: 8192,
+            ..NodeMetrics::default()
+        };
+        let msg = ControlMsg::Metrics {
+            node_id: "n1".into(),
+            model_id: "m1".into(),
+            metrics: metrics.clone(),
+        };
+        let frame = Frame::control(9, 3, msg.clone()).unwrap();
+        let bytes = frame.encode_to_vec().unwrap();
+        let (decoded, _) = Frame::decode_from_slice(&bytes).unwrap();
+        match decoded {
+            Frame::Control { msg: got, .. } => assert_eq!(got, msg),
+            _ => panic!("expected control"),
+        }
+        assert_eq!(
+            metrics.phase,
+            Some(crate::net::telemetry::StagePhase::Decode)
+        );
+    }
+
+    #[test]
+    fn node_metrics_defaults_stage_fields() {
+        let m = NodeMetrics::default();
+        assert_eq!(m.phase, None);
+        assert_eq!(m.context_bucket, None);
+        assert_eq!(m.input_wait_ms, 0.0);
+        assert_eq!(m.compute_ms, 0.0);
+        assert_eq!(m.memory_stall_ms, 0.0);
+        assert_eq!(m.output_send_ms, 0.0);
+        assert_eq!(m.queue_wait_ms, 0.0);
+        assert_eq!(m.effective_stage_ms, 0.0);
+        assert_eq!(m.ms_per_layer, 0.0);
+        assert_eq!(m.owned_layers, 0);
+        assert_eq!(m.tokens_processed_window, 0);
+        assert_eq!(m.kv_length, 0);
     }
 }

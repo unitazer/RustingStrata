@@ -40,7 +40,9 @@ fn kv_u32_arr(buf: &mut Vec<u8>, k: &str, vs: &[u32]) {
     buf.extend_from_slice(&9u32.to_le_bytes());
     buf.extend_from_slice(&4u32.to_le_bytes());
     buf.extend_from_slice(&(vs.len() as u64).to_le_bytes());
-    for &v in vs { buf.extend_from_slice(&v.to_le_bytes()); }
+    for &v in vs {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 fn kv_f32_arr(buf: &mut Vec<u8>, k: &str, vs: &[f32]) {
@@ -48,7 +50,9 @@ fn kv_f32_arr(buf: &mut Vec<u8>, k: &str, vs: &[f32]) {
     buf.extend_from_slice(&9u32.to_le_bytes());
     buf.extend_from_slice(&6u32.to_le_bytes());
     buf.extend_from_slice(&(vs.len() as u64).to_le_bytes());
-    for &v in vs { buf.extend_from_slice(&v.to_le_bytes()); }
+    for &v in vs {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 fn kv_str_arr(buf: &mut Vec<u8>, k: &str, vs: &[&str]) {
@@ -56,7 +60,9 @@ fn kv_str_arr(buf: &mut Vec<u8>, k: &str, vs: &[&str]) {
     buf.extend_from_slice(&9u32.to_le_bytes());
     buf.extend_from_slice(&8u32.to_le_bytes());
     buf.extend_from_slice(&(vs.len() as u64).to_le_bytes());
-    for s in vs { write_str(buf, s); }
+    for s in vs {
+        write_str(buf, s);
+    }
 }
 
 /// Build a tiny valid `raon1` GGUF file on disk with 2 layers (layer 0 = RDA + Dense, layer 1 = MLA + MoE + effort steering).
@@ -71,7 +77,12 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
 
     let mut kv = Vec::new();
     let mut n_kv = 0u64;
-    macro_rules! add_kv { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, $k, $v); n_kv += 1; }; }
+    macro_rules! add_kv {
+        ($f:ident, $k:expr, $v:expr) => {
+            $f(&mut kv, $k, $v);
+            n_kv += 1;
+        };
+    }
     add_kv!(kv_str, "general.architecture", "raon1");
     add_kv!(kv_u32, "raon1.block_count", n_layer as u32);
     add_kv!(kv_u32, "raon1.context_length", 128);
@@ -102,8 +113,16 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
     add_kv!(kv_u32, "raon1.hyper_connection.count", hc as u32);
     add_kv!(kv_f32, "raon1.hyper_connection.epsilon", 1e-5);
     add_kv!(kv_f32, "raon1.hyper_connection.magnitude", 2.0);
-    add_kv!(kv_str_arr, "raon1.reasoning_effort.names", &["none", "low", "high"]);
-    add_kv!(kv_f32_arr, "raon1.reasoning_effort.alpha", &[0.0, 0.3, 0.05]);
+    add_kv!(
+        kv_str_arr,
+        "raon1.reasoning_effort.names",
+        &["none", "low", "high"]
+    );
+    add_kv!(
+        kv_f32_arr,
+        "raon1.reasoning_effort.alpha",
+        &[0.0, 0.3, 0.05]
+    );
     add_kv!(kv_str, "raon1.reasoning_effort.default", "high");
     add_kv!(kv_u32_arr, "raon1.reasoning_effort.layers", &[1]);
 
@@ -111,67 +130,249 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
     let mut seed = 1u32;
     let mut add_t = |name: String, dims: Vec<u64>, scale: f32, bias: f32| {
         let len: usize = dims.iter().map(|&d| d as usize).product();
-        let vals: Vec<f32> = (0..len).map(|i| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let u = ((seed >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
-            bias + scale * u + 0.001 * ((i % 7) as f32 - 3.0)
-        }).collect();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                bias + scale * u + 0.001 * ((i % 7) as f32 - 3.0)
+            })
+            .collect();
         tensors.push((name, dims, vals));
     };
 
-    add_t("token_embd.weight".into(), vec![n_embd as u64, n_vocab as u64], 0.2, 0.0);
+    add_t(
+        "token_embd.weight".into(),
+        vec![n_embd as u64, n_vocab as u64],
+        0.2,
+        0.0,
+    );
     add_t("output_norm.weight".into(), vec![n_embd as u64], 0.05, 1.0);
-    add_t("output.weight".into(), vec![n_embd as u64, n_vocab as u64], 0.15, 0.0);
+    add_t(
+        "output.weight".into(),
+        vec![n_embd as u64, n_vocab as u64],
+        0.15,
+        0.0,
+    );
 
     for il in 0..n_layer {
-        add_t(format!("blk.{il}.attn_norm.weight"), vec![n_embd as u64], 0.05, 1.0);
-        add_t(format!("blk.{il}.ffn_norm.weight"), vec![n_embd as u64], 0.05, 1.0);
+        add_t(
+            format!("blk.{il}.attn_norm.weight"),
+            vec![n_embd as u64],
+            0.05,
+            1.0,
+        );
+        add_t(
+            format!("blk.{il}.ffn_norm.weight"),
+            vec![n_embd as u64],
+            0.05,
+            1.0,
+        );
         for site in ["hc_attn", "hc_ffn"] {
-            add_t(format!("blk.{il}.{site}_fn.weight"), vec![(hc * n_embd) as u64, hc_mix as u64], 0.05, 0.0);
-            add_t(format!("blk.{il}.{site}_base.weight"), vec![hc_mix as u64], 0.1, 0.0);
+            add_t(
+                format!("blk.{il}.{site}_fn.weight"),
+                vec![(hc * n_embd) as u64, hc_mix as u64],
+                0.05,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.{site}_base.weight"),
+                vec![hc_mix as u64],
+                0.1,
+                0.0,
+            );
             add_t(format!("blk.{il}.{site}_scale.weight"), vec![4], 0.1, 0.2);
         }
         if il == 0 {
             // RDA + Dense
             for nm in ["attn_q", "attn_k", "attn_v", "ssm_g"] {
-                add_t(format!("blk.{il}.{nm}.weight"), vec![n_embd as u64, d_inner as u64], 0.1, 0.0);
+                add_t(
+                    format!("blk.{il}.{nm}.weight"),
+                    vec![n_embd as u64, d_inner as u64],
+                    0.1,
+                    0.0,
+                );
             }
             for nm in ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"] {
-                add_t(format!("blk.{il}.{nm}.weight"), vec![d_conv as u64, 1, d_inner as u64, 1], 0.2, 0.0);
+                add_t(
+                    format!("blk.{il}.{nm}.weight"),
+                    vec![d_conv as u64, 1, d_inner as u64, 1],
+                    0.2,
+                    0.0,
+                );
             }
-            add_t(format!("blk.{il}.ssm_f_a.weight"), vec![n_embd as u64, dt_rank as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ssm_f_b.weight"), vec![dt_rank as u64, d_inner as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ssm_beta.weight"), vec![n_embd as u64, n_head as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ssm_rda.weight"), vec![n_embd as u64, n_head as u64], 0.1, 0.0);
+            add_t(
+                format!("blk.{il}.ssm_f_a.weight"),
+                vec![n_embd as u64, dt_rank as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ssm_f_b.weight"),
+                vec![dt_rank as u64, d_inner as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ssm_beta.weight"),
+                vec![n_embd as u64, n_head as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ssm_rda.weight"),
+                vec![n_embd as u64, n_head as u64],
+                0.1,
+                0.0,
+            );
             add_t(format!("blk.{il}.ssm_a"), vec![n_head as u64], 0.1, -1.0);
-            add_t(format!("blk.{il}.ssm_dt.bias"), vec![d_inner as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ssm_norm.weight"), vec![rda_hd as u64], 0.05, 1.0);
-            add_t(format!("blk.{il}.attn_output.weight"), vec![d_inner as u64, n_embd as u64], 0.1, 0.0);
+            add_t(
+                format!("blk.{il}.ssm_dt.bias"),
+                vec![d_inner as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ssm_norm.weight"),
+                vec![rda_hd as u64],
+                0.05,
+                1.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_output.weight"),
+                vec![d_inner as u64, n_embd as u64],
+                0.1,
+                0.0,
+            );
 
-            add_t(format!("blk.{il}.ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_up.weight"), vec![n_embd as u64, n_ff as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_down.weight"), vec![n_ff as u64, n_embd as u64], 0.1, 0.0);
+            add_t(
+                format!("blk.{il}.ffn_gate.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_up.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_down.weight"),
+                vec![n_ff as u64, n_embd as u64],
+                0.1,
+                0.0,
+            );
         } else {
             // MLA + MoE + shared + effort steering
-            add_t(format!("blk.{il}.attn_q_a.weight"), vec![n_embd as u64, q_rank as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_q_a_norm.weight"), vec![q_rank as u64], 0.05, 1.0);
-            add_t(format!("blk.{il}.attn_q_b.weight"), vec![q_rank as u64, (n_head * mla_kl) as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_kv_a_mqa.weight"), vec![n_embd as u64, (kv_rank + rope_hd) as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_kv_a_norm.weight"), vec![kv_rank as u64], 0.05, 1.0);
-            add_t(format!("blk.{il}.attn_k_b.weight"), vec![nope as u64, kv_rank as u64, n_head as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_v_b.weight"), vec![kv_rank as u64, mla_vl as u64, n_head as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_gate.weight"), vec![n_embd as u64, (n_head * mla_vl) as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.attn_output.weight"), vec![(n_head * mla_vl) as u64, n_embd as u64], 0.1, 0.0);
+            add_t(
+                format!("blk.{il}.attn_q_a.weight"),
+                vec![n_embd as u64, q_rank as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_q_a_norm.weight"),
+                vec![q_rank as u64],
+                0.05,
+                1.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_q_b.weight"),
+                vec![q_rank as u64, (n_head * mla_kl) as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_kv_a_mqa.weight"),
+                vec![n_embd as u64, (kv_rank + rope_hd) as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_kv_a_norm.weight"),
+                vec![kv_rank as u64],
+                0.05,
+                1.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_k_b.weight"),
+                vec![nope as u64, kv_rank as u64, n_head as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_v_b.weight"),
+                vec![kv_rank as u64, mla_vl as u64, n_head as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_gate.weight"),
+                vec![n_embd as u64, (n_head * mla_vl) as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.attn_output.weight"),
+                vec![(n_head * mla_vl) as u64, n_embd as u64],
+                0.1,
+                0.0,
+            );
 
-            add_t(format!("blk.{il}.ffn_gate_inp.weight"), vec![n_embd as u64, n_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.exp_probs_b.bias"), vec![n_exp as u64], 0.05, 0.0);
-            add_t(format!("blk.{il}.ffn_gate_exps.weight"), vec![n_embd as u64, n_ff_exp as u64, n_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_up_exps.weight"), vec![n_embd as u64, n_ff_exp as u64, n_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_down_exps.weight"), vec![n_ff_exp as u64, n_embd as u64, n_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_gate_shexp.weight"), vec![n_embd as u64, n_ff_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_up_shexp.weight"), vec![n_embd as u64, n_ff_exp as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_down_shexp.weight"), vec![n_ff_exp as u64, n_embd as u64], 0.1, 0.0);
-            add_t(format!("blk.{il}.ffn_effort_steer.weight"), vec![n_embd as u64], 0.5, 0.2);
+            add_t(
+                format!("blk.{il}.ffn_gate_inp.weight"),
+                vec![n_embd as u64, n_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.exp_probs_b.bias"),
+                vec![n_exp as u64],
+                0.05,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_gate_exps.weight"),
+                vec![n_embd as u64, n_ff_exp as u64, n_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_up_exps.weight"),
+                vec![n_embd as u64, n_ff_exp as u64, n_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_down_exps.weight"),
+                vec![n_ff_exp as u64, n_embd as u64, n_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_gate_shexp.weight"),
+                vec![n_embd as u64, n_ff_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_up_shexp.weight"),
+                vec![n_embd as u64, n_ff_exp as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_down_shexp.weight"),
+                vec![n_ff_exp as u64, n_embd as u64],
+                0.1,
+                0.0,
+            );
+            add_t(
+                format!("blk.{il}.ffn_effort_steer.weight"),
+                vec![n_embd as u64],
+                0.5,
+                0.2,
+            );
         }
     }
 
@@ -189,10 +390,14 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
         let off = data_buf.len() as u64;
         write_str(&mut hdr, name);
         hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-        for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
+        for &d in dims {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
         hdr.extend_from_slice(&0u32.to_le_bytes()); // F32
         hdr.extend_from_slice(&off.to_le_bytes());
-        for &v in vals { data_buf.extend_from_slice(&v.to_le_bytes()); }
+        for &v in vals {
+            data_buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
     let pad = (32 - (hdr.len() % 32)) % 32;
     hdr.resize(hdr.len() + pad, 0);
@@ -226,8 +431,15 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
     for &t in &prompt {
         logits_seq = m.step(t);
     }
-    let max_diff = logits_chunk.iter().zip(&logits_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(max_diff < 1e-4, "chunked prefill vs step max_diff={max_diff}");
+    let max_diff = logits_chunk
+        .iter()
+        .zip(&logits_seq)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "chunked prefill vs step max_diff={max_diff}"
+    );
 
     // 3. Effort steering changes logits when alpha changes ("none" = 0.0 vs "low" = 0.3)
     m.reset();
@@ -236,8 +448,15 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
     m.reset();
     m.set_effort(Some("low"), true);
     let logits_low = m.prefill(&prompt);
-    let steer_diff = logits_none.iter().zip(&logits_low).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(steer_diff > 1e-3, "effort steering had no effect: diff={steer_diff}");
+    let steer_diff = logits_none
+        .iter()
+        .zip(&logits_low)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        steer_diff > 1e-3,
+        "effort steering had no effect: diff={steer_diff}"
+    );
 
     // 4. Speculative verify_greedy with partial mismatch must match token-by-token step bit-for-bit.
     m.reset();
@@ -246,29 +465,58 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
     let mut m_step = RaonModel::new(&g).unwrap();
     m_step.set_effort(Some("none"), false);
     let _ = m_step.prefill(&prompt[..4]);
-    let anchor = l_base.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+    let anchor = l_base
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as u32;
     let l1 = m_step.step(anchor);
-    let t1 = l1.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+    let t1 = l1
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as u32;
     let l2 = m_step.step(t1);
     let wrong = (t1 + 1) % 48;
     let (acc, l_spec) = m.verify_greedy(anchor, &[t1, wrong, 0], &[]);
-    assert_eq!(acc, vec![t1], "should accept matching first draft token and stop at mismatch");
-    let spec_diff = l2.iter().zip(&l_spec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(spec_diff < 1e-4, "verify_greedy rollback logits differ from step: {spec_diff}");
+    assert_eq!(
+        acc,
+        vec![t1],
+        "should accept matching first draft token and stop at mismatch"
+    );
+    let spec_diff = l2
+        .iter()
+        .zip(&l_spec)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        spec_diff < 1e-4,
+        "verify_greedy rollback logits differ from step: {spec_diff}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn real_raon_model_generates_coherent_tokens() {
-    let Ok(p) = std::env::var("STRATA_RAON_MODEL") else { eprintln!("STRATA_RAON_MODEL unset, skipping"); return };
+    let Ok(p) = std::env::var("STRATA_RAON_MODEL") else {
+        eprintln!("STRATA_RAON_MODEL unset, skipping");
+        return;
+    };
     let g = Gguf::open(std::path::Path::new(&p)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut m = RaonModel::new(&g).unwrap();
     let ids = tok.encode("The capital of France is").unwrap();
     let logits = m.prefill(&ids);
     assert!(logits.iter().all(|v| v.is_finite()));
-    let top = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+    let top = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as u32;
     let piece = tok.decode(&[top]).unwrap();
     assert!(!piece.trim().is_empty(), "empty top token");
 }

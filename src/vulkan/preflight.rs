@@ -5,9 +5,9 @@
 //! (kernel, specialization) pairs the model's weight types reach, so a doomed model fails before any weight is
 //! uploaded (and before any pipeline or buffer exists). It is SPIR-V plus spec-constant arithmetic only.
 
-use anyhow::Result;
-use crate::quant::GgmlType;
 use super::{Vk, spv_smem};
+use crate::quant::GgmlType;
+use anyhow::Result;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -29,35 +29,72 @@ impl Vk {
         let mut checked = HashSet::new();
         let (mut n, mut worst) = (0usize, (0u32, "", Vec::new()));
         for (name, spec) in self.shared_memory_pairs(types) {
-            if !checked.insert((name, spec.clone())) { continue; }
-            let bytes = spv_smem::check_shared_memory(name, &spec, self.0.kv_k_mode, self.0.kv_v_mode, self.0.smem_limit)?;
+            if !checked.insert((name, spec.clone())) {
+                continue;
+            }
+            let bytes = spv_smem::check_shared_memory(
+                name,
+                &spec,
+                self.0.kv_k_mode,
+                self.0.kv_v_mode,
+                self.0.smem_limit,
+            )?;
             n += 1;
-            if verbose { crate::say!("vulkan: preflight {name} {spec:?}: {bytes} bytes"); }
-            if bytes > worst.0 { worst = (bytes, name, spec); }
+            if verbose {
+                crate::say!("vulkan: preflight {name} {spec:?}: {bytes} bytes");
+            }
+            if bytes > worst.0 {
+                worst = (bytes, name, spec);
+            }
         }
-        crate::say!("vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
-            ({}) of {} allowed, {:.1} ms", worst.0, worst.1, self.0.smem_limit, t0.elapsed().as_secs_f64() * 1e3);
+        crate::say!(
+            "vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
+            ({}) of {} allowed, {:.1} ms",
+            worst.0,
+            worst.1,
+            self.0.smem_limit,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
         if !verbose {
             let mut st = self.0.st();
             for &ty in types {
                 let ws = self.wspec(ty);
                 if !ty.float_x() {
                     for nt in [1u32, 3, 5, 9, 17] {
-                        let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt]].concat());
+                        let _ = self
+                            .0
+                            .pipeline(&mut st, "gemv_q", &[&ws[..], &[nt]].concat());
                     }
                     for nm in [1u32, 4, 8, 17] {
-                        let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
+                        let _ = self
+                            .0
+                            .pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
                     }
                     let _ = self.0.pipeline(&mut st, "moe_down_combine", &ws);
                 } else {
                     for nt in [1u32, 3, 5, 9, 17] {
                         for wpb in [1u32, 8] {
-                            let _ = self.0.pipeline(&mut st, "gemv_f", &[&ws[..], &[nt, 32 * wpb]].concat());
+                            let _ = self.0.pipeline(
+                                &mut st,
+                                "gemv_f",
+                                &[&ws[..], &[nt, 32 * wpb]].concat(),
+                            );
                         }
                     }
                 }
             }
-            for name in ["moe_combine", "deltanet", "conv_silu", "conv_seq", "conv_state", "l2_norm", "norm_gate", "moe_route", "argmax_rows", "attn_merge"] {
+            for name in [
+                "moe_combine",
+                "deltanet",
+                "conv_silu",
+                "conv_seq",
+                "conv_state",
+                "l2_norm",
+                "norm_gate",
+                "moe_route",
+                "argmax_rows",
+                "attn_merge",
+            ] {
                 let _ = self.0.pipeline(&mut st, name, &[]);
             }
             let _ = self.0.pipeline(&mut st, "deltanet", &[0, 4]);
@@ -74,8 +111,16 @@ impl Vk {
         let mut checked = HashSet::new();
         let mut max = 0;
         for (name, spec) in self.shared_memory_pairs(types) {
-            if !checked.insert((name, spec.clone())) { continue; }
-            max = max.max(spv_smem::check_shared_memory(name, &spec, self.0.kv_k_mode, self.0.kv_v_mode, self.0.smem_limit)?);
+            if !checked.insert((name, spec.clone())) {
+                continue;
+            }
+            max = max.max(spv_smem::check_shared_memory(
+                name,
+                &spec,
+                self.0.kv_k_mode,
+                self.0.kv_v_mode,
+                self.0.smem_limit,
+            )?);
         }
         Ok(max)
     }
@@ -92,18 +137,36 @@ impl Vk {
             // Without int8 cooperative matrices or hardware int8 dot products every type takes the float kernel.
             let no_i8 = self.0.coop_i8 == 0 && !self.0.dp4;
             if float || !crate::cuda::Gpu::mmq(ty) || no_i8 {
-                if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
-                else { push("gemm_f_dp", ws.clone()); }
+                if self.0.coop {
+                    push("gemm_f", ws.clone());
+                    push("gemm_fs", ws.clone());
+                } else {
+                    push("gemm_f_dp", ws.clone());
+                }
             }
             if !float {
-                if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }
-                else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
-                else if !no_i8 { push("gemmi_dp", ws.clone()); }
-                for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
-                for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
+                if self.0.coop_i8 == 32 {
+                    push("gemmi", ws.clone());
+                    push("gemmi_s", ws.clone());
+                } else if self.0.coop_i8 == 16 {
+                    push("gemmi_16", ws.clone());
+                    push("gemmi_s_16", ws.clone());
+                } else if !no_i8 {
+                    push("gemmi_dp", ws.clone());
+                }
+                for nt in 1..=4 {
+                    push("gemv_q", [&ws[..], &[nt]].concat());
+                }
+                for nm in [1u32, 4, 8, 17] {
+                    push("moe_gemv_q", [&ws[..], &[nm]].concat());
+                }
                 push("dequant", ws.clone());
             } else {
-                for nt in 1..=4 { for wpb in [1u32, 8] { push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat()); } }
+                for nt in 1..=4 {
+                    for wpb in [1u32, 8] {
+                        push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat());
+                    }
+                }
                 push("moe_gemv_f", ws.clone());
             }
         }
