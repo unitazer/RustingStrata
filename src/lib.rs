@@ -43,7 +43,6 @@ pub mod quant;
 pub mod raon;
 pub mod serve;
 pub mod tokenizer;
-pub mod update;
 pub mod vision;
 pub mod vulkan;
 pub mod weights;

@@ -1568,36 +1568,32 @@ pub(crate) fn build_distributed_runner<'a>(
         require_rank0_ple,
     )?;
     let assignment_generation = 1u64;
-    let remote = if remote_assignments.is_empty() {
-        None
+    let mut hr_cfg = HeadRuntimeConfig::from_cluster(&cluster, node_id.to_string());
+    hr_cfg.max_active_requests = 64;
+    hr_cfg.event_cap = 256;
+    hr_cfg.inbound_cap = 256;
+    hr_cfg.assignment_generation = assignment_generation;
+    hr_cfg.model_fingerprints = vec![rusting_strata::net::protocol::ModelFingerprint {
+        model_id: model_spec.model_id.clone(),
+        fingerprint: model_fingerprint.clone(),
+    }];
+    hr_cfg.head_local_has_ple_table = cluster
+        .node(node_id)
+        .is_some_and(|n| n.capabilities.has_ple_table)
+        || local_model_has_ple;
+    hr_cfg.ple_layers = if local_model_has_ple {
+        (0..total_layers).collect()
     } else {
-        let mut hr_cfg = HeadRuntimeConfig::from_cluster(&cluster, node_id.to_string());
-        hr_cfg.max_active_requests = 64;
-        hr_cfg.event_cap = 256;
-        hr_cfg.inbound_cap = 256;
-        hr_cfg.assignment_generation = assignment_generation;
-        hr_cfg.model_fingerprints = vec![rusting_strata::net::protocol::ModelFingerprint {
-            model_id: model_spec.model_id.clone(),
-            fingerprint: model_fingerprint.clone(),
-        }];
-        hr_cfg.head_local_has_ple_table = cluster
-            .node(node_id)
-            .is_some_and(|n| n.capabilities.has_ple_table)
-            || local_model_has_ple;
-        hr_cfg.ple_layers = if local_model_has_ple {
-            (0..total_layers).collect()
-        } else {
-            Vec::new()
-        };
-        hr_cfg.require_rank0_ple = local_model_has_ple;
-        Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
-            &cluster,
-            hr_cfg,
-            &model_spec.model_id,
-            total_layers,
-            remote_assignments,
-        )?))
+        Vec::new()
     };
+    hr_cfg.require_rank0_ple = local_model_has_ple;
+    let remote = Some(std::sync::Arc::new(HeadRuntime::connect_with_assignments(
+        &cluster,
+        hr_cfg,
+        &model_spec.model_id,
+        total_layers,
+        remote_assignments,
+    )?));
     let scheduler = if engine.parallel > 1 {
         None
     } else {

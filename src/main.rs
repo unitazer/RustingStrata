@@ -1661,13 +1661,6 @@ pub(crate) enum Cmd {
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
     Stats,
-    /// Replace this binary with the newest GitHub release (Linux and Windows x86_64). The old one is kept as
-    /// `<name>.old`.
-    Update {
-        /// Only say whether a newer release is out.
-        #[arg(long)]
-        check: bool,
-    },
     /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models.
     /// One request at a time; temperature, top_k, top_p and seed are honored, greedy when left out. A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
@@ -2243,7 +2236,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("({})", f.display());
             }
         }
-        Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
             println!("{:#?}", ModelConfig::from_gguf(&g)?);
@@ -3447,7 +3439,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             host,
             mut engine,
         } => {
-            rusting_strata::update::notice();
             term::live(true);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;

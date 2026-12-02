@@ -1,0 +1,25 @@
+version = 1
+cluster_id = "marvin-local"
+
+[[models]]
+model_id = "qwen38fn-q2_0"
+arch = "qwen4exp"
+n_layer = 48
+n_embd = 2560
+n_embd_ple = 160
+
+[[nodes]]
+node_id = "head"
+address = "192.168.1.58:9100"
+role = "head"
+class = "cpu_server"
+
+[nodes.capabilities]
+cpu_executor = true
+gpu_executor = false
+has_gpu = false
+has_ple_table = true
+
+[nodes.extra]
+layer_start = 0
+layer_end = 48

@@ -332,59 +332,57 @@ impl HeadRuntime {
         assignments: Vec<Assignment>,
     ) -> anyhow::Result<Self> {
         cluster.validate().context("invalid cluster config")?;
-        ensure!(
-            !assignments.is_empty(),
-            "cluster must include at least one worker assignment"
-        );
-        if let Some(model_spec) = cluster.model(model_id) {
-            if model_spec.n_embd_ple > 0 {
-                let ple_layers: Vec<u32> = (0..n_layer).collect();
-                let ple_capable: std::collections::BTreeSet<String> = cluster
-                    .nodes
-                    .iter()
-                    .filter(|n| n.capabilities.has_ple_table)
-                    .map(|n| n.node_id.clone())
-                    .collect();
-                crate::net::partition::validate_ple_assignment(
-                    &assignments,
-                    &ple_layers,
-                    &ple_capable,
-                    true,
-                )?;
+        if !assignments.is_empty() {
+            if let Some(model_spec) = cluster.model(model_id) {
+                if model_spec.n_embd_ple > 0 {
+                    let ple_layers: Vec<u32> = (0..n_layer).collect();
+                    let ple_capable: std::collections::BTreeSet<String> = cluster
+                        .nodes
+                        .iter()
+                        .filter(|n| n.capabilities.has_ple_table)
+                        .map(|n| n.node_id.clone())
+                        .collect();
+                    crate::net::partition::validate_ple_assignment(
+                        &assignments,
+                        &ple_layers,
+                        &ple_capable,
+                        true,
+                    )?;
+                }
             }
-        }
-        let mut expected_start: Option<u32> = Some(0);
-        for (idx, a) in assignments.iter().enumerate() {
-            let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
-            ensure!(
-                a.rank == expected_rank,
-                "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}",
-                a.rank
-            );
-            ensure!(!a.is_empty(), "empty layer range for node {}", a.node_id);
-            if let Some(s) = expected_start {
+            let mut expected_start: Option<u32> = Some(0);
+            for (idx, a) in assignments.iter().enumerate() {
+                let expected_rank = u32::try_from(idx).expect("assignment count fits u32");
                 ensure!(
-                    a.layers.start == s,
-                    "gap/overlap at rank {}: expected start {}, got {}",
-                    a.rank,
-                    s,
-                    a.layers.start
+                    a.rank == expected_rank,
+                    "assignment rank must be ordered: expected {expected_rank}, got {} at index {idx}",
+                    a.rank
+                );
+                ensure!(!a.is_empty(), "empty layer range for node {}", a.node_id);
+                if let Some(s) = expected_start {
+                    ensure!(
+                        a.layers.start == s,
+                        "gap/overlap at rank {}: expected start {}, got {}",
+                        a.rank,
+                        s,
+                        a.layers.start
+                    );
+                }
+                ensure!(
+                    a.layers.end <= n_layer,
+                    "range end {} exceeds total_layers {} for node {}",
+                    a.layers.end,
+                    n_layer,
+                    a.node_id
+                );
+                expected_start = Some(a.layers.end);
+            }
+            if let Some(end) = expected_start {
+                ensure!(
+                    end == n_layer,
+                    "assignment coverage ends at {end}, expected {n_layer}"
                 );
             }
-            ensure!(
-                a.layers.end <= n_layer,
-                "range end {} exceeds total_layers {} for node {}",
-                a.layers.end,
-                n_layer,
-                a.node_id
-            );
-            expected_start = Some(a.layers.end);
-        }
-        if let Some(end) = expected_start {
-            ensure!(
-                end == n_layer,
-                "assignment coverage ends at {end}, expected {n_layer}"
-            );
         }
 
         let (event_tx, event_rx) = sync_channel(cfg.event_cap.max(1));
